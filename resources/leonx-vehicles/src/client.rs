@@ -9,6 +9,12 @@ pub fn start() {
         }
     });
 
+    command("etat", |c| match client::vehicle().and_then(|(v, _)| v.vehicle_health()) {
+        Some(h) if h.destroyed => c.reply("Épave."),
+        Some(h) => c.reply(&format!("Carrosserie {} / moteur {}", h.body, h.engine)),
+        None => c.reply("Vous n'êtes pas dans un véhicule."),
+    });
+
     command("sortir", |c| match client::vehicle() {
         Some(_) => client::leave_vehicle(),
         None => c.reply("Vous n'êtes pas dans un véhicule."),

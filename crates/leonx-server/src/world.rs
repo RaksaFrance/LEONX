@@ -383,3 +383,116 @@ impl World {
         self.players.values().filter(|p| p.pos.distance(pos) <= radius).map(|p| p.id).collect()
     }
 }
+
+/// Explosions en chaîne au maximum par explosion (un parking plein de
+/// véhicules abîmés ne peut pas geler le tick).
+const MAX_CHAIN: usize = 32;
+
+/// Dégâts des véhicules et explosions (toujours décidés par le serveur).
+impl World {
+    pub fn vehicle_changed(&mut self, id: EntityId) {
+        if let Some(vehicle) = self.entities.get(id).and_then(|e| e.vehicle.as_ref()).map(|v| v.info()) {
+            self.send_to_knowers(id, ServerMsg::VehicleUpdate { id, vehicle });
+        }
+    }
+
+    /// Abîme un véhicule ; s'il est détruit, il explose (et peut en faire
+    /// exploser d'autres). `cause` : arme, `collision`, `explosion`, `script`.
+    pub fn damage_vehicle(&mut self, id: EntityId, amount: u16, attacker: Option<PlayerId>, cause: &str) {
+        if let Some(pos) = self.hurt_vehicle(id, amount, attacker, cause) {
+            let (radius, damage) = (self.config.entities.vehicles.explosion_radius, self.config.entities.vehicles.explosion_damage);
+            self.explode(pos, radius, damage, attacker);
+        }
+    }
+
+    /// Applique les dégâts sans faire exploser ; renvoie la position si le
+    /// véhicule vient d'être détruit.
+    fn hurt_vehicle(&mut self, id: EntityId, amount: u16, attacker: Option<PlayerId>, cause: &str) -> Option<Vec3> {
+        let share = self.config.entities.vehicles.engine_share;
+        let e = self.entities.get_mut(id)?;
+        let pos = e.pos;
+        let v = e.vehicle.as_mut()?;
+        if v.destroyed || v.invincible || amount == 0 {
+            return None;
+        }
+        let destroyed = v.damage(amount, share);
+        let (body, engine) = (v.body, v.engine);
+        self.vehicle_changed(id);
+        self.pending_events.push((
+            "vehicleDamaged".into(),
+            json!({ "vehicle": id, "damage": amount, "attacker": attacker, "cause": cause, "body": body, "engine": engine }),
+        ));
+        if destroyed {
+            self.vehicle_destroyed(id, attacker);
+            return Some(pos);
+        }
+        None
+    }
+
+    /// Véhicule détruit : ses occupants descendent (l'explosion les touche),
+    /// événement `vehicleDestroyed`.
+    pub fn vehicle_destroyed(&mut self, id: EntityId, attacker: Option<PlayerId>) {
+        let occupants: Vec<PlayerId> = self.entities.get(id).map(|e| e.occupants().collect()).unwrap_or_default();
+        for p in occupants {
+            self.unseat(p);
+        }
+        self.pending_events.push(("vehicleDestroyed".into(), json!({ "vehicle": id, "attacker": attacker })));
+    }
+
+    /// Explosion : blesse joueurs, PNJ et véhicules dans le rayon (dégâts
+    /// décroissant jusqu'au bord). Un véhicule détruit explose à son tour.
+    pub fn explode(&mut self, pos: Vec3, radius: f32, damage: u16, attacker: Option<PlayerId>) {
+        let cfg = self.config.entities.vehicles.clone();
+        let cull = self.config.cull_distance;
+        let mut queue = vec![pos];
+        let mut done = 0;
+        while let Some(at) = queue.pop() {
+            done += 1;
+            if done > MAX_CHAIN {
+                tracing::warn!("explosions en chaîne : limite de {MAX_CHAIN} atteinte");
+                break;
+            }
+            for o in self.players_near(at, cull) {
+                self.send(o, ServerMsg::Explosion { pos: at, radius });
+            }
+            self.pending_events.push(("explosion".into(), json!({ "pos": at, "radius": radius, "attacker": attacker })));
+
+            let hit_players: Vec<(PlayerId, u16)> = self
+                .players
+                .values()
+                .filter(|p| !p.is_dead())
+                .map(|p| (p.id, cfg.explosion_at(radius, damage, p.pos.distance(at))))
+                .filter(|(_, d)| *d > 0)
+                .collect();
+            for (id, d) in hit_players {
+                let Some(p) = self.players.get(&id) else { continue };
+                let (health, armor) = crate::combat::apply_damage(p.health, p.armor, d);
+                let _ = self.set_player_health(id, health, Some(armor), attacker, Some("explosion"));
+            }
+
+            let hit_entities: Vec<(EntityId, u16)> = self
+                .entities
+                .iter()
+                .map(|e| (e.id, cfg.explosion_at(radius, damage, e.pos.distance(at))))
+                .filter(|(_, d)| *d > 0)
+                .collect();
+            for (id, d) in hit_entities {
+                let Some(e) = self.entities.get(id) else { continue };
+                if let Some(health) = e.ped.as_ref().filter(|p| !p.is_dead()).map(|p| p.health) {
+                    if let Ok(died) = self.entities.set_health(id, health.saturating_sub(d)) {
+                        self.ped_changed(id);
+                        if died {
+                            self.pending_events
+                                .push(("pedDied".into(), json!({ "ped": id, "killer": attacker, "weapon": "explosion" })));
+                        }
+                    }
+                } else if e.vehicle.is_some() {
+                    let amount = (d as f32 * cfg.explosion_vehicle_factor).min(u16::MAX as f32) as u16;
+                    if let Some(p) = self.hurt_vehicle(id, amount, attacker, "explosion") {
+                        queue.push(p);
+                    }
+                }
+            }
+        }
+    }
+}

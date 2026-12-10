@@ -36,6 +36,9 @@ serveur, launcher, client et scripts.
 - **Combat et armes** vérifiés par le serveur : armes données par les scripts seulement,
   cadence, munitions, portée et position de la cible contrôlées, dégâts calculés par le
   serveur, événement `weaponDamage` annulable. `leonx-armes` en donne un exemple.
+- **Dégâts des véhicules** décidés par le serveur. Les tirs sont vérifiés et les chocs
+  sont déduits des positions. Moteur détruit : le véhicule roule au pas. Carrosserie
+  détruite : il explose, et seul le serveur peut créer une explosion.
 - **Streaming d'assets** : dossier `stream/` des resources, vérifié par le serveur,
   téléchargé en arrière-plan par les joueurs avec reprise et cache vérifié.
 - **Base de données** SQLite intégrée (`db::execute`, `db::query`), avec délai maximal par requête.
@@ -419,6 +422,45 @@ la réapparition après 5 s et une zone protégée où l'on ne peut ni blesser n
 être blessé. Dans le client de test : `!armes`, `!arme <nom>`,
 `!tirer joueur|pnj <id> [tete]`, `!recharger`, et `!rafale`, qui imite un tricheur.
 
+### Dégâts des véhicules
+
+Chaque véhicule a une **carrosserie** et un **moteur** (1000 points chacun par
+défaut), tenus par le serveur seul. Carrosserie à 0 : le véhicule est détruit
+et explose. Moteur à 0 : il n'avance plus qu'au pas (`dead_engine_speed`), et
+le serveur refuse les positions plus rapides.
+
+- **Tirs** : un véhicule se vise comme un joueur (`Target::Entity`). Mêmes
+  vérifications : arme, cadence, munitions, portée (avec la taille du
+  véhicule en plus). Pas de tir « à la tête » sur un véhicule. L'événement
+  `weaponDamage` (champ `vehicle`) peut annuler les dégâts.
+- **Chocs** : le client n'annonce aucun dégât. Le serveur les déduit des
+  positions du véhicule : une perte de vitesse brutale (plus de 10 m/s en
+  moins de 0,7 s, bien au-delà d'un freinage) abîme le véhicule. Au-delà de
+  15 m/s, les occupants sont blessés, d'un coup, une fois le choc terminé. Un
+  choc à 30 m/s coûte 500 points au véhicule et 120 aux occupants. Un tricheur
+  ne peut ni abîmer le véhicule d'un autre, ni réparer le sien.
+- **Explosions** : seul le serveur en crée (véhicule détruit, ou script avec
+  `vehicles::explosion`). Elles blessent joueurs, PNJ et véhicules dans un
+  rayon de 8 m, avec des dégâts qui décroissent jusqu'au bord. Un véhicule
+  détruit par une explosion explose à son tour, 32 fois au plus d'affilée.
+- **Épaves** : immobiles. Personne ne peut y monter (scripts compris), et
+  leurs occupants en sont éjectés.
+
+```rust
+voiture.repair()?;                          // RepairVehicle
+voiture.set_vehicle_health(None, Some(0))?; // moteur en panne
+voiture.set_invincible(true)?;              // garage, exposition
+voiture.explode()?;
+vehicles::explosion(pos, None, None)?;      // rayon et dégâts par défaut
+on("vehicleDestroyed", |e: VehicleDestroyed| { /* épave à retirer */ });
+```
+
+Événements serveur : `vehicleDamaged` (cause : arme, `collision` ou `explosion`),
+`vehicleDestroyed`, `explosion`. Événements client : `vehicleUpdated`, `explosion`.
+`leonx-vehicles` ajoute `/reparer` (permission `command.reparer`) et `/etat`, et
+retire les épaves après 30 s. Pour tester avec le client de test :
+`!tirer vehicule <id>`, `!foncer <m/s>`, `!stop` (arrêt net) et `!cercle`.
+
 ### Streaming d'assets (dossier `stream/`)
 
 Comme sur FiveM, une resource peut fournir des fichiers au jeu : modèles,
@@ -513,7 +555,7 @@ resources/
   leonx-core          framework de jeu (argent, métiers, inventaire)
   leonx-shop          exemple de resource dépendant de leonx-core
   leonx-admin         modération en jeu : kick, ban, goto, bring, annonce
-  leonx-vehicles      véhicules : /car, /dv, /lock, /entrer, /sortir, plaques, stream/
+  leonx-vehicles      véhicules : /car, /dv, /lock, /reparer, /entrer, /sortir, /etat, plaques, épaves, stream/
   leonx-pnj           PNJ : vendeur, passants, PNJ de compagnie (/pnj)
   leonx-armes         combat : armes, mort, réapparition, zone protégée
 docs/
@@ -536,7 +578,7 @@ docs/
 | `server_key` | `leonx-server.key` | certificat et clé du serveur (créés au premier lancement, à garder) |
 | `[rate_limit]` | voir fichier | débit des messages, événements et chat ; taille max d'un événement |
 | `[permissions]` | voir fichier | groupes, héritage, membres (voir plus haut) |
-| `[entities]` | voir fichier | quotas, modèles autorisés, vitesse max des véhicules et des PNJ, nombre de PNJ, distance pour monter |
+| `[entities]` | voir fichier | quotas, modèles autorisés, vitesse max des véhicules et des PNJ, nombre de PNJ, distance pour monter ; `[entities.vehicles]` : santé, chocs, explosions |
 | `[streaming]` | voir fichier | tailles max des fichiers streamés, extensions, téléchargements simultanés |
 | `[combat]` | voir fichier | PvP, santé, armure, tolérance des tirs, sanctions, armes |
 
@@ -560,6 +602,7 @@ Le futur client dans le jeu réutilisera le même moteur avec les natives de GTA
 - [x] Streaming d'assets (dossier `stream/`, téléchargement vérifié avec reprise, cache)
 - [x] PNJ : tâches répliquées, simulation par le joueur proche ou le serveur, santé et mort
 - [x] Combat et armes vérifiés par le serveur (dégâts, cadence, munitions, portée)
+- [x] Dégâts des véhicules (tirs, chocs, moteur, explosions) décidés par le serveur
 - [ ] Client dans le jeu, quand une version PC de GTA VI existera
 
 ## Licence

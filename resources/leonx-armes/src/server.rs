@@ -70,9 +70,9 @@ pub fn start() {
 
     // Personne n'est blessé dans la zone protégée, ni ne peut tirer depuis.
     on("weaponDamage", |e: WeaponDamage| {
-        let target_pos = match (e.victim, e.ped) {
+        let target_pos = match (e.victim, e.ped.or(e.vehicle)) {
             (Some(v), _) => Player(v).position(),
-            (_, Some(ped)) => Entity(ped).position(),
+            (_, Some(entity)) => Entity(entity).position(),
             _ => None,
         };
         if in_safe_zone(target_pos) || in_safe_zone(e.attacker().position()) {

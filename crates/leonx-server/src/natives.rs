@@ -343,6 +343,59 @@ impl Natives for ServerNatives {
                 }
                 Ok(Value::Null)
             }
+            "SetVehicleHealth" => {
+                #[derive(Deserialize)]
+                struct A {
+                    id: EntityId,
+                    body: Option<u16>,
+                    engine: Option<u16>,
+                }
+                let A { id, body, engine } = args(a)?;
+                let v = w.entities.get_mut(id).and_then(|e| e.vehicle.as_mut()).ok_or("véhicule introuvable")?;
+                let destroyed = v.set(body, engine);
+                w.vehicle_changed(id);
+                if destroyed {
+                    // Mis à 0 par un script : il explose comme les autres.
+                    let pos = w.entities.get(id).map(|e| e.pos).unwrap_or_default();
+                    w.vehicle_destroyed(id, None);
+                    let (r, d) = (w.config.entities.vehicles.explosion_radius, w.config.entities.vehicles.explosion_damage);
+                    w.explode(pos, r, d, None);
+                }
+                Ok(json!(destroyed))
+            }
+            "RepairVehicle" => {
+                let Id { id } = args(a)?;
+                w.entities.get_mut(id).and_then(|e| e.vehicle.as_mut()).ok_or("véhicule introuvable")?.repair();
+                w.vehicle_changed(id);
+                Ok(Value::Null)
+            }
+            "SetVehicleInvincible" => {
+                #[derive(Deserialize)]
+                struct A {
+                    id: EntityId,
+                    invincible: bool,
+                }
+                let A { id, invincible } = args(a)?;
+                w.entities.get_mut(id).and_then(|e| e.vehicle.as_mut()).ok_or("véhicule introuvable")?.invincible = invincible;
+                Ok(Value::Null)
+            }
+            "AddExplosion" => {
+                #[derive(Deserialize)]
+                struct A {
+                    pos: Vec3,
+                    radius: Option<f32>,
+                    damage: Option<u16>,
+                }
+                let A { pos, radius, damage } = args(a)?;
+                let cfg = &w.config.entities.vehicles;
+                let radius = radius.unwrap_or(cfg.explosion_radius);
+                let damage = damage.unwrap_or(cfg.explosion_damage);
+                if !pos.is_finite() || !radius.is_finite() || !(0.0..=50.0).contains(&radius) {
+                    return Err("explosion invalide (rayon de 0 à 50 m)".into());
+                }
+                w.explode(pos, radius, damage, None);
+                Ok(Value::Null)
+            }
             "SetPedHealth" => {
                 #[derive(Deserialize)]
                 struct A {
@@ -481,6 +534,12 @@ fn entity_json(e: &Entity) -> Value {
             "max_health": p.max_health,
             "dead": p.is_dead(),
             "task": TaskJson::from(&p.task),
+        })),
+        "vehicle": e.vehicle.as_ref().map(|v| json!({
+            "body": v.body,
+            "engine": v.engine,
+            "destroyed": v.destroyed,
+            "invincible": v.invincible,
         })),
     })
 }

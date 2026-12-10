@@ -1010,6 +1010,20 @@ pub mod entities {
         /// PNJ seulement.
         #[serde(default)]
         pub ped: Option<PedInfo>,
+        /// Véhicules seulement.
+        #[serde(default)]
+        pub vehicle: Option<VehicleInfo>,
+    }
+
+    /// Santé d'un véhicule (carrosserie à 0 : épave ; moteur à 0 : au pas).
+    #[derive(Deserialize, Debug, Clone, Copy, PartialEq)]
+    pub struct VehicleInfo {
+        pub body: u16,
+        pub engine: u16,
+        pub destroyed: bool,
+        /// Serveur seulement.
+        #[serde(default)]
+        pub invincible: bool,
     }
 
     /// État d'un PNJ.
@@ -1181,6 +1195,9 @@ pub mod combat {
         pub victim: Option<u32>,
         /// …ou PNJ touché.
         pub ped: Option<u32>,
+        /// …ou véhicule touché.
+        #[serde(default)]
+        pub vehicle: Option<u32>,
         pub weapon: String,
         /// Calculés par le serveur (tête comprise, avant l'armure).
         pub damage: u16,
@@ -1292,5 +1309,92 @@ pub mod weapons {
 
     pub fn reload() {
         report(call::<Value>("Reload", Value::Null));
+    }
+}
+
+// --- Dégâts des véhicules ------------------------------------------------------
+
+impl Entity {
+    /// Santé du véhicule (None si ce n'est pas un véhicule).
+    pub fn vehicle_health(self) -> Option<entities::VehicleInfo> {
+        self.info()?.vehicle
+    }
+
+    pub fn is_destroyed(self) -> bool {
+        self.vehicle_health().is_some_and(|v| v.destroyed)
+    }
+
+    /// Serveur : fixe la santé (None : inchangée). Carrosserie à 0 : il explose.
+    pub fn set_vehicle_health(self, body: Option<u16>, engine: Option<u16>) -> Result<(), String> {
+        call::<Value>("SetVehicleHealth", json!({ "id": self.0, "body": body, "engine": engine })).map(|_| ())
+    }
+
+    /// Serveur : répare complètement (une épave aussi).
+    pub fn repair(self) -> Result<(), String> {
+        call::<Value>("RepairVehicle", json!({ "id": self.0 })).map(|_| ())
+    }
+
+    /// Serveur : plus aucun dégât (garage, exposition…).
+    pub fn set_invincible(self, invincible: bool) -> Result<(), String> {
+        call::<Value>("SetVehicleInvincible", json!({ "id": self.0, "invincible": invincible })).map(|_| ())
+    }
+
+    /// Serveur : détruit le véhicule (il explose).
+    pub fn explode(self) -> Result<(), String> {
+        self.set_vehicle_health(Some(0), None)
+    }
+}
+
+/// Événements des véhicules et explosions.
+pub mod vehicles {
+    use super::*;
+
+    /// Serveur : crée une explosion (rayon et dégâts par défaut : `[entities.vehicles]`).
+    /// Seul le serveur peut en créer.
+    pub fn explosion(pos: Vec3, radius: Option<f32>, damage: Option<u16>) -> Result<(), String> {
+        call::<Value>("AddExplosion", json!({ "pos": pos, "radius": radius, "damage": damage })).map(|_| ())
+    }
+
+    /// Serveur : `vehicleDamaged`, après les dégâts.
+    #[derive(Deserialize, Debug, Clone)]
+    pub struct VehicleDamaged {
+        pub vehicle: u32,
+        pub damage: u16,
+        pub attacker: Option<u32>,
+        /// Arme, `collision` ou `explosion`.
+        pub cause: String,
+        pub body: u16,
+        pub engine: u16,
+    }
+
+    /// Serveur : `vehicleDestroyed`.
+    #[derive(Deserialize, Debug, Clone)]
+    pub struct VehicleDestroyed {
+        pub vehicle: u32,
+        pub attacker: Option<u32>,
+    }
+
+    impl VehicleDestroyed {
+        pub fn entity(&self) -> Entity {
+            Entity(self.vehicle)
+        }
+    }
+
+    /// Serveur et client : `explosion`.
+    #[derive(Deserialize, Debug, Clone)]
+    pub struct Explosion {
+        pub pos: Vec3,
+        pub radius: f32,
+        #[serde(default)]
+        pub attacker: Option<u32>,
+    }
+
+    /// Client : `vehicleUpdated`.
+    #[derive(Deserialize, Debug, Clone)]
+    pub struct VehicleUpdated {
+        pub id: u32,
+        pub body: u16,
+        pub engine: u16,
+        pub destroyed: bool,
     }
 }

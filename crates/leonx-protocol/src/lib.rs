@@ -18,7 +18,7 @@ use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Incrémenté à chaque changement incompatible du protocole.
-pub const PROTOCOL_VERSION: u32 = 9;
+pub const PROTOCOL_VERSION: u32 = 10;
 /// Port de jeu par défaut. Le port HTTP (infos du serveur) est `port + 1`.
 pub const DEFAULT_PORT: u16 = 30120;
 /// Taille maximale d'une trame envoyée par le serveur.
@@ -126,6 +126,19 @@ pub enum ServerMsg {
     Health { player: PlayerId, health: u16, armor: u16 },
     /// Tir validé, pour les effets (joueurs à portée).
     Shot { shooter: PlayerId, weapon: String, hit: Vec3 },
+    /// Santé d'un véhicule modifiée (dégâts, réparation, destruction).
+    VehicleUpdate { id: EntityId, vehicle: VehicleInfo },
+    /// Explosion, toujours décidée par le serveur (pour les effets).
+    Explosion { pos: Vec3, radius: f32 },
+}
+
+/// Santé d'un véhicule. Carrosserie à 0 : détruit (il explose). Moteur à 0 :
+/// il n'avance plus qu'au pas.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VehicleInfo {
+    pub body: u16,
+    pub engine: u16,
+    pub destroyed: bool,
 }
 
 /// Cible d'un tir.
@@ -180,6 +193,8 @@ pub struct EntityInfo {
     pub state: Vec<(String, String)>,
     /// PNJ seulement : santé et tâche.
     pub ped: Option<ped::PedInfo>,
+    /// Véhicules seulement : santé.
+    pub vehicle: Option<VehicleInfo>,
 }
 
 /// Propriétaire d'un state bag (données répliquées par le serveur, à la

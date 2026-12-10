@@ -31,6 +31,10 @@ pub const MAX_SEATS: u8 = 16;
 pub const DEFAULT_SEATS: u8 = 4;
 /// Après une téléportation par le serveur, la vitesse n'est pas contrôlée.
 pub const TELEPORT_GRACE: Duration = Duration::from_secs(2);
+/// Déplacement toléré d'un coup au-delà de la vitesse maximale (gigue du réseau)…
+const MOVE_SLACK: f32 = 5.0;
+/// …et rafale tolérée, en secondes de vitesse maximale.
+const MOVE_BURST_SECS: f32 = 0.5;
 
 #[derive(Deserialize, Debug, Clone)]
 #[serde(default, deny_unknown_fields)]
@@ -51,6 +55,8 @@ pub struct EntityConfig {
     pub max_ped_speed: f32,
     /// Santé d'un PNJ à sa création.
     pub ped_health: u16,
+    /// Dégâts des véhicules (`[entities.vehicles]`).
+    pub vehicles: crate::vehicles::VehicleDamageConfig,
 }
 
 impl Default for EntityConfig {
@@ -64,6 +70,7 @@ impl Default for EntityConfig {
             max_peds: 512,
             max_ped_speed: 12.0,
             ped_health: 200,
+            vehicles: Default::default(),
         }
     }
 }
@@ -118,8 +125,17 @@ pub struct Entity {
     pub resource: String,
     pub last_move: Instant,
     pub move_grace_until: Instant,
+    /// Distance que l'entité peut encore parcourir (contrôle de vitesse).
+    pub move_budget: f32,
     /// PNJ seulement.
     pub ped: Option<PedState>,
+    /// Véhicules seulement : santé, décidée par le serveur.
+    pub vehicle: Option<crate::vehicles::VehicleState>,
+    /// Choc mesuré sur ses positions, pas encore traité : perte de vitesse
+    /// au-delà du seuil (avant, après) pour le choc en cours.
+    pub impact: Option<(f32, f32)>,
+    /// Choc terminé, pas encore traité : perte totale (pour les occupants).
+    pub crash_settled: Option<f32>,
 }
 
 /// État d'un PNJ, décidé par le serveur.
@@ -155,6 +171,7 @@ impl Entity {
             seats: self.seats.clone(),
             state: self.state.to_vec(),
             ped: self.ped.as_ref().map(PedState::info),
+            vehicle: self.vehicle.as_ref().map(|v| v.info()),
         }
     }
 
@@ -253,6 +270,7 @@ impl Entities {
                 resource: n.resource.to_string(),
                 last_move: now,
                 move_grace_until: now + TELEPORT_GRACE,
+                move_budget: MOVE_SLACK,
                 ped: (n.kind == EntityKind::Ped).then(|| PedState {
                     health: cfg.ped_health.max(1),
                     max_health: cfg.ped_health.max(1),
@@ -260,6 +278,9 @@ impl Entities {
                     anchor: n.pos,
                     brain: Brain::new(id as u64),
                 }),
+                vehicle: (n.kind == EntityKind::Vehicle).then(|| crate::vehicles::VehicleState::new(&cfg.vehicles)),
+                impact: None,
+                crash_settled: None,
             },
         );
         Ok(id)
@@ -308,6 +329,9 @@ impl Entities {
         let e = self.map.get_mut(&vehicle).ok_or("véhicule introuvable")?;
         if e.kind != EntityKind::Vehicle {
             return Err("ce n'est pas un véhicule".into());
+        }
+        if e.vehicle.as_ref().is_some_and(|v| v.destroyed) {
+            return Err("véhicule détruit".into());
         }
         match e.seats.get(seat as usize) {
             None => return Err("place inexistante".into()),
@@ -409,7 +433,14 @@ impl Entities {
             return Err(MoveError::Ignored);
         }
         let now = Instant::now();
+        // Position impossible : le client est corrigé. Pendant la correction
+        // (ou juste après une téléportation par le serveur), les positions
+        // encore en route sont ignorées sans nouvelle correction ; elles ne
+        // sont jamais acceptées sans contrôle.
         let refused = |e: &mut Entity| {
+            if now < e.move_grace_until {
+                return MoveError::Ignored;
+            }
             e.move_grace_until = now + Duration::from_secs(1);
             MoveError::Refused { back: e.pos, heading: e.heading }
         };
@@ -421,20 +452,49 @@ impl Entities {
                 return Err(refused(e));
             }
         }
-        if now >= e.move_grace_until {
+        if e.vehicle.as_ref().is_some_and(|v| v.destroyed) {
+            return Err(MoveError::Ignored); // une épave ne roule plus
+        }
+        {
             let max_speed = match e.kind {
+                EntityKind::Vehicle if e.vehicle.as_ref().is_some_and(|v| v.engine_dead()) => {
+                    cfg.vehicles.dead_engine_speed.min(cfg.max_vehicle_speed)
+                }
                 EntityKind::Vehicle => cfg.max_vehicle_speed,
                 EntityKind::Ped => cfg.max_ped_speed,
                 EntityKind::Object => max_speed_on_foot,
             };
-            let dt = now.saturating_duration_since(e.last_move).as_secs_f32().max(0.05);
-            if pos.distance(e.pos) > max_speed * dt + 5.0 {
+            // Budget de distance : il se remplit à la vitesse maximale et
+            // tolère une rafale (gigue du réseau), mais une marge par message
+            // ne s'additionne pas : 20 messages par seconde ne donnent pas
+            // 20 fois la marge.
+            let dt = now.saturating_duration_since(e.last_move).as_secs_f32();
+            let cap = max_speed * MOVE_BURST_SECS + MOVE_SLACK;
+            let budget = (e.move_budget + max_speed * dt).min(cap);
+            let d = pos.distance(e.pos);
+            if d > budget {
+                e.move_budget = cap;
                 return Err(refused(e));
             }
+            e.move_budget = budget - d;
         }
         e.pos = pos;
         e.heading = heading;
         e.last_move = now;
+        if let Some(v) = e.vehicle.as_mut() {
+            if now < e.move_grace_until {
+                v.motion.reset(); // téléporté : pas de vitesse à mesurer
+            } else if cfg.vehicles.enabled {
+                let added = v.motion.observe(pos, now, cfg.vehicles.crash_delta_v);
+                if added > 0.0 {
+                    let after = v.motion.episode();
+                    e.impact = Some((e.impact.map_or(after - added, |(before, _)| before), after));
+                }
+                if let Some(total) = v.motion.settled() {
+                    e.crash_settled = Some(total);
+                }
+            }
+        }
         Ok(e.ped.as_mut().is_some_and(|p| finish_if_arrived(p, pos)))
     }
 
@@ -620,6 +680,25 @@ mod tests {
         let far = Vec3::new(5000.0, 0.0, 0.0);
         assert!(matches!(es.client_move(&cfg, 10.0, 1, v, far, 0.0, |_| None), Err(MoveError::Refused { .. })));
         assert_eq!(es.get(v).unwrap().pos, p);
+        // Pendant la correction, une position impossible n'est pas acceptée
+        // pour autant (autrefois : une seconde sans aucun contrôle).
+        assert_eq!(es.client_move(&cfg, 10.0, 1, v, far, 0.0, |_| None), Err(MoveError::Ignored));
+        assert_eq!(es.get(v).unwrap().pos, p);
+
+        // Moteur détruit : au pas ; épave : immobile, et personne n'y monte.
+        let e = es.get_mut(v).unwrap();
+        e.move_grace_until = Instant::now();
+        e.vehicle.as_mut().unwrap().set(None, Some(0));
+        let mut x = 1.0;
+        let mut refused = false;
+        for _ in 0..40 {
+            x += 2.0; // 40 m/s demandés, 5 m/s permis
+            refused |= es.client_move(&cfg, 10.0, 1, v, Vec3::new(x, 0.0, 0.0), 0.0, |_| None).is_err();
+        }
+        assert!(refused, "un moteur mort ne roule pas à 40 m/s");
+        es.leave(1);
+        es.get_mut(v).unwrap().vehicle.as_mut().unwrap().set(Some(0), None);
+        assert_eq!(es.enter(&cfg, 2, Vec3::default(), v, 0, false), Err("véhicule détruit".into()));
     }
 
     #[test]

@@ -61,6 +61,10 @@ struct Game {
     download: Option<DownloadStats>,
     /// Simulation des PNJ dont ce client est propriétaire.
     brains: HashMap<EntityId, Brain>,
+    /// Outil de test : déplacement en ligne droite à cette vitesse (m/s) au
+    /// lieu du cercle (`!foncer`, `!stop`, `!cercle`).
+    drive: Option<f32>,
+    last_tick_at: Instant,
 }
 
 /// Avancement des téléchargements d'assets.
@@ -121,6 +125,8 @@ pub async fn run(server: &str, name: &str, identity: &Identity, password: Option
         downloader: None,
         download: None,
         brains: HashMap::new(),
+        drive: None,
+        last_tick_at: Instant::now(),
     };
 
     let mut lines = spawn_stdin();
@@ -172,10 +178,19 @@ impl Game {
         // Déplacement simulé en cercle (remplacé par le vrai personnage dans le jeu).
         {
             let mut s = self.state.lock().unwrap();
-            let (t, off) = self.circle();
-            let c = s.center;
-            s.pos = Vec3::new(c.x + off.x, c.y + off.y, c.z);
-            s.heading = (t.to_degrees() + 90.0) % 360.0;
+            let now = Instant::now();
+            let dt = now.saturating_duration_since(self.last_tick_at).as_secs_f32().min(0.25);
+            self.last_tick_at = now;
+            if let Some(v) = self.drive {
+                s.center.x += v * dt;
+                s.pos = s.center;
+                s.heading = 270.0;
+            } else {
+                let (t, off) = self.circle();
+                let c = s.center;
+                s.pos = Vec3::new(c.x + off.x, c.y + off.y, c.z);
+                s.heading = (t.to_degrees() + 90.0) % 360.0;
+            }
             let (pos, heading) = (s.pos, s.heading);
             // Positions des entités que ce client simule, envoyées en un message.
             let mut owned: Vec<EntityPos> = Vec::new();
@@ -422,6 +437,27 @@ impl Game {
             }
             ServerMsg::Shot { shooter, weapon, hit } => {
                 self.scripts.trigger("shotFired", &json!({ "shooter": shooter, "weapon": weapon, "hit": hit }));
+            }
+            ServerMsg::VehicleUpdate { id, vehicle } => {
+                let state = if vehicle.destroyed {
+                    " — détruit".to_string()
+                } else if vehicle.engine == 0 {
+                    " — moteur hors service".to_string()
+                } else {
+                    String::new()
+                };
+                println!("[véhicule] #{id} carrosserie {} moteur {}{state}", vehicle.body, vehicle.engine);
+                if let Some(e) = self.state.lock().unwrap().entities.get_mut(&id) {
+                    e.vehicle = Some(vehicle);
+                }
+                self.scripts.trigger(
+                    "vehicleUpdated",
+                    &json!({ "id": id, "body": vehicle.body, "engine": vehicle.engine, "destroyed": vehicle.destroyed }),
+                );
+            }
+            ServerMsg::Explosion { pos, radius } => {
+                println!("[explosion] ({:.1}, {:.1}, {:.1}) rayon {radius:.0} m", pos.x, pos.y, pos.z);
+                self.scripts.trigger("explosion", &json!({ "pos": pos, "radius": radius }));
             }
             ServerMsg::Kicked { reason } => {
                 println!("Expulsé : {reason}");
@@ -718,7 +754,7 @@ impl Game {
         let msg = match text {
             "!quit" => return false,
             "!help" => {
-                println!("texte → chat | /cmd → commande | !event nom {{json}} → événement serveur | !scripts | !assets | !ping | !entities | !armes | !arme <nom> | !tirer … | !rafale … | !recharger | !id | !quit");
+                println!("texte → chat | /cmd → commande | !event nom {{json}} → événement serveur | !scripts | !assets | !ping | !entities | !armes | !arme <nom> | !tirer … | !rafale … | !recharger | !foncer <m/s> | !stop | !cercle | !id | !quit");
                 return true;
             }
             // Outil de test : envoie une fausse position, comme un tricheur. Le
@@ -732,6 +768,34 @@ impl Game {
                 } else {
                     println!("usage : !forcer <id> <x> <y>");
                 }
+                return true;
+            }
+            // Outils de test de conduite : ligne droite à v m/s, arrêt net
+            // (un choc pour le serveur), retour au cercle.
+            _ if text.starts_with("!foncer ") => {
+                match text[8..].trim().parse::<f32>() {
+                    Ok(v) if v.is_finite() => {
+                        let mut s = self.state.lock().unwrap();
+                        s.center = s.pos;
+                        self.drive = Some(v);
+                        println!("[test] en ligne droite à {v} m/s");
+                    }
+                    _ => println!("usage : !foncer <m/s>"),
+                }
+                return true;
+            }
+            "!stop" => {
+                let mut s = self.state.lock().unwrap();
+                s.center = s.pos;
+                self.drive = Some(0.0);
+                println!("[test] arrêt net");
+                return true;
+            }
+            "!cercle" => {
+                let (_, off) = self.circle();
+                let mut s = self.state.lock().unwrap();
+                s.center = Vec3::new(s.pos.x - off.x, s.pos.y - off.y, s.pos.z);
+                self.drive = None;
                 return true;
             }
             "!armes" => {
@@ -762,7 +826,7 @@ impl Game {
                             return true;
                         }
                     },
-                    ("pnj", Some(id)) => match s.entities.get(&id) {
+                    ("pnj" | "vehicule", Some(id)) => match s.entities.get(&id) {
                         Some(e) => (Some(Target::Entity(id)), e.pos),
                         None => {
                             println!("entité #{id} inconnue ou hors de portée");
@@ -771,7 +835,7 @@ impl Game {
                     },
                     ("air", _) => (None, Vec3::new(s.pos.x + 10.0, s.pos.y, s.pos.z + 2.0)),
                     _ => {
-                        println!("usage : !tirer joueur|pnj <id> [tete] | !tirer air | !rafale joueur|pnj <id> <n>");
+                        println!("usage : !tirer joueur|pnj|vehicule <id> [tete] | !tirer air | !rafale joueur|pnj|vehicule <id> <n>");
                         return true;
                     }
                 };
@@ -802,6 +866,7 @@ impl Game {
                     let owner = e.owner.map(|o| format!("#{o}")).unwrap_or_else(|| "serveur".into());
                     let state: Vec<String> = e.state.iter().map(|(k, v)| format!("{k}={v}")).collect();
                     let ped = e.ped.as_ref().map(|p| format!(" santé {}/{} tâche {:?}", p.health, p.max_health, p.task)).unwrap_or_default();
+                    let ped = ped + &e.vehicle.map(|v| format!(" carrosserie {} moteur {}{}", v.body, v.engine, if v.destroyed { " (épave)" } else { "" })).unwrap_or_default();
                     println!(
                         "  #{id} {:?} {} ({:.1}, {:.1}, {:.1}) simulé par {owner} places {:?}{ped} {}",
                         e.kind, e.model, e.pos.x, e.pos.y, e.pos.z, e.seats, state.join(" ")

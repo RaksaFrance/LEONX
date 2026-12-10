@@ -1,11 +1,17 @@
 use leonx_sdk::prelude::*;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use leonx_sdk::vehicles::VehicleDestroyed;
+
+/// Secondes avant de retirer une épave.
+const WRECK_SECS: u32 = 30;
 
 thread_local! {
     /// Identifiant du joueur → véhicule qu'il a fait apparaître (un seul à la
     /// fois : pas d'accumulation de véhicules abandonnés).
     static SPAWNED: RefCell<HashMap<String, Entity>> = RefCell::new(HashMap::new());
+    /// Épaves : (véhicule, secondes avant de les retirer).
+    static WRECKS: RefCell<Vec<(Entity, u32)>> = const { RefCell::new(Vec::new()) };
 }
 
 pub fn start() {
@@ -83,6 +89,47 @@ pub fn start() {
     on("playerDropped", |e: PlayerDropped| {
         if let Some(v) = SPAWNED.with(|s| s.borrow_mut().remove(&e.license)) {
             v.delete();
+            global_state().set("vehicles", SPAWNED.with(|s| s.borrow().len()));
+        }
+    });
+
+    // Réparation : le véhicule où l'on est, sinon le plus proche.
+    command_restricted("reparer", |c| {
+        let Some(p) = c.player() else { return c.reply("Commande réservée aux joueurs.") };
+        let v = p.vehicle().map(|(v, _)| v).or_else(|| {
+            p.position().and_then(|pos| entities::closest_vehicle(pos, 10.0)).map(|v| v.entity())
+        });
+        match v {
+            Some(v) => match v.repair() {
+                Ok(()) => {
+                    WRECKS.with(|w| w.borrow_mut().retain(|(x, _)| *x != v));
+                    c.reply("Véhicule réparé.")
+                }
+                Err(e) => c.reply(&format!("Impossible : {e}")),
+            },
+            None => c.reply("Aucun véhicule à moins de 10 m."),
+        }
+    });
+
+    on("vehicleDestroyed", |e: VehicleDestroyed| {
+        let plate: String = e.entity().state().get("plate").unwrap_or_else(|| "?".into());
+        let by = e.attacker.map(|a| format!(" par {}", Player(a).name())).unwrap_or_default();
+        server::broadcast(&format!("Le véhicule {plate} a été détruit{by}."));
+        WRECKS.with(|w| w.borrow_mut().push((e.entity(), WRECK_SECS)));
+    });
+
+    // Les épaves disparaissent au bout d'un moment (et libèrent la place).
+    every(1000, || {
+        let gone: Vec<Entity> = WRECKS.with(|w| {
+            let mut w = w.borrow_mut();
+            w.iter_mut().for_each(|(_, left)| *left = left.saturating_sub(1));
+            let gone = w.iter().filter(|(_, left)| *left == 0).map(|(v, _)| *v).collect();
+            w.retain(|(_, left)| *left > 0);
+            gone
+        });
+        for v in gone {
+            v.delete();
+            SPAWNED.with(|s| s.borrow_mut().retain(|_, x| *x != v));
             global_state().set("vehicles", SPAWNED.with(|s| s.borrow().len()));
         }
     });

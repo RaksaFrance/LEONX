@@ -39,8 +39,12 @@ de leur forum et de guides d'hébergeurs (sources en fin de page). Les protectio
 | Cadence de tir et munitions modifiées (« rapid fire », munitions infinies) | Mitraillage impossible | Cadence, chargeur, réserve et rechargement comptés par le serveur (25 % de marge pour la latence) | fait |
 | Tirs à travers la carte, « magic bullet » | Joueurs tués hors de vue | Portée de l'arme et point d'impact comparés à la position que le serveur connaît de la cible | fait (sans ligne de vue) |
 | Rafales de tirs impossibles, « aimbot » | Triche | Expulsion au-delà de `max_invalid_shots` tirs refusés par minute ; part de tirs à la tête anormale signalée ; journal limité pour ne pas être noyé | rafales : fait ; aimbot : alerte seulement |
-| Explosions créées par un client (spam d'explosions) | Morts en masse, crash des clients | Aucun message réseau ne permet à un client de créer une explosion | fait |
+| Explosions créées par un client (spam d'explosions) | Morts en masse, crash des clients | Aucun message réseau ne permet à un client de créer une explosion : seul le serveur en crée (véhicule détruit, script) ; explosions en chaîne bornées (32) | fait |
 | Joueur mort qui continue d'agir | Désynchronisation, triche | Mort décidée par le serveur : positions, tirs et entrée en véhicule ignorés jusqu'à la réapparition | fait |
+| Véhicules abîmés ou réparés par le client (« godmode » de véhicule, réparation instantanée) | Triche, véhicules indestructibles | Carrosserie et moteur tenus par le serveur ; les chocs sont déduits par le serveur des positions (perte de vitesse brutale), les tirs vérifiés comme sur les joueurs ; seul un script répare | fait |
+| Véhicule au moteur détruit qui roule quand même | Triche | Vitesse bornée par le serveur (`dead_engine_speed`) ; une épave ne bouge plus et personne n'y monte | fait |
+| Marge de vitesse ajoutée à chaque message | Un client qui envoie 20 positions par seconde gagne 20 fois la marge | Budget de distance par entité : la vitesse moyenne reste bornée, seule une courte rafale est tolérée | fait |
+| Positions acceptées sans contrôle juste après une correction ou une téléportation | Téléportation libre pendant la « période de grâce » | Pendant une correction, les positions impossibles sont ignorées, jamais acceptées (joueurs et entités) | fait |
 
 ## Côté client
 

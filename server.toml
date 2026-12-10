@@ -55,6 +55,21 @@ enter_distance = 10.0     # mètres : distance max pour monter dans un véhicule
 max_peds = 512            # PNJ au maximum (ils coûtent plus cher à simuler)
 max_ped_speed = 12.0      # m/s : un PNJ plus rapide est replacé
 
+# Dégâts des véhicules (décidés par le serveur : tirs, chocs, explosions)
+[entities.vehicles]
+enabled = true
+body_health = 1000
+engine_health = 1000
+crash_delta_v = 10.0           # m/s perdus en moins de 0,7 s : c'est un choc
+crash_damage = 25.0            # dégâts au véhicule par m/s au-delà
+occupant_delta_v = 15.0        # à partir de ce choc, les occupants sont blessés…
+occupant_damage = 8.0          # …de tant par m/s au-delà
+dead_engine_speed = 5.0        # m/s max avec le moteur détruit
+explosion_radius = 8.0
+explosion_damage = 250         # au centre, décroît jusqu'au bord
+explosion_vehicle_factor = 3.0 # les véhicules encaissent 3 fois plus
+engine_share = 0.5             # part des dégâts reçue par le moteur
+
 # --- Streaming d'assets (dossier stream/ des resources) ---
 [streaming]
 max_file_mb = 16              # par fichier (les textures énormes font planter le jeu)
@@ -105,7 +120,7 @@ inherits = ["moderator"]
 allow = ["command", "leonx"]    # toutes les commandes, toutes les permissions leonx.*
 
 [permissions.groups.vip]          # exemple : faire apparaître des véhicules
-allow = ["command.car", "command.pnj", "command.arme"]
+allow = ["command.car", "command.pnj", "command.arme", "command.reparer"]
 
 [permissions.players]
 # "license:0123456789abcdef0123456789abcdef01234567" = ["admin"]

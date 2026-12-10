@@ -3,7 +3,7 @@
 //! Elles agissent ici sur un joueur simulé. Le futur client GTA VI fournira
 //! les mêmes natives, branchées sur le moteur du jeu.
 
-use leonx_protocol::{Bag, ClientMsg, EntityId, EntityInfo, EntityKind, PlayerId, StreamAsset, Target, Vec3, WeaponSlot};
+use leonx_protocol::{Bag, ClientMsg, EntityId, EntityInfo, EntityKind, PlayerId, StreamAsset, Target, Vec3, VehicleInfo, WeaponSlot};
 use leonx_protocol::ped::{PedInfo, TaskJson};
 use leonx_script_host::Natives;
 use serde::de::DeserializeOwned;
@@ -33,6 +33,8 @@ pub struct ClientEntity {
     pub state: BTreeMap<String, String>,
     /// PNJ seulement : santé et tâche.
     pub ped: Option<PedInfo>,
+    /// Véhicules seulement : santé.
+    pub vehicle: Option<VehicleInfo>,
 }
 
 impl ClientEntity {
@@ -46,13 +48,15 @@ impl ClientEntity {
             seats: e.seats,
             state: e.state.into_iter().collect(),
             ped: e.ped,
+            vehicle: e.vehicle,
         }
     }
 
     pub fn to_json(&self, id: EntityId) -> Value {
         json!({ "id": id, "kind": self.kind, "model": self.model, "pos": self.pos, "heading": self.heading,
                 "owner": self.owner, "seats": self.seats,
-                "ped": self.ped.as_ref().map(|p| json!({ "health": p.health, "max_health": p.max_health, "dead": p.is_dead(), "task": TaskJson::from(&p.task) })) })
+                "ped": self.ped.as_ref().map(|p| json!({ "health": p.health, "max_health": p.max_health, "dead": p.is_dead(), "task": TaskJson::from(&p.task) })),
+                "vehicle": self.vehicle })
     }
 }
 

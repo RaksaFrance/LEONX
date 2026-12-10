@@ -13,6 +13,7 @@ mod net;
 mod perms;
 mod ratelimit;
 mod streaming;
+mod vehicles;
 mod world;
 
 use config::Config;
@@ -35,6 +36,8 @@ const MAX_NAME_LEN: usize = 32;
 const MAX_CHAT_LEN: usize = 256;
 /// Délai sans contrôle de vitesse après l'apparition.
 const SPAWN_GRACE: Duration = Duration::from_secs(5);
+/// Gabarit toléré autour d'un véhicule visé (m), en plus de `hit_tolerance`.
+const VEHICLE_SIZE: f32 = 3.0;
 /// Tolérance de déplacement (mètres) pour la gigue réseau.
 const MOVE_TOLERANCE: f32 = 5.0;
 /// Les propriétaires réseau sont réévalués tous les N ticks.
@@ -648,15 +651,20 @@ impl Server {
                 ShotTarget::Player(t) if t == id => Err("tir sur soi-même".to_string()),
                 ShotTarget::Player(_) if !combat.pvp => return,
                 ShotTarget::Player(t) => match w.players.get(&t) {
-                    Some(v) if !v.is_dead() => Ok(v.pos),
+                    Some(v) if !v.is_dead() => Ok((v.pos, 0.0)),
                     _ => return, // déjà mort ou parti : tir perdu, sans soupçon
                 },
                 ShotTarget::Entity(e) => match w.entities.get(e) {
-                    Some(ent) if ent.ped.as_ref().is_some_and(|p| !p.is_dead()) => Ok(ent.pos),
-                    _ => return, // véhicules et objets : pas de dégâts pour l'instant
+                    Some(ent) if ent.ped.as_ref().is_some_and(|p| !p.is_dead()) => Ok((ent.pos, 0.0)),
+                    // Un véhicule est plus grand qu'un piéton : on tolère son gabarit.
+                    Some(ent) if ent.vehicle.as_ref().is_some_and(|v| !v.destroyed) => Ok((ent.pos, VEHICLE_SIZE)),
+                    _ => return, // objets et épaves : pas de dégâts
                 },
             };
-            match target_pos.and_then(|t| combat::validate_hit(&def, shooter, t, hit, combat.hit_tolerance)) {
+            // Pas de « tête » sur un véhicule (ni dans les statistiques de visée).
+            let headshot = headshot && !matches!(target_pos, Ok((_, extra)) if extra > 0.0);
+            let tolerance = combat.hit_tolerance;
+            match target_pos.and_then(|(t, extra)| combat::validate_hit(&def, shooter, t, hit, tolerance + extra)) {
                 Ok(()) => {
                     let p = w.players.get_mut(&id).expect("vérifié ci-dessus");
                     if let Some(ratio) = p.loadout.record_hit(headshot && !def.is_melee(), combat) {
@@ -666,22 +674,26 @@ impl Server {
                             ratio * 100.0
                         );
                     }
-                    Ok((target, weapon, def.damage(headshot)))
+                    Ok((target, weapon, def.damage(headshot), headshot))
                 }
                 Err(e) => Err(e),
             }
         };
-        let (target, weapon, damage) = match checked {
+        let (target, weapon, damage, headshot) = match checked {
             Ok(c) => c,
             Err(why) => return self.refuse_shot(id, &why, true),
         };
 
-        let (victim, ped) = match target {
-            ShotTarget::Player(t) => (Some(t), None),
-            ShotTarget::Entity(e) => (None, Some(e)),
+        let is_vehicle = matches!(target, ShotTarget::Entity(e)
+            if self.world().entities.get(e).is_some_and(|x| x.vehicle.is_some()));
+        let (victim, ped, vehicle) = match target {
+            ShotTarget::Player(t) => (Some(t), None, None),
+            ShotTarget::Entity(e) if is_vehicle => (None, None, Some(e)),
+            ShotTarget::Entity(e) => (None, Some(e), None),
         };
         let payload = json!({
-            "attacker": id, "victim": victim, "ped": ped, "weapon": weapon, "damage": damage, "headshot": headshot,
+            "attacker": id, "victim": victim, "ped": ped, "vehicle": vehicle, "weapon": weapon, "damage": damage,
+            "headshot": headshot,
         });
         if self.scripts.trigger("weaponDamage", &payload) {
             return; // annulé par un script (zone protégée…)
@@ -697,6 +709,7 @@ impl Server {
                 let (health, armor) = combat::apply_damage(v.health, v.armor, damage);
                 let _ = w.set_player_health(t, health, Some(armor), Some(id), Some(&weapon));
             }
+            ShotTarget::Entity(e) if is_vehicle => w.damage_vehicle(e, damage, Some(id), &weapon),
             ShotTarget::Entity(e) => {
                 let Some(health) = w.entities.get(e).and_then(|x| x.ped.as_ref()).map(|p| p.health) else { return };
                 if health == 0 {
@@ -731,21 +744,24 @@ impl Server {
         let mut w = self.world();
         let Some(p) = w.players.get_mut(&id) else { return };
         let now = Instant::now();
-        if now >= p.move_grace_until {
-            let dt = now.saturating_duration_since(p.last_move).as_secs_f32().max(0.05);
-            let allowed = max_speed * dt + MOVE_TOLERANCE;
-            if pos.distance(p.pos) > allowed {
-                let back = p.pos;
-                p.grant_move_grace(Duration::from_secs(1));
-                tracing::warn!(
-                    "{} (#{id}) : déplacement impossible ({:.0} m en {:.2} s), position corrigée",
-                    p.name,
-                    pos.distance(back),
-                    dt
-                );
-                w.send(id, ServerMsg::Teleport { pos: back });
+        let dt = now.saturating_duration_since(p.last_move).as_secs_f32().max(0.05);
+        let allowed = max_speed * dt + MOVE_TOLERANCE;
+        if pos.distance(p.pos) > allowed {
+            // Correction en cours (ou téléportation par le serveur) : les
+            // positions encore en route sont ignorées, jamais acceptées sans contrôle.
+            if now < p.move_grace_until {
                 return;
             }
+            let back = p.pos;
+            p.grant_move_grace(Duration::from_secs(1));
+            tracing::warn!(
+                "{} (#{id}) : déplacement impossible ({:.0} m en {:.2} s), position corrigée",
+                p.name,
+                pos.distance(back),
+                dt
+            );
+            w.send(id, ServerMsg::Teleport { pos: back });
+            return;
         }
         p.pos = pos;
         p.heading = heading;
@@ -765,6 +781,25 @@ impl Server {
                 w.move_occupants(&occupants, pos);
                 if arrived {
                     w.ped_task_done(id);
+                }
+                // Choc mesuré par le serveur sur les positions du véhicule.
+                // Le véhicule encaisse au fur et à mesure…
+                if let Some((before, after)) = w.entities.get_mut(id).and_then(|e| e.impact.take()) {
+                    tracing::debug!("véhicule #{id} : choc ({after:.1} m/s au-delà du seuil)");
+                    w.damage_vehicle(id, cfg.vehicles.crash(before, after), None, "collision");
+                }
+                // …les occupants une fois le choc terminé, d'un coup.
+                if let Some(total) = w.entities.get_mut(id).and_then(|e| e.crash_settled.take()) {
+                    let to_occupants = cfg.vehicles.crash_occupants(total);
+                    let still_inside: Vec<PlayerId> =
+                        w.entities.get(id).map(|e| e.occupants().collect()).unwrap_or_default();
+                    for o in still_inside {
+                        let Some(p) = w.players.get(&o).filter(|p| !p.is_dead()) else { continue };
+                        if to_occupants > 0 {
+                            let (health, armor) = combat::apply_damage(p.health, p.armor, to_occupants);
+                            let _ = w.set_player_health(o, health, Some(armor), None, Some("collision"));
+                        }
+                    }
                 }
             }
             Err(entities::MoveError::Ignored) => {}
