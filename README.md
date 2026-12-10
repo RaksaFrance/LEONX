@@ -10,7 +10,7 @@ serveur, launcher, client et scripts.
 
 ## Ce qui marche aujourd'hui
 
-- **Serveur dédié** : connexions TCP, pseudos, slots, tick à 20 Hz, synchronisation des
+- **Serveur dédié** : connexions QUIC sur UDP chiffrées (TLS 1.3), pseudos, slots, tick à 20 Hz, synchronisation des
   positions avec culling par distance, console (`status`, `say`, `kick`, `start/stop/restart`).
 - **API HTTP** : `/info.json` et `/players.json` (port de jeu + 1).
 - **Scripts en Rust** compilés en WebAssembly et exécutés avec [wasmtime] :
@@ -194,7 +194,8 @@ définissent dans [resources/leonx-core/src/shared.rs](resources/leonx-core/src/
 `license:` + l'empreinte de sa clé publique (comme le `license:` de FiveM). À chaque
 connexion, le serveur envoie un défi aléatoire que le client signe : personne ne
 peut prendre l'identifiant d'un autre sans voler son fichier de clé, et une
-signature interceptée ne resservira pas. Le pseudo n'est qu'un affichage.
+signature interceptée ne resservira pas. Le pseudo n'est qu'un affichage. La signature est aussi
+liée à la session chiffrée (voir « Réseau » plus bas).
 
 Le joueur voit son identifiant à la connexion et avec `!id`. Pour tester
 plusieurs comptes sur un même PC : `leonx-client --profile bob`.
@@ -244,8 +245,37 @@ La resource `leonx-admin` donne les mêmes outils en jeu aux joueurs autorisés 
 **Limites actuelles.**
 - L'identité est une clé par PC, sans compte central : un joueur banni peut
   créer une nouvelle clé. Le bannissement vise donc aussi son IP (sauf 127.0.0.1).
-- La connexion est authentifiée mais pas chiffrée. Le mot de passe du serveur
-  circule en clair : ce n'est pas une protection forte.
+- La première connexion à un serveur fait confiance à son empreinte (comme SSH) :
+  sur un réseau piégé dès ce moment-là, le joueur peut tomber sur un faux serveur.
+  Comparez l'empreinte avec celle donnée par l'administrateur (le launcher l'affiche).
+
+### Réseau : QUIC sur UDP, chiffré
+
+Le jeu passe par **QUIC** ([quinn]), sur le port UDP `port` (30120 par défaut).
+Le port TCP `port + 1` sert l'API HTTP et les scripts client. **Ouvrez donc
+30120/UDP et 30121/TCP** dans le pare-feu ou la box.
+
+- **Deux canaux sur une même connexion.** Un flux fiable et ordonné pour ce qui
+  ne doit pas se perdre (chat, événements, entités, places), et des
+  datagrammes pour les positions et les snapshots. Un paquet de position perdu
+  n'est pas renvoyé : le suivant le remplace 50 ms plus tard, sans bloquer le
+  reste (avec TCP, un seul paquet perdu retardait tout). Les datagrammes arrivés
+  en retard sont écartés, et un snapshot trop gros est découpé pour tenir dans
+  un paquet.
+- **Chiffrement TLS 1.3.** Tout est chiffré, mot de passe du serveur compris.
+- **Identité du serveur.** Au premier lancement, le serveur crée
+  `leonx-server.key` (certificat et clé, à garder et à sauvegarder) et affiche
+  son empreinte. Le client retient l'empreinte d'un serveur à la première
+  connexion (`%APPDATA%\LEONX\known_servers.txt`, comme `known_hosts` de SSH)
+  et refuse ensuite un serveur qui en présente une autre. Si vous changez la clé
+  du serveur, les joueurs devront retirer la ligne correspondante.
+- **Authentification liée à la session.** La signature du joueur couvre aussi
+  une valeur tirée des clés de la session chiffrée : un intermédiaire qui
+  relaierait le défi ne pourrait pas réutiliser la réponse.
+- **Protections.** L'adresse du client est vérifiée avant toute connexion
+  (« retry » QUIC : pas d'usurpation d'IP ni d'amplification). Un client
+  n'ouvre qu'un seul flux, ses tampons sont bornés, et les datagrammes invalides
+  comptent comme abus. Un joueur qui ne répond plus pendant 15 s est retiré.
 
 ### Entités, véhicules et state bags
 
@@ -317,6 +347,7 @@ GTA VI les branchera sur le vrai personnage.
 ```
 crates/
   leonx-protocol      messages réseau partagés (trames longueur + postcard binaire)
+  leonx-net           transport : QUIC sur UDP, TLS 1.3, datagrammes, empreintes
   leonx-script-host   moteur de scripts : wasmtime, ABI, watchdog, mémoire, exports
   leonx-sdk           bibliothèque des scripts (on, emit, command, Player, server…)
   leonx-server        serveur dédié : boucle de jeu, natives, réseau, HTTP, console
@@ -346,6 +377,7 @@ docs/
 | `send_queue` | 512 | messages en attente par joueur avant déconnexion |
 | `password` | vide | mot de passe du serveur |
 | `whitelist` | false | seuls les joueurs ayant `leonx.join` entrent |
+| `server_key` | `leonx-server.key` | certificat et clé du serveur (créés au premier lancement, à garder) |
 | `[rate_limit]` | voir fichier | débit des messages, événements et chat ; taille max d'un événement |
 | `[permissions]` | voir fichier | groupes, héritage, membres (voir plus haut) |
 | `[entities]` | voir fichier | quotas, modèles autorisés, vitesse max des véhicules, distance pour monter |
@@ -361,10 +393,10 @@ Le futur client dans le jeu réutilisera le même moteur avec les natives de GTA
 - [x] Base de données pour les scripts
 - [x] Framework de jeu (`leonx-core`), dépendances et exports entre resources
 - [x] Protections contre les causes de crash connues de FiveM
-- [ ] Transport UDP
+- [x] Transport UDP (QUIC : flux fiable + datagrammes)
 - [x] Authentification des joueurs (clé Ed25519, identifiant `license:…`), mot de passe, liste blanche
 - [x] Permissions par groupes, commandes réservées, bannissements
-- [ ] Chiffrement de la connexion (aujourd'hui : authentifiée mais en clair)
+- [x] Chiffrement de la connexion (TLS 1.3), empreinte du serveur retenue par le client
 - [ ] Comptes LEONX centralisés (aujourd'hui : une clé par PC, voir limites)
 - [x] Entités et véhicules, propriété réseau, state bags
 - [ ] Client dans le jeu, quand une version PC de GTA VI existera
@@ -374,3 +406,4 @@ Le futur client dans le jeu réutilisera le même moteur avec les natives de GTA
 MIT
 
 [wasmtime]: https://wasmtime.dev
+[quinn]: https://github.com/quinn-rs/quinn

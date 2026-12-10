@@ -4,7 +4,7 @@ use crate::natives::{ClientNatives, ClientState, RemotePlayer, TokenBucket};
 use crate::{connect, resources, Session};
 use leonx_protocol::auth::Identity;
 use crate::natives::ClientEntity;
-use leonx_protocol::{read_msg, Bag, ClientMsg, ClientResource, ServerMsg, Vec3, MAX_FRAME_LEN};
+use leonx_protocol::{Bag, ClientMsg, ClientResource, ServerMsg, Vec3};
 use leonx_script_host::{CompiledModule, Limits, Manifest, ScriptHost};
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap};
@@ -46,10 +46,13 @@ struct Game {
     http_host: String,
     start: Instant,
     license: String,
+    /// Dernier tick de snapshot appliqué.
+    last_tick: u64,
 }
 
 pub async fn run(server: &str, name: &str, identity: &Identity, password: Option<&str>) -> anyhow::Result<()> {
-    let Session { mut reader, out, player_id, server_name } = connect(server, name, identity, password).await?;
+    let Session { incoming: mut srv_rx, out, player_id, server_name, link } =
+        connect(server, name, identity, password, true).await?;
     println!("Connecté à « {server_name} » ({server}) en tant que {name} (#{player_id}). Tapez !help.");
     println!("Votre identifiant : {} (!id pour le revoir)", identity.license());
 
@@ -81,16 +84,9 @@ pub async fn run(server: &str, name: &str, identity: &Identity, password: Option
         http_host: server.rsplit_once(':').map(|(h, _)| h).unwrap_or(server).to_string(),
         start: Instant::now(),
         license: identity.license(),
+        last_tick: 0,
     };
 
-    let (srv_tx, mut srv_rx) = mpsc::unbounded_channel::<ServerMsg>();
-    tokio::spawn(async move {
-        while let Ok(Some(msg)) = read_msg::<ServerMsg, _>(&mut reader, MAX_FRAME_LEN).await {
-            if srv_tx.send(msg).is_err() {
-                break;
-            }
-        }
-    });
     let mut lines = spawn_stdin();
     let mut ticker = tokio::time::interval(TICK);
 
@@ -113,7 +109,11 @@ pub async fn run(server: &str, name: &str, identity: &Identity, password: Option
             },
         }
     }
-    println!("Déconnecté.");
+    match Session::end_reason(&link) {
+        Some(reason) if reason != "déconnexion" => println!("Déconnecté : {reason}."),
+        _ => println!("Déconnecté."),
+    }
+    link.close().await;
     Ok(())
 }
 
@@ -193,7 +193,14 @@ impl Game {
                 println!("← {name} est parti");
                 self.scripts.trigger("playerLeft", &json!({ "id": id, "name": name }));
             }
-            ServerMsg::Snapshot { players, entities, .. } => {
+            ServerMsg::Snapshot { tick, players, entities } => {
+                // Datagrammes : un snapshot peut arriver en retard (on l'ignore) ou
+                // en plusieurs morceaux portant le même tick.
+                if tick < self.last_tick {
+                    return true;
+                }
+                let new_tick = tick > self.last_tick;
+                self.last_tick = tick;
                 let mut s = self.state.lock().unwrap();
                 let local = s.local_id;
                 for e in entities {
@@ -205,8 +212,10 @@ impl Game {
                         }
                     }
                 }
-                for p in s.players.values_mut() {
-                    p.visible = false;
+                if new_tick {
+                    for p in s.players.values_mut() {
+                        p.visible = false;
+                    }
                 }
                 for p in players {
                     if let Some(r) = s.players.get_mut(&p.id) {

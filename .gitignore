@@ -12,3 +12,6 @@
 
 # Réglages locaux de Claude Code
 .claude/settings.local.json
+
+# Clés (serveur : leonx-server.key ; ne jamais publier)
+*.key

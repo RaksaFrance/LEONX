@@ -12,18 +12,25 @@
 //! 3. client → `Auth { public_key, signature, password }` : signature de
 //!    [`challenge_message`]
 //! 4. serveur → `Welcome` ou `Rejected`
+//!
+//! La signature couvre aussi une valeur tirée de la session chiffrée (QUIC /
+//! TLS 1.3, voir `leonx-net`) : un intermédiaire qui relaierait le défi vers
+//! le vrai serveur a une autre session, donc une autre valeur, et sa
+//! signature relayée est refusée.
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256};
 
 /// Préfixe signé avec le défi : une signature LEONX ne peut servir à rien d'autre.
-const DOMAIN: &[u8] = b"LEONX-AUTH-v1\0";
+const DOMAIN: &[u8] = b"LEONX-AUTH-v2\0";
 
 /// Octets à signer pour répondre au défi `nonce`.
-pub fn challenge_message(nonce: &[u8; 32]) -> Vec<u8> {
-    let mut m = Vec::with_capacity(DOMAIN.len() + nonce.len());
+/// `binding` : valeur propre à la session chiffrée (vide hors session).
+pub fn challenge_message(nonce: &[u8; 32], binding: &[u8]) -> Vec<u8> {
+    let mut m = Vec::with_capacity(DOMAIN.len() + nonce.len() + binding.len());
     m.extend_from_slice(DOMAIN);
     m.extend_from_slice(nonce);
+    m.extend_from_slice(binding);
     m
 }
 
@@ -48,11 +55,11 @@ pub fn random_bytes<const N: usize>() -> [u8; N] {
 }
 
 /// Vérifie la réponse au défi. Renvoie l'identifiant du joueur.
-pub fn verify(public_key: &[u8; 32], nonce: &[u8; 32], signature: &[u8]) -> Result<String, &'static str> {
+pub fn verify(public_key: &[u8; 32], nonce: &[u8; 32], binding: &[u8], signature: &[u8]) -> Result<String, &'static str> {
     let key = VerifyingKey::from_bytes(public_key).map_err(|_| "clé publique invalide")?;
     let sig = Signature::from_slice(signature).map_err(|_| "signature invalide")?;
     // `verify_strict` refuse aussi les clés faibles et les signatures malléables.
-    key.verify_strict(&challenge_message(nonce), &sig).map_err(|_| "signature invalide")?;
+    key.verify_strict(&challenge_message(nonce, binding), &sig).map_err(|_| "signature invalide")?;
     Ok(license_of(public_key))
 }
 
@@ -82,8 +89,8 @@ impl Identity {
         license_of(&self.public_key())
     }
 
-    pub fn sign_challenge(&self, nonce: &[u8; 32]) -> Vec<u8> {
-        self.key.sign(&challenge_message(nonce)).to_bytes().to_vec()
+    pub fn sign_challenge(&self, nonce: &[u8; 32], binding: &[u8]) -> Vec<u8> {
+        self.key.sign(&challenge_message(nonce, binding)).to_bytes().to_vec()
     }
 }
 
@@ -95,8 +102,8 @@ mod tests {
     fn signed_challenge_is_accepted() {
         let id = Identity::generate();
         let nonce = random_bytes();
-        let sig = id.sign_challenge(&nonce);
-        assert_eq!(verify(&id.public_key(), &nonce, &sig), Ok(id.license()));
+        let sig = id.sign_challenge(&nonce, b"session");
+        assert_eq!(verify(&id.public_key(), &nonce, b"session", &sig), Ok(id.license()));
         assert!(is_license(&id.license()));
     }
 
@@ -105,12 +112,14 @@ mod tests {
         let id = Identity::generate();
         let other = Identity::generate();
         let nonce = random_bytes();
-        let sig = id.sign_challenge(&nonce);
+        let sig = id.sign_challenge(&nonce, b"session");
+        // Relais par un intermédiaire : autre session, autre valeur.
+        assert!(verify(&id.public_key(), &nonce, b"autre", &sig).is_err());
         // Rejeu sur une autre connexion (autre défi).
-        assert!(verify(&id.public_key(), &random_bytes(), &sig).is_err());
+        assert!(verify(&id.public_key(), &random_bytes(), b"session", &sig).is_err());
         // Usurpation : la clé publique d'un autre avec sa propre signature.
-        assert!(verify(&other.public_key(), &nonce, &sig).is_err());
-        assert!(verify(&id.public_key(), &nonce, &sig[..63]).is_err());
+        assert!(verify(&other.public_key(), &nonce, b"session", &sig).is_err());
+        assert!(verify(&id.public_key(), &nonce, b"session", &sig[..63]).is_err());
     }
 
     #[test]

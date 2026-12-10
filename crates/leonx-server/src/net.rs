@@ -1,14 +1,19 @@
-//! Connexions TCP des joueurs et API HTTP.
+//! Connexions des joueurs (QUIC sur UDP, voir `leonx-net`) et API HTTP.
 //!
 //! Protections appliquées ici, avant que quoi que ce soit n'atteigne la
 //! boucle de jeu :
+//! - adresse vérifiée avant toute connexion (« retry » QUIC) : impossible de
+//!   se faire passer pour une autre IP, ni d'utiliser le serveur pour
+//!   amplifier une attaque ;
+//! - connexion chiffrée (TLS 1.3) ;
 //! - authentification : le joueur prouve son identifiant (`license:…`) en
-//!   signant un défi aléatoire, et donne le mot de passe du serveur s'il y en a un ;
-//! - délai maximal pour le handshake ;
+//!   signant un défi aléatoire lié à la session, et donne le mot de passe du
+//!   serveur s'il y en a un ;
+//! - délai maximal pour la connexion et le handshake ;
 //! - nombre de connexions simultanées par IP ;
-//! - taille maximale des messages des clients ;
-//! - limite de débit par joueur (messages, événements réseau, chat) ;
-//!   un client qui insiste est expulsé ;
+//! - taille maximale des messages des clients ; un seul flux par client ;
+//! - limite de débit par joueur (messages, datagrammes, événements réseau,
+//!   chat) ; un client qui insiste est expulsé ;
 //! - file d'envoi bornée par joueur.
 
 use crate::config::{Config, RateLimit};
@@ -19,21 +24,25 @@ use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
+use leonx_net::quinn::{Connection, Endpoint, Incoming, VarInt};
+use leonx_net::{client_unreliable, decode_datagram, encode_datagram, split_snapshot, SeqFilter};
 use leonx_protocol::{
     auth, read_msg, write_msg, ClientMsg, PlayerId, PlayerListEntry, ServerInfo, ServerMsg, MAX_CLIENT_FRAME_LEN,
     PROTOCOL_VERSION,
 };
 use parking_lot::Mutex;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use sha2::{Digest, Sha256};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Messages reçus d'un joueur en attente de traitement : au-delà, la lecture
+/// s'arrête et le contrôle de flux de QUIC ralentit le client.
+const INBOX: usize = 64;
 
 /// Ce que les tâches réseau transmettent à la boucle de jeu.
 pub enum GameEvent {
@@ -92,30 +101,31 @@ impl Drop for IpGuard {
     }
 }
 
-pub async fn accept_loop(listener: TcpListener, events: mpsc::UnboundedSender<GameEvent>, config: Arc<Config>) {
+pub async fn accept_loop(endpoint: Endpoint, events: mpsc::UnboundedSender<GameEvent>, config: Arc<Config>) {
     let counter = IpCounter::default();
-    loop {
-        match listener.accept().await {
-            Ok((stream, addr)) => {
-                let Some(guard) = counter.acquire(addr.ip(), config.max_connections_per_ip) else {
-                    tracing::warn!("{addr} refusé : trop de connexions depuis cette IP");
-                    continue; // `stream` est fermé ici
-                };
-                let events = events.clone();
-                let config = config.clone();
-                tokio::spawn(async move {
-                    let _guard = guard;
-                    if let Err(e) = handle_connection(stream, addr, events, config).await {
-                        tracing::debug!("{addr} : {e}");
-                    }
-                });
+    while let Some(incoming) = endpoint.accept().await {
+        let addr = incoming.remote_address();
+        // Première tentative : le serveur répond par un jeton que le client
+        // doit renvoyer, ce qui prouve qu'il reçoit bien à cette adresse.
+        if !incoming.remote_address_validated() {
+            if let Err(e) = incoming.retry() {
+                e.into_incoming().ignore();
             }
-            Err(e) => {
-                tracing::warn!("accept : {e}");
-                // Évite de boucler à 100 % CPU si le système manque de sockets.
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
+            continue;
         }
+        let Some(guard) = counter.acquire(addr.ip(), config.max_connections_per_ip) else {
+            tracing::warn!("{addr} refusé : trop de connexions depuis cette IP");
+            incoming.refuse();
+            continue;
+        };
+        let events = events.clone();
+        let config = config.clone();
+        tokio::spawn(async move {
+            let _guard = guard;
+            if let Err(e) = handle_connection(incoming, addr, events, config).await {
+                tracing::debug!("{addr} : {e:#}");
+            }
+        });
     }
 }
 
@@ -153,11 +163,16 @@ impl Limiter {
         if ok {
             return Ok(true);
         }
+        self.violation().map(|_| false)
+    }
+
+    /// Compte un abus (message refusé, datagramme invalide…).
+    fn violation(&mut self) -> Result<(), String> {
         self.violations += 1;
         if self.violations >= self.cfg.violations_before_kick {
             Err("flood : trop de messages".into())
         } else {
-            Ok(false)
+            Ok(())
         }
     }
 }
@@ -181,7 +196,13 @@ fn same_secret(a: &str, b: &str) -> bool {
 }
 
 /// `Hello` → `Challenge` → `Auth`. Renvoie le pseudo et l'identifiant prouvé.
-async fn handshake<R, W>(rd: &mut R, wr: &mut W, password: &str) -> anyhow::Result<Result<(String, String), Refusal>>
+/// `binding` : valeur de la session chiffrée, que le client doit avoir signée.
+async fn handshake<R, W>(
+    rd: &mut R,
+    wr: &mut W,
+    password: &str,
+    binding: &[u8],
+) -> anyhow::Result<Result<(String, String), Refusal>>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -204,7 +225,7 @@ where
     else {
         anyhow::bail!("réponse au défi attendue");
     };
-    let license = match auth::verify(&public_key, &nonce, &signature) {
+    let license = match auth::verify(&public_key, &nonce, binding, &signature) {
         Ok(l) => l,
         Err(e) => return Ok(Err(Refusal::new(format!("authentification refusée : {e}")))),
     };
@@ -214,17 +235,39 @@ where
     Ok(Ok((name, license)))
 }
 
+/// Ce que les tâches de lecture remettent à la boucle de la connexion.
+enum Input {
+    Msg(ClientMsg),
+    /// Datagramme illisible ou d'un type qui doit passer par le flux fiable.
+    BadDatagram,
+    Closed(String),
+}
+
+/// Envoie les derniers messages (`Rejected`, `Kicked`) puis ferme proprement.
+async fn finish(conn: &Connection, wr: &mut leonx_net::quinn::SendStream) {
+    let _ = wr.finish();
+    let _ = tokio::time::timeout(Duration::from_secs(2), wr.stopped()).await;
+    conn.close(VarInt::from_u32(0), b"");
+}
+
 async fn handle_connection(
-    stream: TcpStream,
+    incoming: Incoming,
     addr: SocketAddr,
     events: mpsc::UnboundedSender<GameEvent>,
     config: Arc<Config>,
 ) -> anyhow::Result<()> {
-    stream.set_nodelay(true)?;
-    let (mut rd, mut wr) = stream.into_split();
+    let conn = match tokio::time::timeout(HANDSHAKE_TIMEOUT, incoming).await {
+        Err(_) => anyhow::bail!("délai de connexion dépassé"),
+        Ok(conn) => conn?,
+    };
+    let binding = leonx_net::channel_binding(&conn)?;
+    let (mut wr, mut rd) = match tokio::time::timeout(HANDSHAKE_TIMEOUT, conn.accept_bi()).await {
+        Err(_) => anyhow::bail!("délai de connexion dépassé"),
+        Ok(streams) => streams?,
+    };
 
-    let (name, license) = match tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake(&mut rd, &mut wr, &config.password)).await
-    {
+    let auth = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake(&mut rd, &mut wr, &config.password, &binding)).await;
+    let (name, license) = match auth {
         Err(_) => anyhow::bail!("délai de connexion dépassé"),
         Ok(Err(e)) => return Err(e),
         Ok(Ok(Ok(v))) => v,
@@ -235,6 +278,7 @@ async fn handle_connection(
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
             write_msg(&mut wr, &ServerMsg::Rejected { reason }).await?;
+            finish(&conn, &mut wr).await;
             return Ok(());
         }
     };
@@ -246,50 +290,125 @@ async fn handle_connection(
         Ok(id) => id,
         Err(reason) => {
             write_msg(&mut wr, &ServerMsg::Rejected { reason }).await?;
+            finish(&conn, &mut wr).await;
             return Ok(());
         }
     };
 
-    // Écriture : vide la file du joueur jusqu'à sa fermeture ou un kick.
+    // Écriture : snapshots en datagrammes, le reste sur le flux fiable.
+    let out_conn = conn.clone();
     let writer = tokio::spawn(async move {
+        let mut seq = 0u64;
         while let Some(msg) = out_rx.recv().await {
-            let kicked = matches!(msg, ServerMsg::Kicked { .. });
-            if write_msg(&mut wr, &msg).await.is_err() || kicked {
+            match msg {
+                ServerMsg::Snapshot { tick, players, entities } => match out_conn.max_datagram_size() {
+                    Some(max) => {
+                        for part in split_snapshot(tick, players, entities, max) {
+                            seq += 1;
+                            // Erreur (file pleine…) : sans gravité, le tick suivant remplace.
+                            let _ = out_conn.send_datagram(encode_datagram(seq, &part));
+                        }
+                    }
+                    // Le client refuse les datagrammes : flux fiable.
+                    None => {
+                        if write_msg(&mut wr, &ServerMsg::Snapshot { tick, players, entities }).await.is_err() {
+                            break;
+                        }
+                    }
+                },
+                msg => {
+                    let kicked = matches!(msg, ServerMsg::Kicked { .. });
+                    if write_msg(&mut wr, &msg).await.is_err() || kicked {
+                        break;
+                    }
+                }
+            }
+        }
+        // Joueur expulsé ou retiré par la boucle de jeu.
+        finish(&out_conn, &mut wr).await;
+    });
+
+    // Lecture : le flux et les datagrammes arrivent dans une seule file bornée.
+    let (in_tx, mut inbox) = mpsc::channel::<Input>(INBOX);
+    let stream_tx = in_tx.clone();
+    let stream_conn = conn.clone();
+    let stream_reader = tokio::spawn(async move {
+        loop {
+            let input = match read_msg::<ClientMsg, _>(&mut rd, MAX_CLIENT_FRAME_LEN).await {
+                Ok(Some(msg)) => Input::Msg(msg),
+                Ok(None) => Input::Closed("déconnexion".into()),
+                Err(e) => Input::Closed(match stream_conn.close_reason() {
+                    Some(reason) => leonx_net::describe(&reason),
+                    None => format!("erreur réseau : {e}"),
+                }),
+            };
+            let closed = matches!(input, Input::Closed(_));
+            if stream_tx.send(input).await.is_err() || closed {
                 break;
+            }
+        }
+    });
+    let dgram_conn = conn.clone();
+    let dgram_reader = tokio::spawn(async move {
+        let mut order = SeqFilter::default();
+        loop {
+            let bytes = match dgram_conn.read_datagram().await {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = in_tx.send(Input::Closed(leonx_net::describe(&e))).await;
+                    break;
+                }
+            };
+            let input = match decode_datagram::<ClientMsg>(&bytes) {
+                Some((seq, msg)) if client_unreliable(&msg) => {
+                    if !order.accept(seq) {
+                        continue; // arrivé en retard : une position plus récente est déjà là
+                    }
+                    Input::Msg(msg)
+                }
+                _ => Input::BadDatagram,
+            };
+            // File pleine : on jette (une position perdue est remplacée par la suivante).
+            match in_tx.try_send(input) {
+                Err(mpsc::error::TrySendError::Closed(_)) => break,
+                _ => {}
             }
         }
     });
 
     let mut limiter = Limiter::new(&config.rate_limit);
     let reason = loop {
-        match read_msg::<ClientMsg, _>(&mut rd, MAX_CLIENT_FRAME_LEN).await {
-            Ok(Some(msg)) => match limiter.check(&msg) {
-                Ok(true) => {
-                    if events.send(GameEvent::Message { id, msg }).is_err() {
-                        break "arrêt du serveur".to_string();
-                    }
-                }
-                Ok(false) => {}
+        let msg = match inbox.recv().await {
+            Some(Input::Msg(msg)) => msg,
+            Some(Input::BadDatagram) => match limiter.violation() {
+                Ok(()) => continue,
                 Err(reason) => {
                     let _ = events.send(GameEvent::Abuse { id, reason: reason.clone() });
                     break reason;
                 }
             },
-            Ok(None) => break "déconnexion".to_string(),
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
-                ) =>
-            {
-                break "déconnexion".to_string()
+            Some(Input::Closed(reason)) => break reason,
+            None => break "déconnexion".to_string(),
+        };
+        match limiter.check(&msg) {
+            Ok(true) => {
+                if events.send(GameEvent::Message { id, msg }).is_err() {
+                    break "arrêt du serveur".to_string();
+                }
             }
-            Err(e) => break format!("erreur réseau : {e}"),
+            Ok(false) => {}
+            Err(reason) => {
+                let _ = events.send(GameEvent::Abuse { id, reason: reason.clone() });
+                break reason;
+            }
         }
     };
     let _ = events.send(GameEvent::Left { id, reason });
+    stream_reader.abort();
+    dgram_reader.abort();
     // Laisse au writer le temps d'envoyer un éventuel `Kicked`.
-    let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), writer).await;
+    conn.close(VarInt::from_u32(0), b"");
     Ok(())
 }
 
@@ -311,6 +430,7 @@ async fn info(State(world): State<Arc<Mutex<World>>>) -> Json<ServerInfo> {
         protocol: PROTOCOL_VERSION,
         version: env!("CARGO_PKG_VERSION").to_string(),
         password: !w.config.password.is_empty(),
+        fingerprint: w.config.fingerprint.clone(),
     })
 }
 
@@ -378,6 +498,9 @@ mod handshake_tests {
     use leonx_protocol::auth::Identity;
     use leonx_protocol::MAX_FRAME_LEN;
 
+    /// Valeur de session simulée (en vrai : tirée de la session QUIC).
+    const BINDING: [u8; 32] = [7; 32];
+
     /// Joue le rôle du client et renvoie le résultat de la poignée de main.
     async fn run(
         password: &str,
@@ -388,7 +511,7 @@ mod handshake_tests {
         let (mut srd, mut swr) = tokio::io::split(server);
         let (mut crd, mut cwr) = tokio::io::split(client);
         let pw = password.to_string();
-        let srv = tokio::spawn(async move { handshake(&mut srd, &mut swr, &pw).await.unwrap() });
+        let srv = tokio::spawn(async move { handshake(&mut srd, &mut swr, &pw, &BINDING).await.unwrap() });
 
         write_msg(&mut cwr, &ClientMsg::Hello { protocol, name: "Alice".into() }).await.unwrap();
         if protocol == PROTOCOL_VERSION {
@@ -405,7 +528,7 @@ mod handshake_tests {
 
     fn signed<'a>(id: &'a Identity, password: Option<&str>) -> impl FnOnce([u8; 32]) -> ClientMsg + 'a {
         let password = password.map(str::to_string);
-        move |nonce| ClientMsg::Auth { public_key: id.public_key(), signature: id.sign_challenge(&nonce), password }
+        move |nonce| ClientMsg::Auth { public_key: id.public_key(), signature: id.sign_challenge(&nonce, &BINDING), password }
     }
 
     #[tokio::test]
@@ -421,7 +544,21 @@ mod handshake_tests {
         let attacker = Identity::generate();
         let got = run("", PROTOCOL_VERSION, |nonce| ClientMsg::Auth {
             public_key: victim.public_key(),
-            signature: attacker.sign_challenge(&nonce),
+            signature: attacker.sign_challenge(&nonce, &BINDING),
+            password: None,
+        })
+        .await;
+        assert!(got.unwrap_err().reason.contains("authentification refusée"));
+    }
+
+    #[tokio::test]
+    async fn relayed_signature_is_refused() {
+        // Un intermédiaire relaie le défi : le joueur signe avec la valeur de
+        // SA session (avec l'intermédiaire), pas celle du serveur.
+        let id = Identity::generate();
+        let got = run("", PROTOCOL_VERSION, |nonce| ClientMsg::Auth {
+            public_key: id.public_key(),
+            signature: id.sign_challenge(&nonce, &[8; 32]),
             password: None,
         })
         .await;

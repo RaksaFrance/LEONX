@@ -1,6 +1,7 @@
 //! Protocole réseau LEONX.
 //!
-//! Chaque message est une trame : longueur sur 4 octets (big-endian) puis le
+//! Le transport (QUIC sur UDP, chiffré) est dans `leonx-net`. Sur le flux
+//! fiable, chaque message est une trame : longueur sur 4 octets (big-endian) puis le
 //! message encodé avec postcard (binaire compact : environ 3 à 5 fois plus
 //! petit et plus rapide à encoder que du JSON). Les données libres des
 //! événements (`payload`) restent du texte JSON, pour les scripts.
@@ -16,7 +17,7 @@ use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Incrémenté à chaque changement incompatible du protocole.
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
 /// Port de jeu par défaut. Le port HTTP (infos du serveur) est `port + 1`.
 pub const DEFAULT_PORT: u16 = 30120;
 /// Taille maximale d'une trame envoyée par le serveur.
@@ -173,6 +174,10 @@ pub struct ServerInfo {
     /// Le serveur demande un mot de passe.
     #[serde(default)]
     pub password: bool,
+    /// Empreinte SHA-256 du certificat du serveur (hexadécimal), pour vérifier
+    /// qu'on parle bien au même serveur que la dernière fois.
+    #[serde(default)]
+    pub fingerprint: String,
 }
 
 /// Élément de `GET /players.json`.

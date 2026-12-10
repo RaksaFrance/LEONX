@@ -42,6 +42,13 @@ pub struct Config {
     pub whitelist: bool,
     pub permissions: crate::perms::PermissionsConfig,
     pub entities: crate::entities::EntityConfig,
+
+    /// Certificat et clé du serveur (créés au premier lancement). Le garder :
+    /// les joueurs retiennent son empreinte.
+    pub server_key: PathBuf,
+    /// Empreinte du certificat, calculée au démarrage (pas dans le fichier).
+    #[serde(skip)]
+    pub fingerprint: String,
 }
 
 /// Limites de débit par joueur (protection contre le flood).
@@ -104,6 +111,8 @@ impl Default for Config {
             whitelist: false,
             permissions: Default::default(),
             entities: Default::default(),
+            server_key: "leonx-server.key".into(),
+            fingerprint: String::new(),
         }
     }
 }

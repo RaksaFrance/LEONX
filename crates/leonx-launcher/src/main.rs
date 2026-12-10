@@ -246,6 +246,12 @@ impl eframe::App for Launcher {
                     ui.label(format!("Ping HTTP : {} ms", ping.as_millis()));
                     ui.label(format!("Version serveur : {}", info.version));
                     ui.label(format!("Resources : {}", info.resources.join(", ")));
+                    if info.fingerprint.len() >= 16 {
+                        // Le client vérifie la vraie empreinte à la connexion (chiffrée) ;
+                        // celle-ci, lue en HTTP, sert seulement à la comparer avec l'admin.
+                        ui.label(format!("Empreinte : {}…", &info.fingerprint[..16]))
+                            .on_hover_text(&info.fingerprint);
+                    }
                     if info.protocol != PROTOCOL_VERSION {
                         ui.colored_label(
                             Color32::LIGHT_RED,

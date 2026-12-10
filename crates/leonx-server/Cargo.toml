@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 leonx-protocol.workspace = true
+leonx-net.workspace = true
 leonx-script-host.workspace = true
 anyhow.workspace = true
 serde.workspace = true

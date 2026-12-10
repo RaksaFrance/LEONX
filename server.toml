@@ -2,7 +2,7 @@
 name = "Mon serveur LEONX"
 max_players = 32
 bind = "0.0.0.0"
-port = 30120          # jeu (TCP)
+port = 30120          # jeu (UDP, QUIC chiffré) ; ouvrir aussi port+1 en TCP
 # http_port = 30121   # /info.json, /players.json, scripts client (par défaut : port + 1)
 tick_rate = 20
 cull_distance = 500.0 # mètres : au-delà, les joueurs ne sont pas synchronisés
@@ -18,6 +18,7 @@ resources = ["leonx-core", "leonx-shop", "leonx-admin", "leonx-vehicles", "basic
 # bannissements et aux permissions ; le pseudo, lui, peut changer.
 password = ""             # vide = serveur public
 whitelist = false         # true : seuls les joueurs ayant `leonx.join` entrent
+server_key = "leonx-server.key"  # certificat du serveur, créé au 1er lancement : à garder
 
 # --- Scripts (protections, voir docs/stabilite.md) ---
 script_timeout_ms = 500   # durée max d'un appel de script (anti boucle infinie)

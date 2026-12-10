@@ -49,7 +49,14 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let config_path = std::env::args().nth(1).map(PathBuf::from).unwrap_or_else(|| "server.toml".into());
-    let config = Arc::new(Config::load(&config_path)?);
+    let mut config = Config::load(&config_path)?;
+    let (server_id, created) = leonx_net::ServerIdentity::load_or_create(&config.server_key)?;
+    config.fingerprint = leonx_net::to_hex(&server_id.fingerprint);
+    if created {
+        tracing::info!("clé du serveur créée : {} (à conserver)", config.server_key.display());
+    }
+    tracing::info!("empreinte du serveur : {}", config.fingerprint);
+    let config = Arc::new(config);
     let world = Arc::new(Mutex::new(World::new(config.clone())));
     let db = Database::open(&config.database, Duration::from_millis(config.db_timeout_ms.max(1)))
         .map_err(|e| anyhow::anyhow!("base de données {} : {e}", config.database.display()))?;
@@ -77,8 +84,12 @@ async fn main() -> anyhow::Result<()> {
 
     let (events_tx, mut events) = mpsc::unbounded_channel();
     let game_addr = format!("{}:{}", config.bind, config.port);
-    let listener = tokio::net::TcpListener::bind(&game_addr).await?;
-    tokio::spawn(net::accept_loop(listener, events_tx, config.clone()));
+    let udp_addr = tokio::net::lookup_host(&game_addr)
+        .await?
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("adresse invalide : {game_addr}"))?;
+    let endpoint = leonx_net::server_endpoint(udp_addr, &server_id)?;
+    tokio::spawn(net::accept_loop(endpoint.clone(), events_tx, config.clone()));
 
     let http_addr = format!("{}:{}", config.bind, config.http_port());
     let http_listener = tokio::net::TcpListener::bind(&http_addr).await?;
@@ -91,7 +102,7 @@ async fn main() -> anyhow::Result<()> {
     let mut console = spawn_console();
     let mut console_open = true;
 
-    tracing::info!("« {} » prêt — jeu {game_addr}, HTTP http://{http_addr}/info.json", config.name);
+    tracing::info!("« {} » prêt — jeu {game_addr} (UDP), HTTP http://{http_addr}/info.json", config.name);
     tracing::info!("tapez `help` pour la liste des commandes console");
 
     let tick_budget = Duration::from_secs_f64(1.0 / config.tick_rate as f64);
@@ -123,6 +134,11 @@ async fn main() -> anyhow::Result<()> {
 
     tracing::info!("arrêt du serveur");
     server.shutdown();
+    // Laisse partir les derniers messages (`Kicked`), puis prévient chaque client
+    // que la connexion est fermée (sinon il attendrait la fin du délai d'inactivité).
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    endpoint.close(leonx_net::quinn::VarInt::from_u32(0), "arrêt du serveur".as_bytes());
+    let _ = tokio::time::timeout(Duration::from_secs(2), endpoint.wait_idle()).await;
     Ok(())
 }
 
