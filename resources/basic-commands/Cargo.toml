@@ -1,0 +1,13 @@
+[package]
+name = "basic-commands"
+description = "Exemple : message d'accueil, commandes /pos /tp /players, filtre du chat"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+leonx-sdk.workspace = true

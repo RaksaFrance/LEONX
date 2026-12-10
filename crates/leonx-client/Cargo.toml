@@ -1,0 +1,13 @@
+[package]
+name = "leonx-client"
+description = "Client LEONX sans le jeu : tests, bots de charge, en attendant le client dans GTA VI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+leonx-protocol.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+clap.workspace = true

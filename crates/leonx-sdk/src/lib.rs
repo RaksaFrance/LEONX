@@ -1,0 +1,446 @@
+//! SDK LEONX : écrire des scripts serveur en Rust.
+//!
+//! ```ignore
+//! use leonx_sdk::prelude::*;
+//!
+//! fn start() {
+//!     on("playerJoining", |e: PlayerJoining| {
+//!         e.player().send_chat("Bienvenue !");
+//!     });
+//!     command("heal", |c| c.reply("Soigné."));
+//! }
+//!
+//! leonx_sdk::resource!(start);
+//! ```
+//!
+//! La resource est un crate `cdylib` compilé pour `wasm32-unknown-unknown`
+//! (`cargo xtask build-resources`). Les noms d'événements reprennent ceux de
+//! FiveM quand ils existent (`playerJoining`, `playerDropped`, `chatMessage`,
+//! `onResourceStart`, `onResourceStop`).
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+pub use serde;
+pub use serde_json::{self, json, Value};
+
+pub mod prelude {
+    pub use crate::events::*;
+    pub use crate::{
+        call, cancel_event, command, convar, debug, emit, error, every, info, on, on_net, resource_name, server,
+        warn, CommandCtx, Player, Vec3,
+    };
+    pub use serde::{Deserialize, Serialize};
+    pub use serde_json::{json, Value};
+}
+
+// ---------------------------------------------------------------------------
+// Imports de l'hôte
+// ---------------------------------------------------------------------------
+
+#[cfg(target_arch = "wasm32")]
+mod ffi {
+    #[link(wasm_import_module = "leonx")]
+    extern "C" {
+        pub fn log(level: u32, ptr: *const u8, len: usize);
+        pub fn subscribe(ptr: *const u8, len: usize);
+        pub fn register_command(ptr: *const u8, len: usize);
+        pub fn emit(name_ptr: *const u8, name_len: usize, payload_ptr: *const u8, payload_len: usize);
+        pub fn call(name_ptr: *const u8, name_len: usize, args_ptr: *const u8, args_len: usize) -> u64;
+    }
+}
+
+/// Hors WebAssembly (tests, `cargo check` sur la machine hôte), les appels
+/// sont sans effet : le SDK compile partout.
+#[cfg(not(target_arch = "wasm32"))]
+mod ffi {
+    pub unsafe fn log(_: u32, ptr: *const u8, len: usize) {
+        let s = std::str::from_utf8(std::slice::from_raw_parts(ptr, len)).unwrap_or("");
+        eprintln!("[leonx-sdk] {s}");
+    }
+    pub unsafe fn subscribe(_: *const u8, _: usize) {}
+    pub unsafe fn register_command(_: *const u8, _: usize) {}
+    pub unsafe fn emit(_: *const u8, _: usize, _: *const u8, _: usize) {}
+    pub unsafe fn call(_: *const u8, _: usize, _: *const u8, _: usize) -> u64 {
+        0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Runtime (utilisé par la macro `resource!`)
+// ---------------------------------------------------------------------------
+
+type Handler = Box<dyn FnMut(Value)>;
+
+thread_local! {
+    static HANDLERS: RefCell<HashMap<String, Vec<Handler>>> = RefCell::new(HashMap::new());
+}
+
+#[doc(hidden)]
+pub mod __rt {
+    use super::*;
+
+    pub fn alloc(len: u32) -> u32 {
+        let mut buf = Vec::<u8>::with_capacity(len as usize);
+        let ptr = buf.as_mut_ptr();
+        std::mem::forget(buf);
+        ptr as usize as u32
+    }
+
+    /// Reprend possession d'un tampon réservé par `alloc`.
+    ///
+    /// # Safety
+    /// `ptr`/`len` doivent venir d'un appel à `alloc(len)` rempli par l'hôte.
+    pub unsafe fn take(ptr: u32, len: u32) -> Vec<u8> {
+        Vec::from_raw_parts(ptr as usize as *mut u8, len as usize, len as usize)
+    }
+
+    /// # Safety
+    /// Les deux tampons doivent venir de `alloc`.
+    pub unsafe fn dispatch(name_ptr: u32, name_len: u32, payload_ptr: u32, payload_len: u32) {
+        let name = String::from_utf8_lossy(&take(name_ptr, name_len)).into_owned();
+        let payload: Value = serde_json::from_slice(&take(payload_ptr, payload_len)).unwrap_or(Value::Null);
+
+        // On sort les handlers de la table pendant l'appel : un handler peut
+        // ainsi appeler `on()` sans conflit d'emprunt.
+        let Some(mut handlers) = HANDLERS.with(|h| h.borrow_mut().remove(&name)) else { return };
+        for handler in handlers.iter_mut() {
+            handler(payload.clone());
+        }
+        HANDLERS.with(|h| {
+            let mut map = h.borrow_mut();
+            let slot = map.entry(name).or_default();
+            let added = std::mem::take(slot);
+            *slot = handlers;
+            slot.extend(added);
+        });
+    }
+}
+
+/// Déclare la fonction de démarrage de la resource et les points d'entrée
+/// attendus par l'hôte.
+#[macro_export]
+macro_rules! resource {
+    ($start:path) => {
+        #[no_mangle]
+        pub extern "C" fn leonx_start() {
+            $start()
+        }
+
+        #[no_mangle]
+        pub extern "C" fn leonx_alloc(len: u32) -> u32 {
+            $crate::__rt::alloc(len)
+        }
+
+        #[no_mangle]
+        pub unsafe extern "C" fn leonx_dispatch(name_ptr: u32, name_len: u32, payload_ptr: u32, payload_len: u32) {
+            $crate::__rt::dispatch(name_ptr, name_len, payload_ptr, payload_len)
+        }
+    };
+}
+
+// ---------------------------------------------------------------------------
+// API publique
+// ---------------------------------------------------------------------------
+
+fn add_handler(event: &str, handler: Handler) {
+    unsafe { ffi::subscribe(event.as_ptr(), event.len()) };
+    HANDLERS.with(|h| h.borrow_mut().entry(event.to_string()).or_default().push(handler));
+}
+
+/// S'abonne à un événement local (serveur ou autre resource).
+/// Équivalent de `AddEventHandler`.
+pub fn on<T: DeserializeOwned + 'static>(event: &str, mut f: impl FnMut(T) + 'static) {
+    let name = event.to_string();
+    add_handler(
+        event,
+        Box::new(move |v| match serde_json::from_value::<T>(v) {
+            Ok(t) => f(t),
+            Err(e) => error(&format!("événement `{name}` : données invalides ({e})")),
+        }),
+    );
+}
+
+/// S'abonne à un événement envoyé par un client (`TriggerServerEvent`).
+/// Seuls les événements déclarés ainsi sont acceptés depuis le réseau,
+/// comme `RegisterNetEvent` dans FiveM.
+pub fn on_net<T: DeserializeOwned + 'static>(event: &str, mut f: impl FnMut(Player, T) + 'static) {
+    #[derive(Deserialize)]
+    struct Net {
+        source: u32,
+        data: Value,
+    }
+    let name = event.to_string();
+    add_handler(
+        &format!("net:{event}"),
+        Box::new(move |v| {
+            let parsed = serde_json::from_value::<Net>(v)
+                .and_then(|n| serde_json::from_value::<T>(n.data).map(|d| (n.source, d)));
+            match parsed {
+                Ok((source, data)) => f(Player(source), data),
+                Err(e) => warn(&format!("événement réseau `{name}` : données invalides ({e})")),
+            }
+        }),
+    );
+}
+
+/// Émet un événement local vers toutes les resources (`TriggerEvent`).
+pub fn emit(event: &str, payload: impl Serialize) {
+    let bytes = serde_json::to_vec(&payload).unwrap_or_else(|_| b"null".to_vec());
+    unsafe { ffi::emit(event.as_ptr(), event.len(), bytes.as_ptr(), bytes.len()) };
+}
+
+/// Annule l'événement en cours (par exemple un `chatMessage`).
+pub fn cancel_event() {
+    let _ = call::<Value>("CancelEvent", Value::Null);
+}
+
+pub fn resource_name() -> String {
+    call("GetCurrentResourceName", Value::Null).unwrap_or_default()
+}
+
+/// Lit une variable de configuration (`[convars]` dans `server.toml`).
+pub fn convar(name: &str, default: &str) -> String {
+    call("GetConvar", json!({ "name": name, "default": default })).unwrap_or_else(|_| default.to_string())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum NativeResult {
+    Ok(Value),
+    Err(String),
+}
+
+/// Appelle une native de l'hôte. Les wrappers typés (`Player`, `server`)
+/// sont plus pratiques ; `call` sert pour les natives sans wrapper.
+pub fn call<R: DeserializeOwned>(native: &str, args: impl Serialize) -> Result<R, String> {
+    let args = serde_json::to_vec(&args).map_err(|e| e.to_string())?;
+    let packed = unsafe { ffi::call(native.as_ptr(), native.len(), args.as_ptr(), args.len()) };
+    if packed == 0 {
+        return Err("natives indisponibles hors de l'hôte LEONX".into());
+    }
+    let bytes = unsafe { __rt::take((packed >> 32) as u32, packed as u32) };
+    match serde_json::from_slice::<NativeResult>(&bytes).map_err(|e| e.to_string())? {
+        NativeResult::Ok(v) => serde_json::from_value(v).map_err(|e| format!("{native} : {e}")),
+        NativeResult::Err(e) => Err(format!("{native} : {e}")),
+    }
+}
+
+// --- Commandes ---------------------------------------------------------------
+
+/// Contexte d'une commande (`/nom args...` dans le chat, ou la console serveur).
+#[derive(Deserialize, Debug, Clone)]
+pub struct CommandCtx {
+    /// 0 = console serveur.
+    pub source: u32,
+    pub args: Vec<String>,
+    pub raw: String,
+}
+
+impl CommandCtx {
+    pub fn player(&self) -> Option<Player> {
+        (self.source != 0).then_some(Player(self.source))
+    }
+
+    /// Répond dans le chat du joueur, ou dans la console.
+    pub fn reply(&self, text: &str) {
+        match self.player() {
+            Some(p) => p.send_chat(text),
+            None => info(text),
+        }
+    }
+}
+
+/// Déclare une commande (`RegisterCommand`).
+pub fn command(name: &str, mut f: impl FnMut(CommandCtx) + 'static) {
+    unsafe { ffi::register_command(name.as_ptr(), name.len()) };
+    let cmd = name.to_string();
+    HANDLERS.with(|h| {
+        h.borrow_mut().entry(format!("command:{name}")).or_default().push(Box::new(move |v| {
+            match serde_json::from_value::<CommandCtx>(v) {
+                Ok(c) => f(c),
+                Err(e) => error(&format!("commande `{cmd}` : {e}")),
+            }
+        }))
+    });
+}
+
+// --- Minuteries ----------------------------------------------------------------
+
+/// Appelle `f` toutes les `interval_ms` millisecondes (au tick serveur près).
+pub fn every(interval_ms: u64, mut f: impl FnMut() + 'static) {
+    #[derive(Deserialize)]
+    struct Tick {
+        now_ms: u64,
+    }
+    let mut next: Option<u64> = None;
+    on("tick", move |t: Tick| {
+        let due = *next.get_or_insert(t.now_ms + interval_ms);
+        if t.now_ms >= due {
+            next = Some(t.now_ms + interval_ms);
+            f();
+        }
+    });
+}
+
+// --- Logs ----------------------------------------------------------------------
+
+fn log(level: u32, msg: &str) {
+    unsafe { ffi::log(level, msg.as_ptr(), msg.len()) };
+}
+pub fn debug(msg: &str) {
+    log(0, msg)
+}
+pub fn info(msg: &str) {
+    log(1, msg)
+}
+pub fn warn(msg: &str) {
+    log(2, msg)
+}
+pub fn error(msg: &str) {
+    log(3, msg)
+}
+
+/// `info!("{} joueurs", n)`
+#[macro_export]
+macro_rules! info {
+    ($($t:tt)*) => { $crate::info(&format!($($t)*)) };
+}
+
+// --- Types de jeu ------------------------------------------------------------
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Default)]
+pub struct Vec3 {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+}
+
+impl Vec3 {
+    pub const fn new(x: f32, y: f32, z: f32) -> Self {
+        Self { x, y, z }
+    }
+}
+
+impl std::fmt::Display for Vec3 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "({:.1}, {:.1}, {:.1})", self.x, self.y, self.z)
+    }
+}
+
+/// Un joueur connecté, identifié par son id serveur.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Player(pub u32);
+
+impl Player {
+    pub fn id(self) -> u32 {
+        self.0
+    }
+
+    pub fn name(self) -> String {
+        call("GetPlayerName", json!({ "id": self.0 })).unwrap_or_default()
+    }
+
+    pub fn position(self) -> Option<Vec3> {
+        call("GetPlayerPosition", json!({ "id": self.0 })).ok()
+    }
+
+    pub fn set_position(self, pos: Vec3) {
+        report(call::<Value>("SetPlayerPosition", json!({ "id": self.0, "pos": pos })));
+    }
+
+    pub fn send_chat(self, text: &str) {
+        report(call::<Value>("SendChat", json!({ "target": self.0, "text": text })));
+    }
+
+    /// Envoie un événement au client de ce joueur (`TriggerClientEvent`).
+    pub fn trigger(self, event: &str, payload: impl Serialize) {
+        let payload = serde_json::to_value(payload).unwrap_or(Value::Null);
+        report(call::<Value>("TriggerClientEvent", json!({ "target": self.0, "name": event, "payload": payload })));
+    }
+
+    pub fn kick(self, reason: &str) {
+        report(call::<Value>("DropPlayer", json!({ "id": self.0, "reason": reason })));
+    }
+}
+
+fn report(r: Result<Value, String>) {
+    if let Err(e) = r {
+        warn(&e);
+    }
+}
+
+/// Fonctions globales du serveur.
+pub mod server {
+    use super::*;
+
+    pub fn players() -> Vec<Player> {
+        call::<Vec<u32>>("GetPlayers", Value::Null).unwrap_or_default().into_iter().map(Player).collect()
+    }
+
+    /// Message de chat à tous les joueurs.
+    pub fn broadcast(text: &str) {
+        report(call::<Value>("SendChat", json!({ "target": null, "text": text })));
+    }
+
+    /// Événement à tous les clients.
+    pub fn trigger_all(event: &str, payload: impl Serialize) {
+        let payload = serde_json::to_value(payload).unwrap_or(Value::Null);
+        report(call::<Value>("TriggerClientEvent", json!({ "target": null, "name": event, "payload": payload })));
+    }
+
+    /// Millisecondes écoulées depuis le démarrage du serveur.
+    pub fn game_timer() -> u64 {
+        call("GetGameTimer", Value::Null).unwrap_or(0)
+    }
+}
+
+/// Données des événements émis par le serveur.
+pub mod events {
+    use super::*;
+
+    #[derive(Deserialize, Debug, Clone)]
+    pub struct PlayerJoining {
+        pub id: u32,
+        pub name: String,
+    }
+
+    #[derive(Deserialize, Debug, Clone)]
+    pub struct PlayerDropped {
+        pub id: u32,
+        pub name: String,
+        pub reason: String,
+    }
+
+    #[derive(Deserialize, Debug, Clone)]
+    pub struct ChatMessage {
+        pub source: u32,
+        pub name: String,
+        pub text: String,
+    }
+
+    #[derive(Deserialize, Debug, Clone)]
+    pub struct ResourceEvent {
+        pub resource: String,
+    }
+
+    macro_rules! player_accessor {
+        ($($t:ty),*) => {$(
+            impl $t {
+                pub fn player(&self) -> Player { Player(self.id_()) }
+            }
+        )*};
+    }
+    impl PlayerJoining {
+        fn id_(&self) -> u32 { self.id }
+    }
+    impl PlayerDropped {
+        fn id_(&self) -> u32 { self.id }
+    }
+    impl ChatMessage {
+        fn id_(&self) -> u32 { self.source }
+    }
+    player_accessor!(PlayerJoining, PlayerDropped, ChatMessage);
+}

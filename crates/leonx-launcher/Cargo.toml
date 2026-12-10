@@ -1,0 +1,17 @@
+[package]
+name = "leonx-launcher"
+description = "Launcher LEONX : liste de serveurs, favoris, connexion"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "leonx"
+path = "src/main.rs"
+
+[dependencies]
+leonx-protocol.workspace = true
+eframe.workspace = true
+ureq.workspace = true
+serde.workspace = true
+serde_json.workspace = true

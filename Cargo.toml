@@ -1,0 +1,38 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/leonx-protocol",
+    "crates/leonx-script-host",
+    "crates/leonx-sdk",
+    "crates/leonx-server",
+    "crates/leonx-client",
+    "crates/leonx-launcher",
+    "crates/xtask",
+    "resources/*",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+leonx-protocol = { path = "crates/leonx-protocol" }
+leonx-script-host = { path = "crates/leonx-script-host" }
+leonx-sdk = { path = "crates/leonx-sdk" }
+
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+clap = { version = "4", features = ["derive"] }
+axum = "0.8"
+wasmtime = "30"
+eframe = "0.31"
+ureq = { version = "2", default-features = false, features = ["json"] }
+
+[profile.release]
+debug = false

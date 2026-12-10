@@ -1,0 +1,179 @@
+//! Protocole réseau LEONX.
+//!
+//! Chaque message est une trame : longueur sur 4 octets (big-endian) puis le
+//! message encodé en JSON. Le JSON garde le protocole lisible pendant la
+//! phase de développement ; il pourra être remplacé par un format binaire
+//! sans toucher au reste du code.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::io;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+/// Incrémenté à chaque changement incompatible du protocole.
+pub const PROTOCOL_VERSION: u32 = 1;
+/// Port de jeu par défaut. Le port HTTP (infos du serveur) est `port + 1`.
+pub const DEFAULT_PORT: u16 = 30120;
+/// Taille maximale d'une trame, pour éviter qu'un client n'épuise la mémoire.
+pub const MAX_FRAME_LEN: usize = 1024 * 1024;
+
+pub type PlayerId = u32;
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Default)]
+pub struct Vec3 {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+}
+
+impl Vec3 {
+    pub const fn new(x: f32, y: f32, z: f32) -> Self {
+        Self { x, y, z }
+    }
+
+    pub fn distance(self, other: Vec3) -> f32 {
+        let (dx, dy, dz) = (self.x - other.x, self.y - other.y, self.z - other.z);
+        (dx * dx + dy * dy + dz * dz).sqrt()
+    }
+
+    pub fn is_finite(self) -> bool {
+        self.x.is_finite() && self.y.is_finite() && self.z.is_finite()
+    }
+}
+
+/// Messages envoyés par le client au serveur.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ClientMsg {
+    Hello { protocol: u32, name: String },
+    Position { pos: Vec3, heading: f32 },
+    Chat { text: String },
+    /// Équivalent de `TriggerServerEvent`.
+    ServerEvent { name: String, payload: Value },
+    Ping { t: u64 },
+}
+
+/// Messages envoyés par le serveur au client.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ServerMsg {
+    Welcome { player_id: PlayerId, server_name: String, tick_rate: u32 },
+    Rejected { reason: String },
+    PlayerJoined { id: PlayerId, name: String },
+    PlayerLeft { id: PlayerId },
+    Snapshot { tick: u64, players: Vec<PlayerState> },
+    Chat { from: Option<String>, text: String },
+    /// Équivalent de `TriggerClientEvent`.
+    ClientEvent { name: String, payload: Value },
+    Teleport { pos: Vec3 },
+    Kicked { reason: String },
+    Pong { t: u64 },
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct PlayerState {
+    pub id: PlayerId,
+    pub pos: Vec3,
+    pub heading: f32,
+}
+
+/// Réponse de `GET /info.json`, lue par le launcher.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct ServerInfo {
+    pub name: String,
+    pub players: u32,
+    pub max_players: u32,
+    pub resources: Vec<String>,
+    pub protocol: u32,
+    pub version: String,
+}
+
+/// Élément de `GET /players.json`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct PlayerListEntry {
+    pub id: PlayerId,
+    pub name: String,
+}
+
+/// Lit une trame. Renvoie `Ok(None)` si la connexion est fermée proprement.
+pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Option<Vec<u8>>> {
+    let mut len = [0u8; 4];
+    match r.read_exact(&mut len).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let len = u32::from_be_bytes(len) as usize;
+    if len > MAX_FRAME_LEN {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("trame trop grande ({len} octets)"),
+        ));
+    }
+    let mut buf = vec![0u8; len];
+    r.read_exact(&mut buf).await?;
+    Ok(Some(buf))
+}
+
+/// Lit et décode un message. Renvoie `Ok(None)` si la connexion est fermée.
+pub async fn read_msg<T, R>(r: &mut R) -> io::Result<Option<T>>
+where
+    T: for<'de> Deserialize<'de>,
+    R: AsyncRead + Unpin,
+{
+    match read_frame(r).await? {
+        None => Ok(None),
+        Some(buf) => serde_json::from_slice(&buf)
+            .map(Some)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
+    }
+}
+
+/// Encode et envoie un message.
+pub async fn write_msg<T, W>(w: &mut W, msg: &T) -> io::Result<()>
+where
+    T: Serialize,
+    W: AsyncWrite + Unpin,
+{
+    let body = serde_json::to_vec(msg).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    if body.len() > MAX_FRAME_LEN {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "message trop grand"));
+    }
+    let mut frame = Vec::with_capacity(4 + body.len());
+    frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    frame.extend_from_slice(&body);
+    w.write_all(&frame).await?;
+    w.flush().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn roundtrip() {
+        let msgs = vec![
+            ClientMsg::Hello { protocol: PROTOCOL_VERSION, name: "Alice".into() },
+            ClientMsg::Position { pos: Vec3::new(1.0, 2.0, 3.0), heading: 90.0 },
+            ClientMsg::ServerEvent { name: "x".into(), payload: serde_json::json!({"a": 1}) },
+        ];
+        let mut buf = Vec::new();
+        for m in &msgs {
+            write_msg(&mut buf, m).await.unwrap();
+        }
+        let mut cursor = io::Cursor::new(buf);
+        for m in &msgs {
+            let got: ClientMsg = read_msg(&mut cursor).await.unwrap().unwrap();
+            assert_eq!(&got, m);
+        }
+        assert!(read_msg::<ClientMsg, _>(&mut cursor).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_frame() {
+        let mut data = ((MAX_FRAME_LEN + 1) as u32).to_be_bytes().to_vec();
+        data.extend_from_slice(b"{}");
+        let mut cursor = io::Cursor::new(data);
+        assert!(read_frame(&mut cursor).await.is_err());
+    }
+}

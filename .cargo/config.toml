@@ -1,0 +1,3 @@
+[alias]
+# `cargo xtask build-resources` : compile les scripts Rust en WebAssembly
+xtask = "run -q -p xtask --"

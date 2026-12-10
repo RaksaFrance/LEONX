@@ -1,0 +1,276 @@
+//! Launcher LEONX.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use eframe::egui::{self, Color32, RichText};
+use serde::{Deserialize, Serialize};
+use leonx_protocol::{ServerInfo, DEFAULT_PORT, PROTOCOL_VERSION};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+const APP_NAME: &str = "LEONX";
+
+fn main() -> eframe::Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title(APP_NAME)
+            .with_inner_size([960.0, 600.0])
+            .with_min_inner_size([640.0, 400.0]),
+        ..Default::default()
+    };
+    eframe::run_native(APP_NAME, options, Box::new(|cc| Ok(Box::new(Launcher::new(cc)))))
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(default)]
+struct Settings {
+    name: String,
+    servers: Vec<String>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self { name: "Joueur".into(), servers: vec![format!("127.0.0.1:{DEFAULT_PORT}")] }
+    }
+}
+
+fn settings_path() -> PathBuf {
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join(APP_NAME).join("launcher.json")
+}
+
+impl Settings {
+    fn load() -> Self {
+        std::fs::read_to_string(settings_path())
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    fn save(&self) {
+        let path = settings_path();
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(self) {
+            let _ = std::fs::write(path, json);
+        }
+    }
+}
+
+enum Status {
+    Loading,
+    Online { info: ServerInfo, ping: Duration },
+    Offline(String),
+}
+
+struct Launcher {
+    settings: Settings,
+    statuses: HashMap<String, Status>,
+    selected: Option<String>,
+    new_address: String,
+    message: Option<(String, bool)>,
+    tx: mpsc::Sender<(String, Status)>,
+    rx: mpsc::Receiver<(String, Status)>,
+}
+
+impl Launcher {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        let (tx, rx) = mpsc::channel();
+        let mut app = Self {
+            settings: Settings::load(),
+            statuses: HashMap::new(),
+            selected: None,
+            new_address: String::new(),
+            message: None,
+            tx,
+            rx,
+        };
+        app.selected = app.settings.servers.first().cloned();
+        for addr in app.settings.servers.clone() {
+            app.refresh(&cc.egui_ctx, &addr);
+        }
+        app
+    }
+
+    /// Interroge `http://hôte:(port+1)/info.json` dans un thread.
+    fn refresh(&mut self, ctx: &egui::Context, addr: &str) {
+        self.statuses.insert(addr.to_string(), Status::Loading);
+        let (tx, ctx, addr) = (self.tx.clone(), ctx.clone(), addr.to_string());
+        std::thread::spawn(move || {
+            let status = query(&addr);
+            let _ = tx.send((addr, status));
+            ctx.request_repaint();
+        });
+    }
+
+    fn connect(&mut self, addr: &str) {
+        let exe = if cfg!(windows) { "leonx-client.exe" } else { "leonx-client" };
+        let client = std::env::current_exe().map(|p| p.with_file_name(exe)).unwrap_or_else(|_| exe.into());
+        let mut cmd = std::process::Command::new(&client);
+        cmd.args(["--server", addr, "--name", &self.settings.name]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+            cmd.creation_flags(CREATE_NEW_CONSOLE);
+        }
+        self.message = Some(match cmd.spawn() {
+            Ok(_) => (format!("Client lancé vers {addr}"), false),
+            Err(e) => (format!("Impossible de lancer {} : {e}", client.display()), true),
+        });
+    }
+}
+
+fn query(addr: &str) -> Status {
+    let Some((host, port)) = addr.rsplit_once(':') else {
+        return Status::Offline("adresse attendue : hôte:port".into());
+    };
+    let Ok(port) = port.parse::<u16>() else {
+        return Status::Offline("port invalide".into());
+    };
+    let url = format!("http://{host}:{}/info.json", port.wrapping_add(1));
+    let start = Instant::now();
+    match ureq::get(&url).timeout(Duration::from_secs(3)).call() {
+        Ok(resp) => match resp.into_json::<ServerInfo>() {
+            Ok(info) => Status::Online { info, ping: start.elapsed() },
+            Err(e) => Status::Offline(format!("réponse invalide : {e}")),
+        },
+        Err(e) => Status::Offline(e.to_string()),
+    }
+}
+
+impl eframe::App for Launcher {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        while let Ok((addr, status)) = self.rx.try_recv() {
+            self.statuses.insert(addr, status);
+        }
+
+        egui::TopBottomPanel::top("top").show(ctx, |ui| {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.heading(RichText::new(APP_NAME).strong().color(Color32::from_rgb(255, 120, 200)));
+                ui.separator();
+                ui.label("Pseudo :");
+                if ui.add(egui::TextEdit::singleline(&mut self.settings.name).desired_width(160.0)).lost_focus() {
+                    self.settings.save();
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Tout rafraîchir").clicked() {
+                        for addr in self.settings.servers.clone() {
+                            self.refresh(ctx, &addr);
+                        }
+                    }
+                });
+            });
+            ui.add_space(6.0);
+        });
+
+        egui::TopBottomPanel::bottom("bottom").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Jeu : GTA VI PC introuvable — mode client de test (sans le jeu)")
+                        .color(Color32::from_rgb(230, 180, 80)),
+                );
+                if let Some((msg, is_err)) = &self.message {
+                    ui.separator();
+                    ui.label(RichText::new(msg).color(if *is_err { Color32::LIGHT_RED } else { Color32::LIGHT_GREEN }));
+                }
+            });
+        });
+
+        egui::SidePanel::left("servers").resizable(true).default_width(320.0).show(ctx, |ui| {
+            ui.heading("Serveurs");
+            ui.horizontal(|ui| {
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.new_address).hint_text("hôte:port").desired_width(200.0),
+                );
+                let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if (ui.button("Ajouter").clicked() || enter) && !self.new_address.trim().is_empty() {
+                    let addr = self.new_address.trim().to_string();
+                    if !self.settings.servers.contains(&addr) {
+                        self.settings.servers.push(addr.clone());
+                        self.settings.save();
+                    }
+                    self.refresh(ctx, &addr);
+                    self.selected = Some(addr);
+                    self.new_address.clear();
+                }
+            });
+            ui.separator();
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                for addr in self.settings.servers.clone() {
+                    let label = match self.statuses.get(&addr) {
+                        Some(Status::Online { info, ping }) => format!(
+                            "● {}  {}/{}  {} ms",
+                            info.name,
+                            info.players,
+                            info.max_players,
+                            ping.as_millis()
+                        ),
+                        Some(Status::Loading) => format!("… {addr}"),
+                        Some(Status::Offline(_)) | None => format!("○ {addr}"),
+                    };
+                    let selected = self.selected.as_deref() == Some(addr.as_str());
+                    if ui.selectable_label(selected, label).clicked() {
+                        self.selected = Some(addr.clone());
+                    }
+                }
+            });
+        });
+
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let Some(addr) = self.selected.clone() else {
+                ui.label("Ajoutez ou sélectionnez un serveur.");
+                return;
+            };
+            ui.heading(&addr);
+            ui.add_space(8.0);
+            let mut can_connect = false;
+            match self.statuses.get(&addr) {
+                Some(Status::Online { info, ping }) => {
+                    ui.label(RichText::new(&info.name).size(20.0));
+                    ui.label(format!("Joueurs : {} / {}", info.players, info.max_players));
+                    ui.label(format!("Ping HTTP : {} ms", ping.as_millis()));
+                    ui.label(format!("Version serveur : {}", info.version));
+                    ui.label(format!("Resources : {}", info.resources.join(", ")));
+                    if info.protocol != PROTOCOL_VERSION {
+                        ui.colored_label(
+                            Color32::LIGHT_RED,
+                            format!("Protocole incompatible (serveur {}, launcher {PROTOCOL_VERSION})", info.protocol),
+                        );
+                    } else {
+                        can_connect = true;
+                    }
+                }
+                Some(Status::Loading) => {
+                    ui.spinner();
+                }
+                Some(Status::Offline(e)) => {
+                    ui.colored_label(Color32::LIGHT_RED, format!("Hors ligne : {e}"));
+                }
+                None => {}
+            }
+            ui.add_space(16.0);
+            ui.horizontal(|ui| {
+                let connect = egui::Button::new(RichText::new("Se connecter").size(18.0));
+                if ui.add_enabled(can_connect, connect).clicked() {
+                    self.connect(&addr);
+                }
+                if ui.button("Rafraîchir").clicked() {
+                    self.refresh(ctx, &addr);
+                }
+                if ui.button("Retirer").clicked() {
+                    self.settings.servers.retain(|s| s != &addr);
+                    self.settings.save();
+                    self.selected = self.settings.servers.first().cloned();
+                }
+            });
+        });
+    }
+}

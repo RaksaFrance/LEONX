@@ -1,0 +1,18 @@
+# Configuration du serveur LEONX
+name = "Mon serveur LEONX"
+max_players = 32
+bind = "0.0.0.0"
+port = 30120          # jeu (TCP)
+# http_port = 30121   # /info.json et /players.json (par défaut : port + 1)
+tick_rate = 20
+cull_distance = 500.0 # mètres : au-delà, les joueurs ne sont pas synchronisés
+
+resources_dir = "dist/resources"
+# Équivalent de `ensure` dans FiveM : chargées dans cet ordre
+resources = ["basic-commands"]
+
+# Budget d'instructions par appel de script (watchdog anti boucle infinie)
+script_fuel = 50_000_000
+
+[convars]
+motd = "Bienvenue sur LEONX !"
