@@ -1,5 +1,6 @@
 use crate::config::Config;
-use leonx_protocol::{PlayerId, ServerMsg, Vec3};
+use leonx_protocol::{ClientResource, PlayerId, ServerMsg, Vec3};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -20,7 +21,10 @@ pub struct Player {
 pub struct World {
     pub config: Arc<Config>,
     pub players: BTreeMap<PlayerId, Player>,
+    /// Resources démarrées, dans l'ordre.
     pub resources: Vec<String>,
+    /// Scripts client publiés, servis sur `/client/<nom>.wasm`.
+    pub client_files: BTreeMap<String, ClientFile>,
     pub started: Instant,
     /// Joueurs à déconnecter, traités par la boucle de jeu (les scripts ne
     /// peuvent pas déclencher `playerDropped` pendant leur propre exécution).
@@ -34,6 +38,7 @@ impl World {
             config,
             players: BTreeMap::new(),
             resources: Vec::new(),
+            client_files: BTreeMap::new(),
             started: Instant::now(),
             pending_drops: Vec::new(),
             next_id: 1,
@@ -60,5 +65,36 @@ impl World {
         for p in self.players.values() {
             let _ = p.tx.send(msg.clone());
         }
+    }
+}
+
+impl World {
+    /// Liste des scripts client à envoyer aux joueurs.
+    pub fn resource_list_msg(&self) -> ServerMsg {
+        let resources = self
+            .resources
+            .iter()
+            .filter_map(|name| {
+                self.client_files.get(name).map(|f| ClientResource {
+                    name: name.clone(),
+                    hash: f.hash.clone(),
+                    size: f.bytes.len() as u64,
+                })
+            })
+            .collect();
+        ServerMsg::Resources { http_port: self.config.http_port(), resources }
+    }
+}
+
+/// Script client publié par le serveur.
+pub struct ClientFile {
+    pub hash: String,
+    pub bytes: Arc<Vec<u8>>,
+}
+
+impl ClientFile {
+    pub fn new(bytes: Vec<u8>) -> Self {
+        let hash = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+        Self { hash, bytes: Arc::new(bytes) }
     }
 }

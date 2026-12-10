@@ -12,12 +12,12 @@ use natives::ServerNatives;
 use net::GameEvent;
 use serde_json::json;
 use leonx_protocol::{ClientMsg, PlayerId, PlayerState, ServerMsg, PROTOCOL_VERSION};
-use leonx_script_host::ScriptHost;
+use leonx_script_host::{Manifest, ScriptHost};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
-use world::{Player, World};
+use world::{ClientFile, Player, World};
 
 const MAX_NAME_LEN: usize = 32;
 const MAX_CHAT_LEN: usize = 256;
@@ -102,20 +102,77 @@ impl Server {
         ServerNatives::new(self.world.clone())
     }
 
-    fn sync_resource_list(&self) {
-        let names = self.scripts.resources().into_iter().map(|r| r.name).collect();
-        self.world().resources = names;
+    fn is_started(&self, name: &str) -> bool {
+        self.world().resources.iter().any(|r| r == name)
     }
 
+    /// Démarre le script serveur et publie le script client d'une resource.
     fn start_resource(&mut self, name: &str) {
+        if self.is_started(name) {
+            tracing::warn!("resource `{name}` déjà démarrée (utilisez restart)");
+            return;
+        }
         let dir = self.config.resources_dir.join(name);
-        if let Err(e) = self.scripts.load(&dir, self.natives()) {
-            tracing::error!("impossible de démarrer `{name}` : {e:?}");
-            if !dir.exists() {
-                tracing::error!("  → {} n'existe pas. Avez-vous lancé `cargo xtask build-resources` ?", dir.display());
+        let manifest = match Manifest::read(&dir) {
+            Ok(m) => m,
+            Err(e) => {
+                tracing::error!("impossible de démarrer `{name}` : {e}");
+                if !dir.exists() {
+                    tracing::error!("  → {} n'existe pas. Avez-vous lancé `cargo xtask build-resources` ?", dir.display());
+                }
+                return;
+            }
+        };
+
+        // Le fichier client est lu avant le démarrage du script serveur : un
+        // `onResourceStart` côté serveur peut ainsi compter dessus.
+        let client = match &manifest.client {
+            Some(file) => match std::fs::read(dir.join(file)) {
+                Ok(bytes) => Some(ClientFile::new(bytes)),
+                Err(e) => {
+                    tracing::error!("`{name}` : script client {} illisible : {e}", dir.join(file).display());
+                    return;
+                }
+            },
+            None => None,
+        };
+        if manifest.server.is_some() {
+            if let Err(e) = self.scripts.load(&dir, self.natives()) {
+                tracing::error!("impossible de démarrer `{name}` : {e:?}");
+                return;
             }
         }
-        self.sync_resource_list();
+        {
+            let mut w = self.world();
+            if let Some(file) = client {
+                tracing::info!("script client de `{name}` publié ({} Ko)", file.bytes.len() / 1024);
+                w.client_files.insert(name.to_string(), file);
+            }
+            w.resources.push(name.to_string());
+        }
+        self.broadcast_resource_list();
+    }
+
+    fn stop_resource(&mut self, name: &str) -> bool {
+        if !self.is_started(name) {
+            return false;
+        }
+        self.scripts.unload(name);
+        {
+            let mut w = self.world();
+            w.client_files.remove(name);
+            w.resources.retain(|r| r != name);
+        }
+        self.broadcast_resource_list();
+        true
+    }
+
+    /// Envoie à tous les joueurs la liste des scripts client : ceux dont
+    /// l'empreinte a changé sont rechargés à chaud chez eux.
+    fn broadcast_resource_list(&self) {
+        let w = self.world();
+        let msg = w.resource_list_msg();
+        w.broadcast(msg);
     }
 
     fn on_tick(&mut self) {
@@ -167,6 +224,7 @@ impl Server {
                         server_name: self.config.name.clone(),
                         tick_rate: self.config.tick_rate,
                     });
+                    let _ = tx.send(w.resource_list_msg());
                     for p in w.players.values() {
                         let _ = tx.send(ServerMsg::PlayerJoined { id: p.id, name: p.name.clone() });
                     }
@@ -292,9 +350,16 @@ impl Server {
                 }
             }
             "resources" => {
-                for r in self.scripts.resources() {
-                    let state = if r.faulted { "EN DÉFAUT" } else { "ok" };
-                    tracing::info!("  {} [{state}] {}", r.name, r.description);
+                let scripts = self.scripts.resources();
+                let w = self.world();
+                for name in &w.resources {
+                    let server = match scripts.iter().find(|r| &r.name == name) {
+                        Some(r) if r.faulted => "serveur EN DÉFAUT",
+                        Some(_) => "serveur ok",
+                        None => "pas de serveur",
+                    };
+                    let client = if w.client_files.contains_key(name) { "client ok" } else { "pas de client" };
+                    tracing::info!("  {name} [{server}, {client}]");
                 }
             }
             "say" => self.world().broadcast(ServerMsg::Chat { from: Some("console".into()), text: rest.to_string() }),
@@ -307,20 +372,13 @@ impl Server {
             }
             "start" => self.start_resource(rest),
             "stop" => {
-                if !self.scripts.unload(rest) {
-                    tracing::warn!("resource `{rest}` non chargée");
+                if !self.stop_resource(rest) {
+                    tracing::warn!("resource `{rest}` non démarrée");
                 }
-                self.sync_resource_list();
             }
             "restart" | "ensure" => {
-                if self.scripts.resources().iter().any(|r| r.name == rest) {
-                    if let Err(e) = self.scripts.restart(rest, self.natives()) {
-                        tracing::error!("restart `{rest}` : {e:?}");
-                    }
-                    self.sync_resource_list();
-                } else {
-                    self.start_resource(rest);
-                }
+                self.stop_resource(rest);
+                self.start_resource(rest);
             }
             _ => {
                 if !self.run_command(0, line) {
@@ -336,8 +394,9 @@ impl Server {
         for id in ids {
             self.drop_player(id, "arrêt du serveur", true);
         }
-        for r in self.scripts.resources() {
-            self.scripts.unload(&r.name);
+        let names = self.world().resources.clone();
+        for name in names.iter().rev() {
+            self.stop_resource(name);
         }
     }
 }

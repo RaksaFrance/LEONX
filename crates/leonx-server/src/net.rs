@@ -1,7 +1,9 @@
 //! Connexions TCP des joueurs et API HTTP.
 
 use crate::world::World;
-use axum::extract::State;
+use axum::extract::{Path, State};
+use axum::http::{header, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use leonx_protocol::{read_msg, write_msg, ClientMsg, PlayerId, PlayerListEntry, ServerInfo, ServerMsg, PROTOCOL_VERSION};
@@ -103,6 +105,7 @@ pub fn http_router(world: Arc<Mutex<World>>) -> Router {
     Router::new()
         .route("/info.json", get(info))
         .route("/players.json", get(players))
+        .route("/client/{file}", get(client_file))
         .with_state(world)
 }
 
@@ -121,4 +124,19 @@ async fn info(State(world): State<Arc<Mutex<World>>>) -> Json<ServerInfo> {
 async fn players(State(world): State<Arc<Mutex<World>>>) -> Json<Vec<PlayerListEntry>> {
     let w = world.lock().expect("état du monde corrompu");
     Json(w.players.values().map(|p| PlayerListEntry { id: p.id, name: p.name.clone() }).collect())
+}
+
+/// Sert un script client : `GET /client/<nom>.wasm`.
+async fn client_file(State(world): State<Arc<Mutex<World>>>, Path(file): Path<String>) -> Response {
+    let Some(name) = file.strip_suffix(".wasm") else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let bytes = {
+        let w = world.lock().expect("état du monde corrompu");
+        match w.client_files.get(name) {
+            Some(f) => f.bytes.clone(),
+            None => return StatusCode::NOT_FOUND.into_response(),
+        }
+    };
+    ([(header::CONTENT_TYPE, "application/wasm")], (*bytes).clone()).into_response()
 }

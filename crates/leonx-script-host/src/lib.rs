@@ -39,6 +39,22 @@ use wasmtime::{Caller, Config, Engine, Linker, Memory, Module, Store, TypedFunc}
 
 pub use wasmtime::{Error, Result};
 
+/// Compile du code WebAssembly pour un [`ScriptHost`]. `Send` : utilisable
+/// depuis un thread de travail.
+#[derive(Clone)]
+pub struct Compiler {
+    engine: Engine,
+}
+
+impl Compiler {
+    pub fn compile(&self, code: &[u8]) -> Result<CompiledModule> {
+        Module::new(&self.engine, code).map(CompiledModule)
+    }
+}
+
+/// Module compilé, prêt pour [`ScriptHost::load_module`].
+pub struct CompiledModule(Module);
+
 /// Nombre maximal d'événements traités en cascade par un seul déclenchement
 /// (protège contre deux resources qui se renvoient un événement à l'infini).
 const MAX_EVENT_CASCADE: usize = 1024;
@@ -52,15 +68,28 @@ pub trait Natives: Send + 'static {
 }
 
 /// Contenu de `resource.toml`.
-#[derive(Deserialize, Serialize, Debug, Clone)]
+#[derive(Deserialize, Serialize, Debug, Clone, Default)]
 pub struct Manifest {
     pub name: String,
-    /// Fichier `.wasm`, relatif au dossier de la resource.
-    pub main: String,
+    /// Script serveur (`.wasm`), relatif au dossier de la resource.
+    #[serde(default, alias = "main", skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
+    /// Script client (`.wasm`), téléchargé et exécuté par les joueurs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<String>,
     #[serde(default)]
     pub description: String,
     #[serde(default)]
     pub version: String,
+}
+
+impl Manifest {
+    /// Lit `resource.toml` dans `dir`.
+    pub fn read(dir: &Path) -> Result<Self> {
+        let path = dir.join("resource.toml");
+        let text = std::fs::read_to_string(&path).map_err(|e| Error::msg(format!("{}: {e}", path.display())))?;
+        toml::from_str(&text).map_err(|e| Error::msg(format!("{}: {e}", path.display())))
+    }
 }
 
 /// Résultat d'une native tel qu'il est renvoyé à la resource.
@@ -133,25 +162,38 @@ impl<N: Natives> ScriptHost<N> {
         Ok(Self { engine, linker, resources: Vec::new(), fuel_per_call })
     }
 
-    /// Charge la resource du dossier `dir` (qui contient `resource.toml`),
-    /// appelle `leonx_start` puis déclenche `onResourceStart`.
+    /// Charge le script serveur de la resource du dossier `dir` (qui contient
+    /// `resource.toml`), appelle `leonx_start` puis déclenche `onResourceStart`.
     pub fn load(&mut self, dir: &Path, natives: N) -> Result<()> {
-        let manifest_path = dir.join("resource.toml");
-        let text = std::fs::read_to_string(&manifest_path)
-            .map_err(|e| Error::msg(format!("{}: {e}", manifest_path.display())))?;
-        let manifest: Manifest =
-            toml::from_str(&text).map_err(|e| Error::msg(format!("{}: {e}", manifest_path.display())))?;
-        let wasm = std::fs::read(dir.join(&manifest.main))
-            .map_err(|e| Error::msg(format!("{}: {e}", dir.join(&manifest.main).display())))?;
+        let manifest = Manifest::read(dir)?;
+        let file = manifest
+            .server
+            .clone()
+            .ok_or_else(|| Error::msg(format!("`{}` n'a pas de script serveur", manifest.name)))?;
+        let path = dir.join(&file);
+        let wasm = std::fs::read(&path).map_err(|e| Error::msg(format!("{}: {e}", path.display())))?;
         self.load_bytes(manifest, dir.to_path_buf(), &wasm, natives)
     }
 
     /// Charge une resource à partir de son code (binaire `.wasm` ou texte `.wat`).
     pub fn load_bytes(&mut self, manifest: Manifest, dir: PathBuf, code: &[u8], natives: N) -> Result<()> {
+        let module = self.compiler().compile(code)?;
+        self.load_module(manifest, dir, module, natives)
+    }
+
+    /// Compilateur détachable : la compilation (l'étape lente) peut se faire
+    /// dans un autre thread, puis [`load_module`](Self::load_module) démarre
+    /// la resource sans bloquer la boucle de jeu.
+    pub fn compiler(&self) -> Compiler {
+        Compiler { engine: self.engine.clone() }
+    }
+
+    /// Démarre une resource déjà compilée.
+    pub fn load_module(&mut self, manifest: Manifest, dir: PathBuf, module: CompiledModule, natives: N) -> Result<()> {
         if self.resources.iter().any(|r| r.manifest.name == manifest.name) {
             return Err(Error::msg(format!("la resource `{}` est déjà chargée", manifest.name)));
         }
-        let module = Module::new(&self.engine, code)?;
+        let module = module.0;
         let ctx = HostCtx {
             resource: manifest.name.clone(),
             natives,
@@ -235,6 +277,11 @@ impl<N: Natives> ScriptHost<N> {
         let cancelled = self.resources.iter().any(|r| r.store.data().cancelled);
         self.pump();
         cancelled
+    }
+
+    /// `true` si au moins une resource active écoute `event`.
+    pub fn has_subscriber(&self, event: &str) -> bool {
+        self.resources.iter().any(|r| !r.faulted && r.store.data().subscriptions.contains(event))
     }
 
     pub fn has_command(&self, name: &str) -> bool {

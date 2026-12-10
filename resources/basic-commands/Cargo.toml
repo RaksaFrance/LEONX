@@ -1,6 +1,6 @@
 [package]
 name = "basic-commands"
-description = "Exemple : message d'accueil, commandes /pos /tp /players, filtre du chat"
+description = "Exemple : accueil, commandes /pos /tp /players, filtre du chat, script client /coords /hello"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,5 +9,10 @@ publish = false
 [lib]
 crate-type = ["cdylib"]
 
+# Côtés de la resource (voir `cargo xtask build-resources`)
+[features]
+server = ["dep:leonx-sdk"]
+client = ["dep:leonx-sdk"]
+
 [dependencies]
-leonx-sdk.workspace = true
+leonx-sdk = { workspace = true, optional = true }

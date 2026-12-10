@@ -21,7 +21,9 @@ serveur, launcher, client et scripts.
   `onResourceStart/Stop`, événements réseau déclarés (`on_net`, équivalent de `RegisterNetEvent`),
   commandes, convars, minuteries.
 - **Launcher LEONX** (egui) : liste de serveurs, favoris, état en ligne, joueurs, ping, connexion.
-- **Client de test** : mode interactif (chat, commandes, événements) et bots de charge.
+- **Scripts client** téléchargés depuis le serveur, vérifiés (SHA-256), mis en cache, isolés
+  et rechargés à chaud chez les joueurs connectés.
+- **Client de test** : mode interactif (chat, commandes, événements, scripts client) et bots de charge.
 
 ## Démarrage rapide
 
@@ -45,11 +47,15 @@ cargo test --workspace
 ```
 
 Dans le client de test : un texte part dans le chat, `/tp 100 200 30` lance une commande,
-`!event hello {"msg":"salut"}` envoie un événement au serveur, `!quit` quitte.
+`!event hello {"msg":"salut"}` envoie un événement au serveur, `!scripts` liste les
+scripts client chargés, `!quit` quitte. Les commandes des scripts client (`/coords`, `/hello`)
+passent avant celles du serveur.
 
 ## Écrire un script
 
-Un script (une *resource*) est un crate Rust dans `resources/` :
+Un script (une *resource*) est un crate Rust dans `resources/`. Il a un côté
+serveur, un côté client, ou les deux. Chaque côté est compilé à part, et le code
+serveur n'est jamais envoyé aux joueurs.
 
 ```toml
 # resources/ma-resource/Cargo.toml
@@ -61,33 +67,82 @@ edition = "2021"
 [lib]
 crate-type = ["cdylib"]
 
+[features]
+server = ["dep:leonx-sdk"]   # → server.wasm, exécuté par le serveur
+client = ["dep:leonx-sdk"]   # → client.wasm, téléchargé par les joueurs
+
 [dependencies]
-leonx-sdk = { path = "../../crates/leonx-sdk" }
+leonx-sdk = { path = "../../crates/leonx-sdk", optional = true }
 ```
 
 ```rust
 // resources/ma-resource/src/lib.rs
+#[cfg(feature = "server")]
+mod server;
+#[cfg(feature = "server")]
+leonx_sdk::resource!(server::start);
+
+#[cfg(feature = "client")]
+mod client;
+#[cfg(feature = "client")]
+leonx_sdk::resource!(client::start);
+```
+
+```rust
+// resources/ma-resource/src/server.rs
 use leonx_sdk::prelude::*;
 
-fn start() {
-    on("playerJoining", |e: PlayerJoining| {
-        e.player().send_chat("Bienvenue !");
-    });
+pub fn start() {
+    on("playerJoining", |e: PlayerJoining| e.player().send_chat("Bienvenue !"));
 
-    command("heal", |c| c.reply("Soigné."));
-
+    // Seuls les événements déclarés ici sont acceptés depuis les clients.
     on_net("shop:buy", |source: Player, item: String| {
         info!("{} achète {item}", source.name());
+        source.trigger("shop:bought", json!({ "item": item }));
     });
 }
+```
 
-leonx_sdk::resource!(start);
+```rust
+// resources/ma-resource/src/client.rs
+use leonx_sdk::prelude::*;
+
+pub fn start() {
+    // Commande locale : traitée chez le joueur, rien ne part au serveur.
+    command("acheter", |c| client::trigger_server("shop:buy", c.args.join(" ")));
+
+    client::on_server("shop:bought", |data: Value| {
+        client::notify(&format!("Acheté : {}", data["item"]));
+    });
+}
 ```
 
 Ensuite : `cargo xtask build-resources`, ajoutez `"ma-resource"` à `resources` dans
 `server.toml`, puis `restart ma-resource` dans la console si le serveur tourne déjà.
+Les joueurs connectés reçoivent le nouveau script client sans se reconnecter.
 
-Voir [resources/basic-commands](resources/basic-commands/src/lib.rs) pour un exemple complet.
+Voir [resources/basic-commands](resources/basic-commands/src) pour un exemple complet.
+
+### Scripts client
+
+À la connexion, le serveur envoie la liste des scripts client avec leur empreinte
+SHA-256. Le client les télécharge sur `http://serveur:port+1/client/<nom>.wasm`,
+vérifie l'empreinte, les garde en cache (`%LOCALAPPDATA%\LEONX\cache`) et les
+exécute dans le même moteur isolé que le serveur. Un script téléchargé ne peut
+donc rien faire sur le PC du joueur en dehors des natives client :
+
+| Côté client (`client::…`) | Rôle |
+|---|---|
+| `local_player_id`, `position`, `set_position` | joueur local |
+| `players` | joueurs à proximité (synchronisés) |
+| `trigger_server`, `on_server` | événements réseau |
+| `add_chat`, `notify`, `say` | chat et notifications |
+
+Événements client : `playerJoined`, `playerLeft`, `chatMessage` (annulable : masque
+le message), `teleported`, `tick`, `onResourceStart/Stop`.
+
+Dans le client de test, ces natives agissent sur un joueur simulé. Le futur client
+GTA VI les branchera sur le vrai personnage.
 
 ## Architecture
 
@@ -97,7 +152,7 @@ crates/
   leonx-script-host   moteur de scripts : wasmtime, ABI, watchdog, événements
   leonx-sdk           bibliothèque des scripts (on, emit, command, Player, server…)
   leonx-server        serveur dédié : boucle de jeu, natives, réseau, HTTP, console
-  leonx-client        client de test : interactif et bots
+  leonx-client        client de test : scripts client, mode interactif et bots
   leonx-launcher      launcher LEONX (binaire `leonx`)
   xtask               cargo xtask build-resources
 resources/
@@ -110,7 +165,7 @@ Le futur client dans le jeu réutilisera le même moteur avec les natives de GTA
 
 ## Feuille de route
 
-- [ ] Scripts côté client (téléchargés depuis le serveur, même moteur WASM)
+- [x] Scripts côté client (téléchargés depuis le serveur, même moteur WASM)
 - [ ] Transport UDP et format binaire
 - [ ] Entités et véhicules, propriété réseau, state bags
 - [ ] Validation côté serveur (anti-triche), ACL et permissions

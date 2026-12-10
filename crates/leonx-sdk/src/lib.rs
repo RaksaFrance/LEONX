@@ -29,8 +29,8 @@ pub use serde_json::{self, json, Value};
 pub mod prelude {
     pub use crate::events::*;
     pub use crate::{
-        call, cancel_event, command, convar, debug, emit, error, every, info, on, on_net, resource_name, server,
-        warn, CommandCtx, Player, Vec3,
+        call, cancel_event, client, command, convar, debug, emit, error, every, info, on, on_net, resource_name,
+        server, warn, CommandCtx, Player, Vec3,
     };
     pub use serde::{Deserialize, Serialize};
     pub use serde_json::{json, Value};
@@ -233,19 +233,27 @@ pub fn call<R: DeserializeOwned>(native: &str, args: impl Serialize) -> Result<R
 /// Contexte d'une commande (`/nom args...` dans le chat, ou la console serveur).
 #[derive(Deserialize, Debug, Clone)]
 pub struct CommandCtx {
-    /// 0 = console serveur.
+    /// Côté serveur : joueur qui a tapé la commande, 0 = console.
+    /// Côté client : le joueur local.
     pub source: u32,
     pub args: Vec<String>,
     pub raw: String,
+    /// `true` pour une commande exécutée par un script client.
+    #[serde(default)]
+    pub local: bool,
 }
 
 impl CommandCtx {
+    /// Le joueur qui a tapé la commande (côté serveur uniquement).
     pub fn player(&self) -> Option<Player> {
-        (self.source != 0).then_some(Player(self.source))
+        (!self.local && self.source != 0).then_some(Player(self.source))
     }
 
     /// Répond dans le chat du joueur, ou dans la console.
     pub fn reply(&self, text: &str) {
+        if self.local {
+            return client::add_chat(text);
+        }
         match self.player() {
             Some(p) => p.send_chat(text),
             None => info(text),
@@ -397,7 +405,80 @@ pub mod server {
     }
 }
 
-/// Données des événements émis par le serveur.
+/// Fonctions des scripts client (exécutés chez le joueur).
+///
+/// Dans le client de test, elles agissent sur un joueur simulé ; dans le
+/// futur client GTA VI, sur le vrai personnage.
+pub mod client {
+    use super::*;
+
+    /// Joueur visible par le client (synchronisé par le serveur).
+    #[derive(Deserialize, Debug, Clone)]
+    pub struct NearbyPlayer {
+        pub id: u32,
+        pub name: String,
+        pub pos: Vec3,
+        pub heading: f32,
+    }
+
+    /// Id serveur du joueur local.
+    pub fn local_player_id() -> u32 {
+        call("GetLocalPlayerId", Value::Null).unwrap_or(0)
+    }
+
+    /// Position du joueur local.
+    pub fn position() -> Vec3 {
+        call("GetLocalPosition", Value::Null).unwrap_or_default()
+    }
+
+    /// Déplace le joueur local (le serveur reçoit la nouvelle position).
+    pub fn set_position(pos: Vec3) {
+        report(call::<Value>("SetLocalPosition", json!({ "pos": pos })));
+    }
+
+    /// Joueurs à proximité, d'après la dernière synchronisation.
+    pub fn players() -> Vec<NearbyPlayer> {
+        call("GetNearbyPlayers", Value::Null).unwrap_or_default()
+    }
+
+    /// Envoie un événement au serveur (`TriggerServerEvent`). Le serveur doit
+    /// l'avoir déclaré avec [`on_net`](crate::on_net).
+    pub fn trigger_server(event: &str, payload: impl Serialize) {
+        let payload = serde_json::to_value(payload).unwrap_or(Value::Null);
+        report(call::<Value>("TriggerServerEvent", json!({ "name": event, "payload": payload })));
+    }
+
+    /// Reçoit un événement envoyé par le serveur (`TriggerClientEvent`).
+    pub fn on_server<T: DeserializeOwned + 'static>(event: &str, f: impl FnMut(T) + 'static) {
+        on(&format!("net:{event}"), f);
+    }
+
+    /// Ajoute une ligne dans le chat du joueur local (rien n'est envoyé).
+    pub fn add_chat(text: &str) {
+        report(call::<Value>("AddChatMessage", json!({ "text": text })));
+    }
+
+    /// Affiche une notification au joueur local.
+    pub fn notify(text: &str) {
+        report(call::<Value>("ShowNotification", json!({ "text": text })));
+    }
+
+    /// Envoie un message dans le chat du serveur au nom du joueur local.
+    pub fn say(text: &str) {
+        report(call::<Value>("SendChatMessage", json!({ "text": text })));
+    }
+
+    /// Millisecondes écoulées depuis le lancement du client.
+    pub fn game_timer() -> u64 {
+        call("GetGameTimer", Value::Null).unwrap_or(0)
+    }
+}
+
+/// Données des événements.
+///
+/// Serveur : `playerJoining`, `playerDropped`, `chatMessage`.
+/// Client : `playerJoined`, `playerLeft`, `chatMessage`, `teleported`.
+/// Les deux : `onResourceStart`, `onResourceStop`, `tick`.
 pub mod events {
     use super::*;
 
@@ -419,6 +500,26 @@ pub mod events {
         pub source: u32,
         pub name: String,
         pub text: String,
+    }
+
+    /// Client : un joueur est entré dans la partie.
+    #[derive(Deserialize, Debug, Clone)]
+    pub struct PlayerJoined {
+        pub id: u32,
+        pub name: String,
+    }
+
+    /// Client : un joueur a quitté la partie.
+    #[derive(Deserialize, Debug, Clone)]
+    pub struct PlayerLeft {
+        pub id: u32,
+        pub name: String,
+    }
+
+    /// Client : le serveur a téléporté le joueur local.
+    #[derive(Deserialize, Debug, Clone)]
+    pub struct Teleported {
+        pub pos: Vec3,
     }
 
     #[derive(Deserialize, Debug, Clone)]

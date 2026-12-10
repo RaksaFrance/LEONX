@@ -1,0 +1,341 @@
+//! Mode interactif : boucle de jeu du client avec scripts.
+
+use crate::natives::{ClientNatives, ClientState, RemotePlayer};
+use crate::{connect, resources, Session};
+use leonx_protocol::{read_msg, ClientMsg, ClientResource, ServerMsg, Vec3};
+use leonx_script_host::{CompiledModule, Manifest, ScriptHost};
+use serde_json::json;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+
+/// Budget d'instructions par appel de script client (watchdog).
+const CLIENT_SCRIPT_FUEL: u64 = 20_000_000;
+const TICK: Duration = Duration::from_millis(50);
+
+/// Script client téléchargé et compilé en arrière-plan.
+struct Prepared {
+    name: String,
+    hash: String,
+    module: anyhow::Result<CompiledModule>,
+}
+
+struct Game {
+    state: Arc<Mutex<ClientState>>,
+    scripts: ScriptHost<ClientNatives>,
+    /// Scripts chargés : nom → empreinte.
+    loaded: HashMap<String, String>,
+    /// Dernière liste envoyée par le serveur : nom → empreinte.
+    wanted: HashMap<String, String>,
+    /// Scripts en cours de téléchargement / compilation : nom → empreinte.
+    pending: HashMap<String, String>,
+    ready_tx: mpsc::UnboundedSender<Prepared>,
+    /// Chargement initial des scripts en cours : la saisie est mise en attente.
+    loading: bool,
+    queued: Vec<String>,
+    http_host: String,
+    start: Instant,
+}
+
+pub async fn run(server: &str, name: &str) -> anyhow::Result<()> {
+    let Session { mut reader, out, player_id, server_name } = connect(server, name).await?;
+    println!("Connecté à « {server_name} » ({server}) en tant que {name} (#{player_id}). Tapez !help.");
+
+    let state = Arc::new(Mutex::new(ClientState {
+        local_id: player_id,
+        pos: Vec3::default(),
+        heading: 0.0,
+        center: Vec3::default(),
+        players: BTreeMap::new(),
+        out: out.clone(),
+        started: Instant::now(),
+    }));
+    let (ready_tx, mut ready_rx) = mpsc::unbounded_channel::<Prepared>();
+    let mut game = Game {
+        state,
+        scripts: ScriptHost::new(CLIENT_SCRIPT_FUEL)?,
+        loaded: HashMap::new(),
+        wanted: HashMap::new(),
+        pending: HashMap::new(),
+        ready_tx,
+        loading: true,
+        queued: Vec::new(),
+        http_host: server.rsplit_once(':').map(|(h, _)| h).unwrap_or(server).to_string(),
+        start: Instant::now(),
+    };
+
+    let (srv_tx, mut srv_rx) = mpsc::unbounded_channel::<ServerMsg>();
+    tokio::spawn(async move {
+        while let Ok(Some(msg)) = read_msg::<ServerMsg, _>(&mut reader).await {
+            if srv_tx.send(msg).is_err() {
+                break;
+            }
+        }
+    });
+    let mut lines = spawn_stdin();
+    let mut ticker = tokio::time::interval(TICK);
+
+    loop {
+        tokio::select! {
+            _ = ticker.tick() => game.on_tick(),
+            msg = srv_rx.recv() => match msg {
+                Some(msg) => if !game.on_server(msg) || !game.flush_queued() { break },
+                None => break,
+            },
+            Some(prepared) = ready_rx.recv() => {
+                game.on_prepared(prepared);
+                if !game.flush_queued() { break }
+            }
+            line = lines.recv() => match line {
+                // Pendant le chargement initial, la saisie attend (comme un écran de chargement).
+                Some(line) if game.loading => game.queued.push(line),
+                Some(line) => if !game.on_line(line.trim()) { break },
+                None => break,
+            },
+        }
+    }
+    println!("Déconnecté.");
+    Ok(())
+}
+
+impl Game {
+    fn natives(&self) -> ClientNatives {
+        ClientNatives::new(self.state.clone())
+    }
+
+    fn on_tick(&mut self) {
+        // Déplacement simulé en cercle (remplacé par le vrai personnage dans le jeu).
+        {
+            let mut s = self.state.lock().unwrap();
+            let t = self.start.elapsed().as_secs_f32() * 0.2;
+            let c = s.center;
+            s.pos = Vec3::new(c.x + t.cos() * 10.0, c.y + t.sin() * 10.0, c.z);
+            s.heading = (t.to_degrees() + 90.0) % 360.0;
+            let (pos, heading) = (s.pos, s.heading);
+            let _ = s.out.send(ClientMsg::Position { pos, heading });
+        }
+        let now_ms = self.start.elapsed().as_millis() as u64;
+        self.scripts.trigger("tick", &json!({ "now_ms": now_ms }));
+    }
+
+    /// Renvoie `false` pour quitter.
+    fn on_server(&mut self, msg: ServerMsg) -> bool {
+        match msg {
+            ServerMsg::Chat { from, text } => {
+                let name = from.clone().unwrap_or_default();
+                let cancelled =
+                    self.scripts.trigger("chatMessage", &json!({ "source": 0, "name": name, "text": text }));
+                if !cancelled {
+                    match from {
+                        Some(from) => println!("[{from}] {text}"),
+                        None => println!("* {text}"),
+                    }
+                }
+            }
+            ServerMsg::PlayerJoined { id, name } => {
+                println!("→ {name} (#{id}) est là");
+                self.state.lock().unwrap().players.insert(
+                    id,
+                    RemotePlayer { name: name.clone(), pos: Vec3::default(), heading: 0.0, visible: false },
+                );
+                self.scripts.trigger("playerJoined", &json!({ "id": id, "name": name }));
+            }
+            ServerMsg::PlayerLeft { id } => {
+                let removed = self.state.lock().unwrap().players.remove(&id);
+                let name = removed.map(|p| p.name).unwrap_or_else(|| format!("#{id}"));
+                println!("← {name} est parti");
+                self.scripts.trigger("playerLeft", &json!({ "id": id, "name": name }));
+            }
+            ServerMsg::Snapshot { players, .. } => {
+                let mut s = self.state.lock().unwrap();
+                for p in s.players.values_mut() {
+                    p.visible = false;
+                }
+                for p in players {
+                    if let Some(r) = s.players.get_mut(&p.id) {
+                        r.pos = p.pos;
+                        r.heading = p.heading;
+                        r.visible = true;
+                    }
+                }
+            }
+            ServerMsg::ClientEvent { name, payload } => {
+                let event = format!("net:{name}");
+                if self.scripts.has_subscriber(&event) {
+                    self.scripts.trigger(&event, &payload);
+                } else {
+                    println!("[événement non géré] {name} {payload}");
+                }
+            }
+            ServerMsg::Teleport { pos } => {
+                self.state.lock().unwrap().teleport(pos);
+                self.scripts.trigger("teleported", &json!({ "pos": pos }));
+            }
+            ServerMsg::Resources { http_port, resources } => self.sync_resources(http_port, resources),
+            ServerMsg::Pong { t } => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(t);
+                println!("ping : {} ms", now.saturating_sub(t));
+            }
+            ServerMsg::Kicked { reason } => {
+                println!("Expulsé : {reason}");
+                return false;
+            }
+            ServerMsg::Welcome { .. } | ServerMsg::Rejected { .. } => {}
+        }
+        true
+    }
+
+    /// Aligne les scripts chargés sur la liste du serveur : arrête tout de
+    /// suite ceux qui ont disparu ou changé, et lance en arrière-plan le
+    /// téléchargement et la compilation des nouveaux (la boucle de jeu
+    /// continue pendant ce temps ; voir [`on_prepared`](Self::on_prepared)).
+    fn sync_resources(&mut self, http_port: u16, list: Vec<ClientResource>) {
+        self.wanted = list.iter().map(|r| (r.name.clone(), r.hash.clone())).collect();
+        let stale: Vec<String> = self
+            .loaded
+            .iter()
+            .filter(|(name, hash)| self.wanted.get(*name) != Some(*hash))
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in stale {
+            self.scripts.unload(&name);
+            self.loaded.remove(&name);
+        }
+
+        for res in list {
+            if self.loaded.contains_key(&res.name) || self.pending.get(&res.name) == Some(&res.hash) {
+                continue;
+            }
+            self.pending.insert(res.name.clone(), res.hash.clone());
+            let host = self.http_host.clone();
+            let compiler = self.scripts.compiler();
+            let ready = self.ready_tx.clone();
+            tokio::task::spawn_blocking(move || {
+                let module = resources::fetch(&host, http_port, &res)
+                    .and_then(|bytes| compiler.compile(&bytes).map_err(|e| anyhow::anyhow!("{e:?}")));
+                let _ = ready.send(Prepared { name: res.name, hash: res.hash, module });
+            });
+        }
+    }
+
+    /// Termine le chargement initial quand plus rien n'est en attente, puis
+    /// rejoue la saisie mise de côté. Renvoie `false` pour quitter.
+    fn flush_queued(&mut self) -> bool {
+        if !self.loading || !self.pending.is_empty() {
+            return true;
+        }
+        self.loading = false;
+        if !self.loaded.is_empty() {
+            println!("Scripts chargés : {}", self.loaded.keys().cloned().collect::<Vec<_>>().join(", "));
+        }
+        for line in std::mem::take(&mut self.queued) {
+            if !self.on_line(line.trim()) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Démarre un script prêt, s'il est toujours demandé par le serveur dans
+    /// cette version (la liste a pu changer pendant le téléchargement).
+    fn on_prepared(&mut self, p: Prepared) {
+        if self.pending.get(&p.name) == Some(&p.hash) {
+            self.pending.remove(&p.name);
+        }
+        if self.wanted.get(&p.name) != Some(&p.hash) || self.loaded.contains_key(&p.name) {
+            return;
+        }
+        let module = match p.module {
+            Ok(module) => module,
+            Err(e) => {
+                tracing::error!("script client `{}` : {e:#}", p.name);
+                return;
+            }
+        };
+        let manifest =
+            Manifest { name: p.name.clone(), client: Some(format!("{}.wasm", p.hash)), ..Default::default() };
+        match self.scripts.load_module(manifest, resources::cache_dir(), module, self.natives()) {
+            Ok(()) => {
+                self.loaded.insert(p.name, p.hash);
+            }
+            Err(e) => tracing::error!("script client `{}` : {e:?}", p.name),
+        }
+    }
+
+    /// Renvoie `false` pour quitter.
+    fn on_line(&mut self, text: &str) -> bool {
+        if text.is_empty() {
+            return true;
+        }
+        let out = self.state.lock().unwrap().out.clone();
+        let msg = match text {
+            "!quit" => return false,
+            "!help" => {
+                println!("texte → chat | /cmd → commande | !event nom {{json}} → événement serveur | !scripts | !ping | !quit");
+                return true;
+            }
+            "!scripts" => {
+                for r in self.scripts.resources() {
+                    let state = if r.faulted { "EN DÉFAUT" } else { "ok" };
+                    println!("  {} [{state}] commandes : {}", r.name, r.commands.join(", "));
+                }
+                return true;
+            }
+            "!ping" => {
+                let t = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                ClientMsg::Ping { t }
+            }
+            _ => {
+                if let Some(rest) = text.strip_prefix("!event ") {
+                    let (name, json) = rest.split_once(' ').unwrap_or((rest, "null"));
+                    match serde_json::from_str(json) {
+                        Ok(payload) => ClientMsg::ServerEvent { name: name.to_string(), payload },
+                        Err(e) => {
+                            println!("JSON invalide : {e}");
+                            return true;
+                        }
+                    }
+                } else if let Some(cmd) = text.strip_prefix('/') {
+                    // Les commandes des scripts client passent en premier,
+                    // les autres partent au serveur.
+                    let mut parts = cmd.split_whitespace();
+                    let name = parts.next().unwrap_or_default();
+                    if self.scripts.has_command(name) {
+                        let args: Vec<&str> = parts.collect();
+                        let local_id = self.state.lock().unwrap().local_id;
+                        self.scripts.run_command(
+                            name,
+                            &json!({ "source": local_id, "args": args, "raw": cmd, "local": true }),
+                        );
+                        return true;
+                    }
+                    ClientMsg::Chat { text: text.to_string() }
+                } else {
+                    ClientMsg::Chat { text: text.to_string() }
+                }
+            }
+        };
+        out.send(msg).is_ok()
+    }
+}
+
+fn spawn_stdin() -> mpsc::UnboundedReceiver<String> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        let mut line = String::new();
+        while stdin.read_line(&mut line).map(|n| n > 0).unwrap_or(false) {
+            if tx.send(std::mem::take(&mut line)).is_err() {
+                break;
+            }
+        }
+    });
+    rx
+}

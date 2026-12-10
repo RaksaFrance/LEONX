@@ -2,17 +2,32 @@
 //!
 //! Compile chaque crate de `resources/` pour `wasm32-unknown-unknown` et
 //! l'installe dans `dist/resources/<nom>/` avec son `resource.toml`.
+//!
+//! Une resource déclare ses côtés avec des features Cargo :
+//!
+//! ```toml
+//! [features]
+//! server = []   # → server.wasm, exécuté par le serveur
+//! client = []   # → client.wasm, téléchargé et exécuté par les joueurs
+//! ```
+//!
+//! Chaque côté est compilé séparément : le code serveur n'est jamais envoyé
+//! aux joueurs. Une resource sans ces features est compilée en serveur seul.
 
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const WASM_TARGET: &str = "wasm32-unknown-unknown";
+const SIDES: [&str; 2] = ["server", "client"];
 
 #[derive(Deserialize)]
 struct CargoToml {
     package: Package,
+    #[serde(default)]
+    features: BTreeMap<String, toml::Value>,
 }
 
 #[derive(Deserialize)]
@@ -20,6 +35,23 @@ struct Package {
     name: String,
     #[serde(default)]
     description: Option<String>,
+}
+
+struct Resource {
+    name: String,
+    description: String,
+    /// Côtés déclarés ; vide = serveur seul, sans feature.
+    sides: Vec<&'static str>,
+}
+
+impl Resource {
+    fn has(&self, side: &str) -> bool {
+        if self.sides.is_empty() {
+            side == "server"
+        } else {
+            self.sides.contains(&side)
+        }
+    }
 }
 
 fn root() -> PathBuf {
@@ -37,50 +69,84 @@ fn main() -> Result<()> {
     }
 }
 
+fn find_resources(root: &Path) -> Result<Vec<Resource>> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(root.join("resources"))? {
+        let manifest = entry?.path().join("Cargo.toml");
+        if !manifest.exists() {
+            continue;
+        }
+        let parsed: CargoToml =
+            toml::from_str(&std::fs::read_to_string(&manifest)?).with_context(|| manifest.display().to_string())?;
+        found.push(Resource {
+            sides: SIDES.into_iter().filter(|s| parsed.features.contains_key(*s)).collect(),
+            name: parsed.package.name,
+            description: parsed.package.description.unwrap_or_default(),
+        });
+    }
+    found.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(found)
+}
+
 fn build_resources(debug: bool) -> Result<()> {
     let root = root();
-    let mut crates = Vec::new();
-    for entry in std::fs::read_dir(root.join("resources"))? {
-        let dir = entry?.path();
-        let manifest = dir.join("Cargo.toml");
-        if manifest.exists() {
-            let parsed: CargoToml = toml::from_str(&std::fs::read_to_string(&manifest)?)
-                .with_context(|| manifest.display().to_string())?;
-            crates.push(parsed.package);
-        }
-    }
-    if crates.is_empty() {
+    let resources = find_resources(&root)?;
+    if resources.is_empty() {
         bail!("aucune resource dans {}", root.join("resources").display());
     }
-
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-    let mut cmd = Command::new(cargo);
-    cmd.current_dir(&root).args(["build", "--target", WASM_TARGET]);
-    if !debug {
-        cmd.arg("--release");
-    }
-    for c in &crates {
-        cmd.args(["-p", &c.name]);
-    }
-    if !cmd.status()?.success() {
-        bail!("échec de la compilation (cible installée ? `rustup target add {WASM_TARGET}`)");
-    }
-
     let profile = if debug { "debug" } else { "release" };
-    for c in &crates {
-        let file = format!("{}.wasm", c.name.replace('-', "_"));
-        let built = root.join("target").join(WASM_TARGET).join(profile).join(&file);
-        let out = root.join("dist").join("resources").join(&c.name);
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+
+    // Un appel à cargo par côté, avec un dossier de build par côté : les deux
+    // compilations d'un même crate produisent un fichier du même nom.
+    for side in SIDES {
+        let members: Vec<&Resource> = resources.iter().filter(|r| r.has(side)).collect();
+        if members.is_empty() {
+            continue;
+        }
+        let target_dir = root.join("target").join(format!("leonx-{side}"));
+        let mut cmd = Command::new(&cargo);
+        cmd.current_dir(&root).args(["build", "--target", WASM_TARGET]).arg("--target-dir").arg(&target_dir);
+        if !debug {
+            cmd.arg("--release");
+        }
+        let mut features = Vec::new();
+        for r in &members {
+            cmd.args(["-p", &r.name]);
+            if !r.sides.is_empty() {
+                features.push(format!("{}/{side}", r.name));
+            }
+        }
+        if !features.is_empty() {
+            cmd.args(["--features", &features.join(",")]);
+        }
+        println!("→ côté {side} : {}", members.iter().map(|r| r.name.as_str()).collect::<Vec<_>>().join(", "));
+        if !cmd.status()?.success() {
+            bail!("échec de la compilation (cible installée ? `rustup target add {WASM_TARGET}`)");
+        }
+    }
+
+    for r in &resources {
+        let out = root.join("dist").join("resources").join(&r.name);
+        if out.exists() {
+            std::fs::remove_dir_all(&out)?;
+        }
         std::fs::create_dir_all(&out)?;
-        std::fs::copy(&built, out.join(&file)).with_context(|| built.display().to_string())?;
-        let manifest = format!(
-            "name = {:?}\nmain = {:?}\ndescription = {:?}\n",
-            c.name,
-            file,
-            c.description.clone().unwrap_or_default()
-        );
+        let mut manifest = format!("name = {:?}\ndescription = {:?}\n", r.name, r.description);
+        for side in SIDES.into_iter().filter(|s| r.has(s)) {
+            let built = root
+                .join("target")
+                .join(format!("leonx-{side}"))
+                .join(WASM_TARGET)
+                .join(profile)
+                .join(format!("{}.wasm", r.name.replace('-', "_")));
+            let file = format!("{side}.wasm");
+            std::fs::copy(&built, out.join(&file)).with_context(|| built.display().to_string())?;
+            manifest.push_str(&format!("{side} = {file:?}\n"));
+        }
         std::fs::write(out.join("resource.toml"), manifest)?;
-        println!("✓ {} → {}", c.name, out.display());
+        let sides: Vec<&str> = SIDES.into_iter().filter(|s| r.has(s)).collect();
+        println!("✓ {} [{}] → {}", r.name, sides.join(" + "), out.display());
     }
     Ok(())
 }

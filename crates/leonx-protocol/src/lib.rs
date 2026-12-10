@@ -11,7 +11,7 @@ use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Incrémenté à chaque changement incompatible du protocole.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 /// Port de jeu par défaut. Le port HTTP (infos du serveur) est `port + 1`.
 pub const DEFAULT_PORT: u16 = 30120;
 /// Taille maximale d'une trame, pour éviter qu'un client n'épuise la mémoire.
@@ -68,6 +68,10 @@ pub enum ServerMsg {
     Teleport { pos: Vec3 },
     Kicked { reason: String },
     Pong { t: u64 },
+    /// Scripts client à exécuter. Envoyé après `Welcome`, puis à chaque
+    /// start/stop/restart de resource. Les fichiers se téléchargent sur
+    /// `http://hôte:http_port/client/<nom>.wasm`.
+    Resources { http_port: u16, resources: Vec<ClientResource> },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -75,6 +79,15 @@ pub struct PlayerState {
     pub id: PlayerId,
     pub pos: Vec3,
     pub heading: f32,
+}
+
+/// Script client d'une resource.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct ClientResource {
+    pub name: String,
+    /// SHA-256 du fichier `.wasm`, en hexadécimal.
+    pub hash: String,
+    pub size: u64,
 }
 
 /// Réponse de `GET /info.json`, lue par le launcher.

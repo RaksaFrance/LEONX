@@ -47,7 +47,7 @@ impl Natives for Counter {
 }
 
 fn manifest() -> Manifest {
-    Manifest { name: "test".into(), main: "test.wat".into(), description: String::new(), version: String::new() }
+    Manifest { name: "test".into(), server: Some("test.wat".into()), ..Default::default() }
 }
 
 #[test]

@@ -36,3 +36,8 @@ ureq = { version = "2", default-features = false, features = ["json"] }
 
 [profile.release]
 debug = false
+
+# wasmtime et cranelift sont très lents sans optimisation : les dépendances
+# sont optimisées même en debug (le code du projet reste en debug).
+[profile.dev.package."*"]
+opt-level = 2

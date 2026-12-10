@@ -2261,8 +2261,14 @@ dependencies = [
  "anyhow",
  "clap",
  "leonx-protocol",
+ "leonx-script-host",
+ "serde",
  "serde_json",
+ "sha2",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "ureq",
 ]
 
 [[package]]
@@ -2314,6 +2320,7 @@ dependencies = [
  "leonx-script-host",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "toml",
  "tracing",
