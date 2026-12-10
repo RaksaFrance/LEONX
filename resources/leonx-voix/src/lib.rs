@@ -5,8 +5,8 @@
 //!   services : permission `leonx.radio.services`), `/appel <joueur>`,
 //!   `/decrocher`, `/raccrocher`, `/muet <joueur>` (permission `command.muet`).
 //! - Client : `/portee` change la portée (chuchoter, parler, crier), `/micro
-//!   vad|ptt|off`, `/sourdine <joueur> [%]` (pour soi seul), et un panneau
-//!   indique qui parle.
+//!   vad|ptt|off`, `/sourdine <joueur> [%]` (pour soi seul), `/volradio <%>`,
+//!   `/effets 3d|radio on|off`, et un panneau indique qui parle.
 
 #[cfg(feature = "server")]
 mod server;

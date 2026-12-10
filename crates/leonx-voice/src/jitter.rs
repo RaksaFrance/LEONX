@@ -18,10 +18,10 @@ const RESYNC: u32 = 1000;
 
 /// Ce qu'il faut jouer pour les 20 ms suivantes.
 #[derive(Debug, PartialEq, Eq)]
-pub enum Pull {
-    Packet(Vec<u8>),
+pub enum Pull<T = Vec<u8>> {
+    Packet(T),
     /// Trame perdue ; reconstruire avec la FEC de ce paquet (le suivant).
-    Recover(Vec<u8>),
+    Recover(T),
     /// Trame perdue, rien pour la reconstruire : masquage.
     Conceal,
     /// Rien à jouer.
@@ -40,9 +40,9 @@ pub struct JitterStats {
     pub dropped: u64,
 }
 
-pub struct JitterBuffer {
+pub struct JitterBuffer<T = Vec<u8>> {
     /// Numéro → paquet. Les numéros sont rangés relativement à `next`.
-    packets: BTreeMap<u32, Vec<u8>>,
+    packets: BTreeMap<u32, T>,
     /// Prochaine trame à jouer ; hors lecture, plancher (rien d'avant ne
     /// sera plus joué). None : rien encore joué.
     next: Option<u32>,
@@ -56,7 +56,7 @@ pub struct JitterBuffer {
     pub stats: JitterStats,
 }
 
-impl JitterBuffer {
+impl<T: Clone> JitterBuffer<T> {
     /// `target` : trames tamponnées avant de jouer ; `max` : au-delà, on jette.
     pub fn new(target: usize, max: usize) -> Self {
         let target = target.max(1);
@@ -72,7 +72,7 @@ impl JitterBuffer {
         }
     }
 
-    pub fn push(&mut self, seq: u32, packet: Vec<u8>) {
+    pub fn push(&mut self, seq: u32, packet: T) {
         self.stats.received += 1;
         match self.next.map(|n| seq.wrapping_sub(n) as i32 as i64) {
             Some(off) if off.unsigned_abs() > RESYNC as u64 => {
@@ -118,7 +118,7 @@ impl JitterBuffer {
     }
 
     /// Les 20 ms suivantes.
-    pub fn pull(&mut self) -> Pull {
+    pub fn pull(&mut self) -> Pull<T> {
         if !self.playing {
             if self.packets.is_empty() {
                 return Pull::Silence;

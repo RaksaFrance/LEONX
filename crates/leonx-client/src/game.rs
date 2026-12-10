@@ -83,6 +83,8 @@ struct Game {
     /// Outil de test : déplacement en ligne droite à cette vitesse (m/s) au
     /// lieu du cercle (`!foncer`, `!stop`, `!cercle`).
     drive: Option<f32>,
+    /// Outil de test `!placer` : marche vers ce point, puis s'arrête avec ce cap.
+    goto: Option<(Vec3, f32)>,
     last_tick_at: Instant,
     /// Dernier nettoyage des panneaux d'interface.
     ui_cleanup: Instant,
@@ -159,6 +161,7 @@ pub async fn run(server: &str, name: &str, identity: &Identity, password: Option
         download: None,
         brains: HashMap::new(),
         drive: None,
+        goto: None,
         last_tick_at: Instant::now(),
         ui_cleanup: Instant::now(),
         speaking: None,
@@ -219,17 +222,45 @@ impl Game {
             let now = Instant::now();
             let dt = now.saturating_duration_since(self.last_tick_at).as_secs_f32().min(0.25);
             self.last_tick_at = now;
-            if let Some(v) = self.drive {
+            // Cap : convention GTA (0 = nord, 90 = ouest).
+            if let Some((target, heading)) = self.goto {
+                let (dx, dy) = (target.x - s.pos.x, target.y - s.pos.y);
+                let dist = (dx * dx + dy * dy).sqrt();
+                let step = 15.0 * dt;
+                if dist <= step {
+                    s.pos = target;
+                    s.center = target;
+                    s.heading = heading;
+                    self.drive = Some(0.0);
+                    self.goto = None;
+                    println!("[test] arrivé en ({:.1}, {:.1}), cap {heading}", target.x, target.y);
+                } else {
+                    s.pos = Vec3::new(s.pos.x + dx / dist * step, s.pos.y + dy / dist * step, target.z);
+                    s.center = s.pos;
+                    s.heading = (dy.atan2(dx).to_degrees() - 90.0).rem_euclid(360.0);
+                }
+            } else if let Some(v) = self.drive {
                 s.center.x += v * dt;
                 s.pos = s.center;
-                s.heading = 270.0;
+                if v != 0.0 {
+                    s.heading = 270.0; // vers l'est
+                }
             } else {
                 let (t, off) = self.circle();
                 let c = s.center;
                 s.pos = Vec3::new(c.x + off.x, c.y + off.y, c.z);
-                s.heading = (t.to_degrees() + 90.0) % 360.0;
+                // Tangente du cercle parcouru dans le sens trigonométrique.
+                s.heading = t.to_degrees().rem_euclid(360.0);
             }
             let (pos, heading) = (s.pos, s.heading);
+            // Voix 3D : où est le joueur local, où sont les autres.
+            {
+                let mut io = s.audio.lock().unwrap();
+                io.engine.listener = Some(leonx_voice::Listener { pos: [pos.x, pos.y, pos.z], heading });
+                for (id, p) in &s.players {
+                    io.engine.set_position(*id, [p.pos.x, p.pos.y, p.pos.z]);
+                }
+            }
             // Positions des entités que ce client simule, envoyées en un message.
             let mut owned: Vec<EntityPos> = Vec::new();
             match s.vehicle {
@@ -636,7 +667,7 @@ impl Game {
         let len = data.len();
         let started = {
             let mut s = self.state.lock().unwrap();
-            s.audio.lock().unwrap().receive(from, seq, gain, data);
+            s.audio.lock().unwrap().receive(from, seq, target, gain, data);
             let now = Instant::now();
             match s.talking.get_mut(&from) {
                 Some(t) => {
@@ -892,7 +923,7 @@ impl Game {
         let msg = match text {
             "!quit" => return false,
             "!help" => {
-                println!("texte → chat | /cmd → commande | !event nom {{json}} → événement serveur | !scripts | !assets | !ping | !entities | !armes | !arme <nom> | !tirer … | !rafale … | !recharger | !foncer <m/s> | !stop | !cercle | !ui | !clic <bouton> | !saisir <champ> <texte> | !echap | !parler <s> [radio|appel] [Hz] | !parler-wav <f> | !enregistrer <f> <s> | !micro on|off|liste|ptt|vad | !ptt [canal] | !perte <%> | !volume <id> <%> | !portee <n> | !voix | !id | !quit");
+                println!("texte → chat | /cmd → commande | !event nom {{json}} → événement serveur | !scripts | !assets | !ping | !entities | !armes | !arme <nom> | !tirer … | !rafale … | !recharger | !foncer <m/s> | !stop | !cercle | !ui | !clic <bouton> | !saisir <champ> <texte> | !echap | !parler <s> [radio|appel] [Hz] | !parler-wav <f> | !enregistrer <f> <s> | !micro on|off|liste|ptt|vad | !ptt [canal] | !perte <%> | !volume <id> <%> | !placer <x> <y> [cap] | !effets 3d|radio on|off | !volradio <%> | !portee <n> | !voix | !id | !quit");
                 return true;
             }
             // Outil de test : envoie une fausse position, comme un tricheur. Le
@@ -1048,6 +1079,44 @@ impl Game {
                 println!("[voix] touche parler {} ({})", if io.engine.ptt { "enfoncée" } else { "relâchée" }, target_name(target));
                 return true;
             }
+            // Outil de test : marcher jusqu'à un point et s'y arrêter, tourné vers `cap`.
+            _ if text.starts_with("!placer ") => {
+                let n: Vec<f32> = text.split_whitespace().skip(1).filter_map(|a| a.parse().ok()).collect();
+                match n[..] {
+                    [x, y] | [x, y, _] if x.is_finite() && y.is_finite() => {
+                        let heading = n.get(2).copied().unwrap_or(0.0).rem_euclid(360.0);
+                        self.goto = Some((Vec3::new(x, y, 0.0), heading));
+                        println!("[test] je vais en ({x}, {y}), cap {heading}");
+                    }
+                    _ => println!("usage : !placer <x> <y> [cap en degrés, 0 = nord]"),
+                }
+                return true;
+            }
+            _ if text.starts_with("!effets ") => {
+                let parts: Vec<&str> = text.split_whitespace().skip(1).collect();
+                let io = self.state.lock().unwrap().audio.clone();
+                let mut io = io.lock().unwrap();
+                match parts[..] {
+                    ["3d", v] if v == "on" || v == "off" => io.engine.effects.spatial = v == "on",
+                    ["radio", v] if v == "on" || v == "off" => io.engine.effects.radio = v == "on",
+                    _ => {
+                        println!("usage : !effets 3d|radio on|off");
+                        return true;
+                    }
+                }
+                println!("[voix] voix 3D : {}, effets radio et téléphone : {}", on_off(io.engine.effects.spatial), on_off(io.engine.effects.radio));
+                return true;
+            }
+            _ if text.starts_with("!volradio ") => {
+                match text[10..].trim().parse::<u8>() {
+                    Ok(v) if v <= 200 => {
+                        self.state.lock().unwrap().audio.lock().unwrap().engine.radio_volume = v;
+                        println!("[voix] volume radio et téléphone : {v} %");
+                    }
+                    _ => println!("usage : !volradio <0-200>"),
+                }
+                return true;
+            }
             _ if text.starts_with("!perte ") => {
                 match text[7..].trim().parse::<u8>() {
                     Ok(p) if p <= 100 => {
@@ -1103,6 +1172,12 @@ impl Game {
                         Some(i) => format!("{} ({} Hz, {} canaux)", i.name, i.sample_rate, i.channels),
                         None => "aucun périphérique ouvert".into(),
                     }
+                );
+                println!(
+                    "  effets : voix 3D : {}, radio et téléphone : {} (volume radio {} %)",
+                    on_off(io.engine.effects.spatial),
+                    on_off(io.engine.effects.radio),
+                    io.engine.radio_volume
                 );
                 println!("  envoyé : {} trames Opus, {} octets ({kbps:.1} kb/s)", st.frames_sent, st.bytes_sent);
                 println!(
@@ -1305,5 +1380,13 @@ fn open_audio(io: &Arc<Mutex<crate::audio::VoiceIo>>) {
             io.devices = Some(d);
         }
         Err(e) => println!("[voix] audio indisponible : {e}"),
+    }
+}
+
+fn on_off(b: bool) -> &'static str {
+    if b {
+        "oui"
+    } else {
+        "non"
     }
 }

@@ -1572,6 +1572,15 @@ pub mod voice {
         pub input_level: f32,
         pub microphone: Option<String>,
         pub speaker: Option<String>,
+        /// Voix de proximité placée dans l'espace.
+        #[serde(default)]
+        pub spatial: bool,
+        /// Effets radio (bande étroite, souffle, clics) et téléphone.
+        #[serde(default)]
+        pub radio_effects: bool,
+        /// Volume de la radio et du téléphone, en %.
+        #[serde(default)]
+        pub radio_volume: u8,
     }
 
     /// Client.
@@ -1589,6 +1598,18 @@ pub mod voice {
     /// (`proximity`, `radio`, `call`). Le serveur vérifie le canal.
     pub fn push_to_talk(pressed: bool, target: &str) {
         report(call::<Value>("SetVoicePushToTalk", json!({ "pressed": pressed, "target": target })));
+    }
+
+    /// Client : voix 3D (`spatial`) et effets radio / téléphone (`radio`) ;
+    /// None : inchangé. Réglages du joueur, activés par défaut.
+    pub fn set_effects(spatial: Option<bool>, radio: Option<bool>) {
+        report(call::<Value>("SetVoiceEffects", json!({ "spatial": spatial, "radio": radio })));
+    }
+
+    /// Client : volume de la radio et du téléphone, en % (0 à 200), à part
+    /// de la voix de proximité.
+    pub fn set_radio_volume(percent: u8) {
+        report(call::<Value>("SetRadioVolume", json!({ "volume": percent })));
     }
 
     /// Client : volume d'un joueur pour moi seul (0 : je ne l'entends plus ; 100 : normal ; 200 au plus).

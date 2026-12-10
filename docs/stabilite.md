@@ -74,6 +74,8 @@ de leur forum et de guides d'hébergeurs (sources en fin de page). Les protectio
 | Voix hachée dès qu'un paquet se perd | Mots coupés | FEC Opus (la trame perdue est reconstruite depuis la suivante) et masquage du codec ; remise dans l'ordre des paquets | fait |
 | Micro ouvert sans le vouloir | Conversations privées diffusées | Touche « parler » par défaut ; la détection de voix est un choix du joueur ou du script | fait |
 | Plusieurs joueurs qui crient en même temps | Son saturé, douloureux au casque | Écrêtage doux du mixage ; volume par joueur réglable par chacun (`/sourdine`) | fait |
+| Voix 3D qui « saute » ou grésille quand le joueur tourne la tête | Clics dans le casque | Volumes et filtres qui glissent sur toute la trame au lieu de changer d'un coup ; positions invalides ignorées | fait |
+| Effets audio de script (radio, filtres) qui saturent le processeur ou se cumulent | Saccades, son haché | Effets intégrés au moteur, un jeu de filtres par orateur, coût fixe et faible ; pas de valeurs dénormales dans les filtres (très lentes) | fait |
 
 ## Sources
 

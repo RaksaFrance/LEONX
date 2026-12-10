@@ -41,8 +41,8 @@ pub struct DeviceInfo {
 
 struct Shared {
     captured: Mutex<VecDeque<f32>>,
-    /// Son à jouer, à la fréquence du haut-parleur, mono.
-    playback: Mutex<VecDeque<f32>>,
+    /// Son à jouer, à la fréquence du haut-parleur, stéréo (gauche, droite).
+    playback: Mutex<VecDeque<[f32; 2]>>,
     /// Erreurs signalées par le système (périphérique débranché…).
     errors: AtomicU64,
     underruns: AtomicU64,
@@ -57,7 +57,7 @@ pub struct Devices {
     pub output: Option<DeviceInfo>,
     /// Périphérique qui n'a pas pu s'ouvrir (l'autre marche).
     pub warnings: Vec<String>,
-    out_resampler: Mutex<Resampler>,
+    out_resampler: Mutex<[Resampler; 2]>,
     out_rate: u32,
 }
 
@@ -120,7 +120,7 @@ impl Devices {
             input,
             output,
             warnings,
-            out_resampler: Mutex::new(Resampler::new(SAMPLE_RATE, out_rate)),
+            out_resampler: Mutex::new([Resampler::new(SAMPLE_RATE, out_rate), Resampler::new(SAMPLE_RATE, out_rate)]),
             out_rate,
         })
     }
@@ -130,13 +130,20 @@ impl Devices {
         self.shared.captured.lock().unwrap().drain(..).collect()
     }
 
-    /// Ajoute 20 ms de son (mono, 48 kHz) à jouer.
+    /// Ajoute 20 ms de son (stéréo entrelacée, 48 kHz) à jouer.
     pub fn play(&self, frame: &[f32]) {
         if self.output.is_none() {
             return;
         }
-        let mut converted = Vec::with_capacity(frame.len() * 2);
-        self.out_resampler.lock().unwrap().process(frame, &mut converted);
+        let left: Vec<f32> = frame.iter().step_by(2).copied().collect();
+        let right: Vec<f32> = frame.iter().skip(1).step_by(2).copied().collect();
+        let (mut l, mut r) = (Vec::with_capacity(left.len() * 2), Vec::with_capacity(right.len() * 2));
+        {
+            let mut rs = self.out_resampler.lock().unwrap();
+            rs[0].process(&left, &mut l);
+            rs[1].process(&right, &mut r);
+        }
+        let converted = l.into_iter().zip(r).map(|(l, r)| [l, r]);
         let max = self.out_rate as usize * MAX_QUEUED_MS / 1000;
         let mut q = self.shared.playback.lock().unwrap();
         q.extend(converted);
@@ -251,15 +258,23 @@ where
                 let mut q = sh.playback.try_lock().ok();
                 let mut short = false;
                 for frame in data.chunks_mut(channels.max(1)) {
-                    let s = match q.as_mut().and_then(|q| q.pop_front()) {
+                    let [l, r] = match q.as_mut().and_then(|q| q.pop_front()) {
                         Some(s) => s,
                         None => {
                             short = true;
-                            0.0
+                            [0.0, 0.0]
                         }
                     };
-                    let v = T::from_sample(s);
-                    frame.iter_mut().for_each(|x| *x = v);
+                    // Mono : les deux mélangés ; stéréo et plus : gauche et
+                    // droite sur les deux premiers canaux.
+                    for (c, x) in frame.iter_mut().enumerate() {
+                        *x = T::from_sample(match (channels, c) {
+                            (1, _) => (l + r) / 2.0,
+                            (_, 0) => l,
+                            (_, 1) => r,
+                            _ => 0.0,
+                        });
+                    }
                 }
                 if short && q.as_ref().is_some_and(|q| q.is_empty()) {
                     sh.underruns.fetch_add(1, Ordering::Relaxed);

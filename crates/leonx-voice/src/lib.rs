@@ -4,6 +4,7 @@
 //!   contre les paquets forgés.
 //! - [`jitter`] : tampon de gigue par orateur (ordre, pertes, latence bornée).
 //! - [`vad`] : détection de voix (n'émettre que quand on parle).
+//! - [`fx`] : voix 3D (proximité), effets radio et téléphone.
 //! - [`Engine`] : le tout assemblé, sans thread ni périphérique : micro →
 //!   paquets, paquets → son mixé. Le client l'alimente toutes les 20 ms.
 //! - `device` (fonctionnalité `device`) : micro et haut-parleurs (cpal).
@@ -14,19 +15,22 @@
 pub mod codec;
 #[cfg(feature = "device")]
 pub mod device;
+pub mod fx;
 pub mod jitter;
 pub mod resample;
 pub mod vad;
 pub mod wav;
 
 use codec::{Decoder, Encoder};
+pub use fx::Listener;
+use leonx_protocol::VoiceTarget;
 use jitter::{JitterBuffer, Pull};
 use std::collections::BTreeMap;
 use vad::Vad;
 
 /// Fréquence d'échantillonnage interne (celle d'Opus).
 pub const SAMPLE_RATE: u32 = 48_000;
-/// Une trame : 20 ms à 48 kHz, mono.
+/// Une trame : 20 ms à 48 kHz, mono (la sortie est stéréo : `2 * FRAME`).
 pub const FRAME: usize = 960;
 /// Taille maximale d'un paquet (celle qu'accepte le serveur).
 pub const MAX_PACKET: usize = leonx_protocol::MAX_VOICE_FRAME;
@@ -69,10 +73,31 @@ impl InputMode {
 }
 
 struct Speaker {
-    jitter: JitterBuffer,
+    /// Trames et canal de chacune (proximité, radio, appel).
+    jitter: JitterBuffer<(Vec<u8>, VoiceTarget)>,
     decoder: Decoder,
     /// Volume décidé par le serveur (distance), 0 à 255.
     gain: u8,
+    /// Canal de la dernière trame jouée ; None : n'est pas en train de parler.
+    playing: Option<VoiceTarget>,
+    spatial: fx::Spatial,
+    radio: fx::Radio,
+    phone: fx::Phone,
+}
+
+/// Effets activés (réglage du joueur).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Effects {
+    /// Voix de proximité placée dans l'espace (sinon : au centre).
+    pub spatial: bool,
+    /// Effets radio et téléphone (sinon : voix telle quelle).
+    pub radio: bool,
+}
+
+impl Default for Effects {
+    fn default() -> Self {
+        Self { spatial: true, radio: true }
+    }
 }
 
 /// Compteurs (affichés par `!voix`, utiles pour régler le réseau).
@@ -110,6 +135,13 @@ pub struct Engine {
     /// Statistiques des orateurs partis.
     gone: Stats,
     frame: Vec<f32>,
+    /// Position et orientation du joueur local (voix 3D).
+    pub listener: Option<Listener>,
+    /// Dernière position connue de chaque joueur.
+    positions: BTreeMap<u32, [f32; 3]>,
+    pub effects: Effects,
+    /// Volume de la radio et du téléphone, en % (0 à 200).
+    pub radio_volume: u8,
 }
 
 impl Default for Engine {
@@ -134,6 +166,10 @@ impl Engine {
             sent: (0, 0),
             gone: Stats::default(),
             frame: vec![0.0; FRAME],
+            listener: None,
+            positions: BTreeMap::new(),
+            effects: Effects::default(),
+            radio_volume: 100,
         }
     }
 
@@ -175,33 +211,78 @@ impl Engine {
     }
 
     /// Paquet reçu du serveur.
-    pub fn receive(&mut self, from: u32, seq: u32, gain: u8, data: Vec<u8>) {
+    pub fn receive(&mut self, from: u32, seq: u32, target: VoiceTarget, gain: u8, data: Vec<u8>) {
         let s = self.speakers.entry(from).or_insert_with(|| Speaker {
             jitter: JitterBuffer::new(JITTER_TARGET, JITTER_MAX),
             decoder: Decoder::new(),
             gain,
+            playing: None,
+            spatial: fx::Spatial::default(),
+            radio: fx::Radio::default(),
+            phone: fx::Phone::default(),
         });
         s.gain = gain;
-        s.jitter.push(seq, data);
+        s.jitter.push(seq, (data, target));
     }
 
-    /// Les 20 ms suivantes de son, tous les orateurs mélangés.
+    /// Position d'un joueur (pour la voix 3D). Positions invalides ignorées.
+    pub fn set_position(&mut self, id: u32, pos: [f32; 3]) {
+        if pos.iter().all(|c| c.is_finite()) {
+            self.positions.insert(id, pos);
+        }
+    }
+
+    /// Les 20 ms suivantes de son, tous les orateurs mélangés, en stéréo
+    /// entrelacée (gauche, droite, gauche…).
     pub fn render(&mut self) -> Vec<f32> {
-        let mut mix = vec![0.0f32; FRAME];
+        let mut mix = vec![0.0f32; FRAME * 2];
+        let fx = self.effects;
+        let radio_k = self.radio_volume as f32 / 100.0;
         for (id, s) in &mut self.speakers {
-            let ok = match s.jitter.pull() {
-                Pull::Packet(p) => s.decoder.decode(&p, &mut self.frame),
-                Pull::Recover(next) => s.decoder.recover(&next, &mut self.frame),
-                Pull::Conceal => s.decoder.conceal(&mut self.frame),
-                Pull::Silence => continue,
-            };
             let volume = self.volumes.get(id).copied().unwrap_or(100) as f32 / 100.0;
+            let (ok, target) = match s.jitter.pull() {
+                Pull::Packet((p, t)) => (s.decoder.decode(&p, &mut self.frame), Some(t)),
+                Pull::Recover((next, t)) => (s.decoder.recover(&next, &mut self.frame), Some(t)),
+                Pull::Conceal => (s.decoder.conceal(&mut self.frame), s.playing),
+                Pull::Silence => (false, None),
+            };
+            // Début et fin d'émission radio : clic, puis souffle.
+            if s.playing != target {
+                if s.playing == Some(VoiceTarget::Radio) && fx.radio {
+                    s.radio.stop();
+                }
+                if target == Some(VoiceTarget::Radio) && fx.radio {
+                    s.radio.start();
+                }
+                s.playing = target;
+            }
+            let Some(target) = target else {
+                if s.radio.render_tail(&mut self.frame) {
+                    fx::center(&self.frame, radio_k * volume, &mut mix);
+                }
+                continue;
+            };
             let k = s.gain as f32 / 255.0 * volume;
             if !ok || k == 0.0 {
                 continue;
             }
-            for (m, x) in mix.iter_mut().zip(&self.frame) {
-                *m += x * k;
+            match target {
+                VoiceTarget::Radio if fx.radio => {
+                    s.radio.process(&mut self.frame);
+                    fx::center(&self.frame, k * radio_k, &mut mix);
+                }
+                VoiceTarget::Call if fx.radio => {
+                    s.phone.process(&mut self.frame);
+                    fx::center(&self.frame, k * radio_k, &mut mix);
+                }
+                VoiceTarget::Radio | VoiceTarget::Call => fx::center(&self.frame, k * radio_k, &mut mix),
+                VoiceTarget::Proximity => match (fx.spatial, &self.listener, self.positions.get(id)) {
+                    (true, Some(l), Some(pos)) => {
+                        let (pan, front) = fx::direction(l, *pos);
+                        s.spatial.process(&self.frame, pan, front, k, &mut mix);
+                    }
+                    _ => fx::center(&self.frame, k, &mut mix),
+                },
             }
         }
         for m in &mut mix {
@@ -216,6 +297,7 @@ impl Engine {
             add(&mut self.gone, &s);
         }
         self.volumes.remove(&id);
+        self.positions.remove(&id);
     }
 
     /// Volume d'un orateur pour ce joueur seulement (0 à 200 %).
@@ -290,6 +372,24 @@ pub fn tone(phase: &mut f32, hz: f32, amp: f32, n: usize) -> Vec<f32> {
         .collect()
 }
 
+/// Analyse d'un enregistrement stéréo : niveaux gauche et droit, et
+/// fréquence dominante du mélange des deux.
+pub fn analyze_stereo(interleaved: &[f32]) -> (f32, f32, Option<f32>) {
+    let left: Vec<f32> = interleaved.iter().step_by(2).copied().collect();
+    let right: Vec<f32> = interleaved.iter().skip(1).step_by(2).copied().collect();
+    let mono: Vec<f32> = left.iter().zip(&right).map(|(l, r)| (l + r) / 2.0).collect();
+    let loud = |ch: &[f32]| {
+        let frames: Vec<&[f32]> = ch.chunks(FRAME).filter(|c| vad::rms(c) > 0.005).collect();
+        let n: usize = frames.iter().map(|c| c.len()).sum();
+        if n == 0 {
+            0.0
+        } else {
+            (frames.iter().flat_map(|c| c.iter()).map(|s| s * s).sum::<f32>() / n as f32).sqrt()
+        }
+    };
+    (loud(&left), loud(&right), analyze(&mono).1)
+}
+
 /// Analyse d'un enregistrement : niveau (RMS) et fréquence dominante
 /// estimée par passages à zéro, sur les parties non silencieuses.
 pub fn analyze(samples: &[f32]) -> (f32, Option<f32>) {
@@ -327,9 +427,9 @@ mod tests {
                     3 => continue, // perdu
                     5 => held = Some((seq, p)), // arrivera après le suivant
                     _ => {
-                        bob.receive(1, seq, 255, p);
+                        bob.receive(1, seq, VoiceTarget::Proximity, 255, p);
                         if let Some((s, q)) = held.take() {
-                            bob.receive(1, s, 255, q);
+                            bob.receive(1, s, VoiceTarget::Proximity, 255, q);
                         }
                     }
                 }
@@ -339,7 +439,7 @@ mod tests {
         let st = bob.stats();
         assert!(st.recovered + st.concealed >= 9, "{st:?}");
         assert_eq!(st.late, 0, "le tampon a absorbé le désordre : {st:?}");
-        let (rms, freq) = analyze(&heard);
+        let (rms, _, freq) = analyze_stereo(&heard);
         let freq = freq.expect("son reçu");
         assert!((freq - 440.0).abs() < 20.0, "fréquence {freq}");
         assert!(rms > 0.1, "rms {rms}");
@@ -361,14 +461,85 @@ mod tests {
         let mut b = Engine::new();
         b.set_volume(2, 0);
         for (seq, p) in &packets {
-            b.receive(1, *seq, 64, p.clone());
-            b.receive(2, *seq, 255, p.clone());
+            b.receive(1, *seq, VoiceTarget::Proximity, 64, p.clone());
+            b.receive(2, *seq, VoiceTarget::Proximity, 255, p.clone());
         }
         let out: Vec<f32> = (0..20).flat_map(|_| b.render()).collect();
-        let (rms, _) = analyze(&out);
+        let (rms, _, _) = analyze_stereo(&out);
         // ~0,35 × 64/255 ≈ 0,09 ; le joueur 2 n'est pas entendu du tout.
         assert!(rms > 0.05 && rms < 0.13, "rms {rms}");
         assert_eq!(soft_clip(0.5), 0.5);
         assert!(soft_clip(5.0) <= 1.0);
+    }
+
+    fn talk(hz: f32, frames: usize) -> Vec<(u32, Vec<u8>)> {
+        let mut a = Engine::new();
+        a.forced = true;
+        let mut phase = 0.0;
+        a.capture(&tone(&mut phase, hz, 0.3, FRAME * frames))
+    }
+
+    /// Voix 3D : un joueur à l'est s'entend à droite face au nord, à gauche
+    /// face au sud ; sans position connue, au centre.
+    #[test]
+    fn proximity_voice_is_placed_in_space() {
+        let packets = talk(440.0, 30);
+        let hear = |listener: Option<Listener>, spatial: bool| {
+            let mut b = Engine::new();
+            b.listener = listener;
+            b.effects.spatial = spatial;
+            b.set_position(7, [5.0, 0.0, 0.0]);
+            // Un paquet toutes les 20 ms, comme sur le réseau.
+            let mut out = Vec::new();
+            for i in 0..35 {
+                if let Some((seq, p)) = packets.get(i) {
+                    b.receive(7, *seq, VoiceTarget::Proximity, 255, p.clone());
+                }
+                out.extend(b.render());
+            }
+            let (l, r, _) = analyze_stereo(&out);
+            (l, r)
+        };
+        let (l, r) = hear(Some(Listener { pos: [0.0; 3], heading: 0.0 }), true);
+        assert!(r > l * 3.0, "face au nord : g {l} d {r}");
+        let (l, r) = hear(Some(Listener { pos: [0.0; 3], heading: 180.0 }), true);
+        assert!(l > r * 3.0, "face au sud : g {l} d {r}");
+        let (l, r) = hear(Some(Listener { pos: [0.0; 3], heading: 0.0 }), false);
+        assert!((l - r).abs() < 0.01, "effet coupé : g {l} d {r}");
+        let (l, r) = hear(None, true);
+        assert!((l - r).abs() < 0.01);
+    }
+
+    /// Radio : au centre, bande étroite (un son grave passe mal), clic au
+    /// début, souffle à la fin. Effets coupés : la voix telle quelle.
+    #[test]
+    fn radio_effect_and_squelch() {
+        let low = talk(150.0, 30);
+        let render = |effects: bool, target: VoiceTarget| {
+            let mut b = Engine::new();
+            b.effects.radio = effects;
+            b.listener = Some(Listener { pos: [0.0; 3], heading: 0.0 });
+            b.set_position(3, [5.0, 0.0, 0.0]);
+            (0..45)
+                .map(|i| {
+                    if let Some((seq, p)) = low.get(i) {
+                        b.receive(3, *seq, target, 255, p.clone());
+                    }
+                    b.render()
+                })
+                .collect::<Vec<Vec<f32>>>()
+        };
+        let frames = render(true, VoiceTarget::Radio);
+        // Milieu de l.émission (ni clic ni souffle).
+        let middle: Vec<f32> = frames[10..30].concat();
+        let (l, r, _) = analyze_stereo(&middle);
+        assert!((l - r).abs() < 0.01, "radio au centre : {l} {r}");
+        let (dry, _, _) = analyze_stereo(&render(false, VoiceTarget::Radio)[10..30].concat());
+        assert!(l < dry * 0.4, "150 Hz atténué par la radio : {l} contre {dry}");
+        // Souffle après la fin : des trames non silencieuses après la dernière voix.
+        let tail = frames.iter().rev().take_while(|f| vad::rms(f) < 1e-6).count();
+        let audible = frames.iter().filter(|f| vad::rms(f) > 1e-6).count();
+        assert!(audible >= 30 + 5, "voix + souffle : {audible} trames");
+        assert!(tail > 0, "puis silence");
     }
 }

@@ -77,7 +77,7 @@ impl Default for VoiceIo {
 }
 
 impl VoiceIo {
-    pub fn receive(&mut self, from: u32, seq: u32, gain: u8, data: Vec<u8>) {
+    pub fn receive(&mut self, from: u32, seq: u32, target: VoiceTarget, gain: u8, data: Vec<u8>) {
         if self.loss > 0 {
             self.rng ^= self.rng << 13;
             self.rng ^= self.rng >> 17;
@@ -86,7 +86,7 @@ impl VoiceIo {
                 return;
             }
         }
-        self.engine.receive(from, seq, gain, data);
+        self.engine.receive(from, seq, target, gain, data);
     }
 
     /// Parle avec une sinusoïde pendant `secs` secondes.
@@ -139,13 +139,14 @@ impl VoiceIo {
             r.frames_left -= 1;
             if r.frames_left == 0 {
                 let r = self.recorder.take().expect("présent");
-                let (rms, freq) = leonx_voice::analyze(&r.samples);
-                let db = 20.0 * rms.max(1e-6).log10();
-                match leonx_voice::wav::write(&r.path, &r.samples) {
+                let (left, right, freq) = leonx_voice::analyze_stereo(&r.samples);
+                let db = |x: f32| 20.0 * x.max(1e-6).log10();
+                let (dl, dr) = (db(left), db(right));
+                match leonx_voice::wav::write(&r.path, &r.samples, 2) {
                     Ok(()) => println!(
-                        "[voix] enregistrement écrit : {} ({:.1} s, niveau {db:.1} dBFS, fréquence dominante {})",
+                        "[voix] enregistrement écrit : {} ({:.1} s, gauche {dl:.1} dBFS, droite {dr:.1} dBFS, fréquence dominante {})",
                         r.path.display(),
-                        r.samples.len() as f32 / SAMPLE_RATE as f32,
+                        r.samples.len() as f32 / 2.0 / SAMPLE_RATE as f32,
                         freq.map_or("aucune (silence)".into(), |f| format!("{f:.0} Hz"))
                     ),
                     Err(e) => println!("[voix] enregistrement impossible : {e}"),

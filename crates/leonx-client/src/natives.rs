@@ -354,6 +354,9 @@ impl Natives for ClientNatives {
                     "input_level": io.engine.input_level(),
                     "microphone": io.devices.as_ref().and_then(|d| d.input.as_ref()).map(|i| i.name.clone()),
                     "speaker": io.devices.as_ref().and_then(|d| d.output.as_ref()).map(|o| o.name.clone()),
+                    "spatial": io.engine.effects.spatial,
+                    "radio_effects": io.engine.effects.radio,
+                    "radio_volume": io.engine.radio_volume,
                 }))
             }
             "SetVoiceInputMode" => {
@@ -384,6 +387,31 @@ impl Natives for ClientNatives {
                 if pressed {
                     io.target = target;
                 }
+                Ok(Value::Null)
+            }
+            "SetVoiceEffects" => {
+                #[derive(Deserialize)]
+                struct A {
+                    spatial: Option<bool>,
+                    radio: Option<bool>,
+                }
+                let A { spatial, radio } = args(a)?;
+                let mut io = s.audio.lock().unwrap();
+                if let Some(v) = spatial {
+                    io.engine.effects.spatial = v;
+                }
+                if let Some(v) = radio {
+                    io.engine.effects.radio = v;
+                }
+                Ok(Value::Null)
+            }
+            "SetRadioVolume" => {
+                #[derive(Deserialize)]
+                struct A {
+                    volume: u8,
+                }
+                let A { volume } = args(a)?;
+                s.audio.lock().unwrap().engine.radio_volume = volume.min(200);
                 Ok(Value::Null)
             }
             "SetPlayerVoiceVolume" => {

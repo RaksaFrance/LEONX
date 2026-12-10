@@ -81,6 +81,39 @@ pub fn start() {
         c.reply(&format!("Volume de #{id} : {volume} %."));
     });
 
+    // Volume de la radio et du téléphone, à part de la voix de proximité.
+    command("volradio", |c| {
+        match c.args.first().and_then(|a| a.parse::<u8>().ok()).filter(|v| *v <= 200) {
+            Some(v) => {
+                voice::set_radio_volume(v);
+                c.reply(&format!("Volume radio : {v} %."));
+            }
+            None => c.reply(&format!("Volume radio : {} %. Usage : /volradio <0-200>", voice::audio().radio_volume)),
+        }
+    });
+
+    // `/effets 3d on|off`, `/effets radio on|off`.
+    command("effets", |c| {
+        let on = match c.args.get(1).map(String::as_str) {
+            Some("on") => true,
+            Some("off") => false,
+            _ => {
+                let a = voice::audio();
+                return c.reply(&format!(
+                    "Voix 3D : {}, effets radio : {}. Usage : /effets 3d|radio on|off",
+                    if a.spatial { "oui" } else { "non" },
+                    if a.radio_effects { "oui" } else { "non" }
+                ));
+            }
+        };
+        match c.args[0].as_str() {
+            "3d" => voice::set_effects(Some(on), None),
+            "radio" => voice::set_effects(None, Some(on)),
+            _ => return c.reply("Usage : /effets 3d|radio on|off"),
+        }
+        c.reply("Réglage enregistré.");
+    });
+
     on("voiceConfig", |_: LocalVoice| refresh());
 
     on("voiceTalking", |e: VoiceTalking| {

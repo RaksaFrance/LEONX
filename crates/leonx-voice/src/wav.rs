@@ -6,8 +6,9 @@ use crate::SAMPLE_RATE;
 use std::io::{self, Write};
 use std::path::Path;
 
-/// Écrit des échantillons mono 48 kHz en WAV PCM 16 bits.
-pub fn write(path: &Path, samples: &[f32]) -> io::Result<()> {
+/// Écrit des échantillons 48 kHz (entrelacés si `channels` > 1) en WAV PCM 16 bits.
+pub fn write(path: &Path, samples: &[f32], channels: u16) -> io::Result<()> {
+    let channels = channels.max(1);
     let data_len = (samples.len() * 2) as u32;
     let mut out = Vec::with_capacity(44 + samples.len() * 2);
     out.extend_from_slice(b"RIFF");
@@ -15,10 +16,10 @@ pub fn write(path: &Path, samples: &[f32]) -> io::Result<()> {
     out.extend_from_slice(b"WAVEfmt ");
     out.extend_from_slice(&16u32.to_le_bytes());
     out.extend_from_slice(&1u16.to_le_bytes()); // PCM
-    out.extend_from_slice(&1u16.to_le_bytes()); // mono
+    out.extend_from_slice(&channels.to_le_bytes());
     out.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
-    out.extend_from_slice(&(SAMPLE_RATE * 2).to_le_bytes());
-    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&(SAMPLE_RATE * 2 * channels as u32).to_le_bytes());
+    out.extend_from_slice(&(2 * channels).to_le_bytes());
     out.extend_from_slice(&16u16.to_le_bytes());
     out.extend_from_slice(b"data");
     out.extend_from_slice(&data_len.to_le_bytes());
@@ -78,7 +79,7 @@ mod tests {
     fn write_then_read() {
         let path = std::env::temp_dir().join(format!("leonx-voice-test-{}.wav", std::process::id()));
         let samples: Vec<f32> = (0..4800).map(|i| (i as f32 * 0.05).sin() * 0.5).collect();
-        write(&path, &samples).unwrap();
+        write(&path, &samples, 1).unwrap();
         let back = read(&path, 10).unwrap();
         std::fs::remove_file(&path).ok();
         assert_eq!(back.len(), samples.len());
