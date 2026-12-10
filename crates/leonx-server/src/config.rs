@@ -46,6 +46,7 @@ pub struct Config {
     /// Certificat et clé du serveur (créés au premier lancement). Le garder :
     /// les joueurs retiennent son empreinte.
     pub server_key: PathBuf,
+    pub streaming: crate::streaming::StreamingConfig,
     /// Empreinte du certificat, calculée au démarrage (pas dans le fichier).
     #[serde(skip)]
     pub fingerprint: String,
@@ -112,6 +113,7 @@ impl Default for Config {
             permissions: Default::default(),
             entities: Default::default(),
             server_key: "leonx-server.key".into(),
+            streaming: Default::default(),
             fingerprint: String::new(),
         }
     }

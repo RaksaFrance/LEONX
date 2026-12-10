@@ -9,6 +9,7 @@
 //! Les scripts client publiés par le serveur sont téléchargés, vérifiés
 //! (SHA-256), mis en cache et exécutés dans le moteur WebAssembly isolé.
 
+mod assets;
 mod game;
 mod identity;
 mod known;

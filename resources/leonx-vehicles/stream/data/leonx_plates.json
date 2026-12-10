@@ -1,0 +1,7 @@
+{
+  "styles": [
+    { "id": "standard", "label": "Standard", "fond": "blanc", "texte": "bleu" },
+    { "id": "classique", "label": "Classique", "fond": "noir", "texte": "jaune" },
+    { "id": "police", "label": "Police", "fond": "bleu", "texte": "blanc", "reserve": "police" }
+  ]
+}

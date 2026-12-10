@@ -63,6 +63,8 @@ struct LeonxMetadata {
 
 struct Resource {
     name: String,
+    /// Dossier source (`resources/<nom>`).
+    dir: PathBuf,
     dependencies: Vec<String>,
     description: String,
     /// Côtés déclarés ; vide = serveur seul, sans feature.
@@ -97,13 +99,15 @@ fn main() -> Result<()> {
 fn find_resources(root: &Path) -> Result<Vec<Resource>> {
     let mut found = Vec::new();
     for entry in std::fs::read_dir(root.join("resources"))? {
-        let manifest = entry?.path().join("Cargo.toml");
+        let dir = entry?.path();
+        let manifest = dir.join("Cargo.toml");
         if !manifest.exists() {
             continue;
         }
         let parsed: CargoToml =
             toml::from_str(&std::fs::read_to_string(&manifest)?).with_context(|| manifest.display().to_string())?;
         found.push(Resource {
+            dir: dir.clone(),
             sides: SIDES.into_iter().filter(|s| parsed.features.contains_key(*s)).collect(),
             dependencies: parsed.package.metadata.leonx.dependencies,
             name: parsed.package.name,
@@ -185,13 +189,39 @@ fn build_resources(debug: bool) -> Result<()> {
             manifest.push_str(&format!("{side} = {file:?}\n"));
         }
         std::fs::write(out.join("resource.toml"), manifest)?;
+        // Fichiers streamés (modèles, textures…) : copiés tels quels, vérifiés
+        // par le serveur au démarrage de la resource.
+        let stream = r.dir.join("stream");
+        let streamed = if stream.is_dir() { copy_dir(&stream, &out.join("stream"))? } else { 0 };
         let sides: Vec<&str> = SIDES.into_iter().filter(|s| r.has(s)).collect();
         let size: u64 = sides
             .iter()
             .filter_map(|s| std::fs::metadata(out.join(format!("{s}.wasm"))).ok())
             .map(|m| m.len())
             .sum();
-        println!("✓ {} [{}] {} Ko → {}", r.name, sides.join(" + "), size / 1024, out.display());
+        let extra = if streamed > 0 { format!(", stream/ : {streamed} fichier(s)") } else { String::new() };
+        println!("✓ {} [{}] {} Ko{extra} → {}", r.name, sides.join(" + "), size / 1024, out.display());
     }
     Ok(())
+}
+
+/// Copie un dossier et ses sous-dossiers ; renvoie le nombre de fichiers.
+/// Les liens symboliques ne sont pas suivis (le serveur les refuserait).
+fn copy_dir(from: &Path, to: &Path) -> Result<usize> {
+    std::fs::create_dir_all(to)?;
+    let mut count = 0;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let meta = std::fs::symlink_metadata(entry.path())?;
+        let target = to.join(entry.file_name());
+        if meta.file_type().is_symlink() {
+            eprintln!("  ! lien symbolique ignoré : {}", entry.path().display());
+        } else if meta.is_dir() {
+            count += copy_dir(&entry.path(), &target)?;
+        } else {
+            std::fs::copy(entry.path(), &target).with_context(|| entry.path().display().to_string())?;
+            count += 1;
+        }
+    }
+    Ok(count)
 }

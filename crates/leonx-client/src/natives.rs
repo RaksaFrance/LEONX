@@ -3,7 +3,7 @@
 //! Elles agissent ici sur un joueur simulé. Le futur client GTA VI fournira
 //! les mêmes natives, branchées sur le moteur du jeu.
 
-use leonx_protocol::{Bag, ClientMsg, EntityId, EntityInfo, EntityKind, PlayerId, Vec3};
+use leonx_protocol::{Bag, ClientMsg, EntityId, EntityInfo, EntityKind, PlayerId, StreamAsset, Vec3};
 use leonx_script_host::Natives;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
@@ -51,6 +51,16 @@ impl ClientEntity {
     }
 }
 
+/// Fichier streamé annoncé par le serveur.
+pub struct AssetEntry {
+    pub asset: StreamAsset,
+    /// Présent et vérifié dans le cache.
+    pub ready: bool,
+}
+
+/// Taille maximale d'un fichier lu par un script (`ReadAsset`).
+const MAX_SCRIPT_READ: u64 = 1024 * 1024;
+
 pub struct ClientState {
     pub local_id: u32,
     pub pos: Vec3,
@@ -68,6 +78,7 @@ pub struct ClientState {
     pub vehicle: Option<(EntityId, u8)>,
     pub global_state: BTreeMap<String, String>,
     pub player_states: BTreeMap<PlayerId, BTreeMap<String, String>>,
+    pub assets: Vec<AssetEntry>,
 }
 
 /// Seau à jetons : débit moyen avec rafales.
@@ -227,6 +238,45 @@ impl Natives for ClientNatives {
             "LeaveVehicle" => {
                 s.out.send(ClientMsg::LeaveVehicle).map_err(|_| "déconnecté".to_string())?;
                 Ok(Value::Null)
+            }
+            "GetAssets" => {
+                #[derive(Deserialize)]
+                struct A {
+                    resource: Option<String>,
+                }
+                let a: A = args(a)?;
+                Ok(Value::Array(
+                    s.assets
+                        .iter()
+                        .filter(|e| a.resource.as_deref().is_none_or(|r| r == e.asset.resource))
+                        .map(|e| json!({ "resource": e.asset.resource, "name": e.asset.name, "size": e.asset.size, "ready": e.ready }))
+                        .collect(),
+                ))
+            }
+            // Équivalent de `LoadResourceFile` pour les fichiers streamés (texte).
+            "ReadAsset" => {
+                #[derive(Deserialize)]
+                struct A {
+                    resource: String,
+                    name: String,
+                }
+                let a: A = args(a)?;
+                let entry = s
+                    .assets
+                    .iter_mut()
+                    .find(|e| e.asset.resource == a.resource && e.asset.name == a.name)
+                    .ok_or_else(|| format!("`{}/{}` n'est pas streamé par le serveur", a.resource, a.name))?;
+                if !entry.ready {
+                    return Err("pas encore téléchargé (attendez l'événement assetsReady)".into());
+                }
+                match crate::assets::read_verified(&entry.asset, MAX_SCRIPT_READ) {
+                    Ok(bytes) => String::from_utf8(bytes).map(Value::String).map_err(|_| "fichier binaire : seuls les fichiers texte se lisent depuis un script".into()),
+                    Err(e) => {
+                        entry.ready = false;
+                        tracing::warn!("{}/{} : {e:#}", a.resource, a.name);
+                        Err(format!("{e:#}"))
+                    }
+                }
             }
             "GetLocalVehicle" => Ok(match s.vehicle {
                 Some((vehicle, seat)) => json!({ "vehicle": vehicle, "seat": seat }),

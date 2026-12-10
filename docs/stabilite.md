@@ -42,7 +42,11 @@ de leur forum et de guides d'hébergeurs (sources en fin de page). Les protectio
 | Cache corrompu (« vide ton cache ») | Crash au chargement | Cache adressé par empreinte SHA-256, vérifiée à chaque lecture : un fichier abîmé est retéléchargé | fait |
 | Téléchargement gelant le jeu | Saccade ou gel au chargement | Téléchargement et compilation dans un thread à part, la boucle de jeu continue | fait |
 | Version client/serveur différente | Comportements imprévisibles | Version du protocole vérifiée à la connexion | fait |
-| Assets streamés trop nombreux ou trop gros (« Pool Full », textures énormes) | Crash du jeu | Limites de taille et de nombre d'assets vérifiées par le serveur avant publication | avec le streaming |
+| Assets streamés trop nombreux ou trop gros (« Pool Full », textures énormes) | Crash du jeu | Tailles maximales (fichier, resource, serveur) et nombre de fichiers vérifiés par le serveur avant publication : la resource ne démarre pas | fait |
+| Deux resources qui streament le même fichier | Un modèle en écrase un autre, bugs incompréhensibles | Noms en double refusés (casse et dossiers ignorés) : la seconde resource ne démarre pas, avec un message qui nomme la première | fait |
+| Téléchargement coupé ou corrompu | Reconnexion qui retélécharge tout, fichier abîmé chargé par le jeu | Reprise (`Range`) ; empreinte SHA-256 vérifiée avant d'entrer dans le cache et à chaque lecture | fait |
+| Cache qui grossit sans fin | Disque plein | Cache plafonné, nettoyé en commençant par les fichiers les moins récemment utilisés | fait |
+| Fichier publié par erreur (lien vers un fichier du serveur, `.exe`) | Fuite de secrets, fichiers dangereux chez les joueurs | Liens symboliques refusés, extensions autorisées seulement | fait |
 | Interface web (NUI/CEF) qui fuit | Crash « out of memory » | Plafond mémoire et limite de messages par seconde pour l'interface | avec l'interface |
 
 ## Sources

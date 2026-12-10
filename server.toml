@@ -53,6 +53,16 @@ models = []               # modèles autorisés ; vide = tous les noms valides
 max_vehicle_speed = 120.0 # m/s : au-delà, le véhicule est replacé
 enter_distance = 10.0     # mètres : distance max pour monter dans un véhicule
 
+# --- Streaming d'assets (dossier stream/ des resources) ---
+[streaming]
+max_file_mb = 16              # par fichier (les textures énormes font planter le jeu)
+max_resource_mb = 512         # par resource
+max_total_mb = 4096           # pour tout le serveur
+max_files_per_resource = 2000
+max_downloads = 64            # téléchargements simultanés, en tout
+max_downloads_per_ip = 4
+# extensions = ["ydr", "yft", "ytd", "ymap", "ytyp", "meta", "xml", "json", …]  (liste par défaut)
+
 [convars]
 motd = "Bienvenue sur LEONX !"
 

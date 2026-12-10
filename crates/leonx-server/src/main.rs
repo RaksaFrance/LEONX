@@ -11,6 +11,7 @@ mod natives;
 mod net;
 mod perms;
 mod ratelimit;
+mod streaming;
 mod world;
 
 use config::Config;
@@ -77,6 +78,7 @@ async fn main() -> anyhow::Result<()> {
         manifests: HashMap::new(),
         tick: 0,
         last_hitch_warning: None,
+        hash_cache: Default::default(),
     };
     for name in &config.resources {
         server.start_resource(name);
@@ -93,8 +95,12 @@ async fn main() -> anyhow::Result<()> {
 
     let http_addr = format!("{}:{}", config.bind, config.http_port());
     let http_listener = tokio::net::TcpListener::bind(&http_addr).await?;
+    let http_config = config.streaming.clone();
     tokio::spawn(async move {
-        if let Err(e) = axum::serve(http_listener, net::http_router(world)).await {
+        if let Err(e) = axum::serve(
+            http_listener,
+            net::http_router(world, &http_config).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        ).await {
             tracing::error!("HTTP : {e}");
         }
     });
@@ -164,6 +170,8 @@ struct Server {
     manifests: HashMap<String, Manifest>,
     tick: u64,
     last_hitch_warning: Option<Instant>,
+    /// Empreintes des fichiers streamés déjà calculées.
+    hash_cache: streaming::HashCache,
 }
 
 impl Server {
@@ -228,6 +236,13 @@ impl Server {
             },
             None => None,
         };
+        let assets = match streaming::scan(&dir.join("stream"), name, &self.config.streaming, &mut self.hash_cache) {
+            Ok(files) => files,
+            Err(e) => {
+                tracing::error!("`{name}` non démarrée, dossier stream/ refusé : {e}");
+                return false;
+            }
+        };
 
         // Le script client est publié AVANT le démarrage du script serveur :
         // les joueurs commencent à le charger, et les événements que le script
@@ -236,6 +251,14 @@ impl Server {
         // chargement au lieu de les perdre.
         {
             let mut w = self.world();
+            let (count, size) = (assets.len(), assets.iter().map(|f| f.size).sum::<u64>());
+            if let Err(e) = w.assets.add(name, assets, &self.config.streaming) {
+                tracing::error!("`{name}` non démarrée : {e}");
+                return false;
+            }
+            if count > 0 {
+                tracing::info!("`{name}` : {count} fichier(s) streamé(s), {}", streaming::human(size));
+            }
             if let Some(file) = client {
                 tracing::info!("script client de `{name}` publié ({} Ko)", file.bytes.len() / 1024);
                 w.client_files.insert(name.to_string(), file);
@@ -250,6 +273,7 @@ impl Server {
                 {
                     let mut w = self.world();
                     w.client_files.remove(name);
+                    w.assets.remove(name);
                     w.resources.retain(|r| r != name);
                 }
                 self.broadcast_resource_list();
@@ -289,6 +313,7 @@ impl Server {
         {
             let mut w = self.world();
             w.client_files.remove(name);
+            w.assets.remove(name);
             w.resources.retain(|r| r != name);
         }
         self.broadcast_resource_list();
@@ -681,6 +706,8 @@ impl Server {
                 let w = self.world();
                 tracing::info!("{} joueur(s) sur {}", w.players.len(), self.config.max_players);
                 tracing::info!("{} entité(s) sur {} au maximum", w.entities.len(), self.config.entities.max_entities);
+                let (n, size) = w.assets.totals();
+                tracing::info!("{n} fichier(s) streamé(s), {}", streaming::human(size));
                 for p in w.players.values() {
                     tracing::info!(
                         "  #{} {} {} {} ({:.1}, {:.1}, {:.1})",

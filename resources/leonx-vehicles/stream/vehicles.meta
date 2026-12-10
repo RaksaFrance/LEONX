@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Exemple de fichier de données streamé : décrit les véhicules de la
+     resource. Les vrais modèles (.yft) et textures (.ytd) se rangent aussi
+     dans stream/ ; le jeu les chargera quand le client GTA VI existera. -->
+<CVehicleModelInfo__InitDataList>
+  <InitDatas>
+    <Item>
+      <modelName>sultan</modelName>
+      <gameName>SULTAN</gameName>
+      <vehicleMakeName>KARIN</vehicleMakeName>
+    </Item>
+  </InitDatas>
+</CVehicleModelInfo__InitDataList>

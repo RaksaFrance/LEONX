@@ -689,6 +689,27 @@ pub mod client {
         report(call::<Value>("SendChatMessage", json!({ "text": text })));
     }
 
+    /// Fichier streamé par une resource (dossier `stream/`).
+    #[derive(Deserialize, Debug, Clone)]
+    pub struct Asset {
+        pub resource: String,
+        pub name: String,
+        pub size: u64,
+        /// Téléchargé et vérifié.
+        pub ready: bool,
+    }
+
+    /// Fichiers streamés annoncés par le serveur (d'une resource, ou tous).
+    pub fn assets(resource: Option<&str>) -> Vec<Asset> {
+        call("GetAssets", json!({ "resource": resource })).unwrap_or_default()
+    }
+
+    /// Lit un fichier texte streamé (1 Mo au plus), après vérification de son
+    /// empreinte : l'équivalent de `LoadResourceFile` de FiveM.
+    pub fn read_asset(resource: &str, name: &str) -> Result<String, String> {
+        call("ReadAsset", json!({ "resource": resource, "name": name }))
+    }
+
     /// Millisecondes écoulées depuis le lancement du client.
     pub fn game_timer() -> u64 {
         call("GetGameTimer", Value::Null).unwrap_or(0)
@@ -772,6 +793,24 @@ pub mod events {
     #[derive(Deserialize, Debug, Clone)]
     pub struct EntityGone {
         pub id: u32,
+    }
+
+    /// Client : `assetsReady`, tous les fichiers streamés sont téléchargés et vérifiés.
+    #[derive(Deserialize, Debug, Clone)]
+    pub struct AssetsReady {
+        pub count: usize,
+        pub bytes: u64,
+        /// Fichiers téléchargés cette fois (les autres venaient du cache).
+        pub downloaded: usize,
+        #[serde(default)]
+        pub failed: usize,
+    }
+
+    /// Client : `assetReady`, un fichier vient d'être téléchargé.
+    #[derive(Deserialize, Debug, Clone)]
+    pub struct AssetReady {
+        pub resource: String,
+        pub name: String,
     }
 
     /// Client : le serveur a téléporté le joueur local.

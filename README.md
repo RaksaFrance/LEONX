@@ -31,6 +31,8 @@ serveur, launcher, client et scripts.
   conducteur, sinon le joueur le plus proche simule l'entité), places validées par le
   serveur, verrouillage, et *state bags* répliqués (équivalent de `Entity(x).state` et
   `GlobalState`). `leonx-vehicles` en donne un exemple complet.
+- **Streaming d'assets** : dossier `stream/` des resources, vérifié par le serveur,
+  téléchargé en arrière-plan par les joueurs avec reprise et cache vérifié.
 - **Base de données** SQLite intégrée (`db::execute`, `db::query`), avec délai maximal par requête.
 - **Stabilité** : les causes de crash connues de FiveM sont traitées une par une, voir
   [docs/stabilite.md](docs/stabilite.md). Commande console `perf` pour le profilage.
@@ -318,6 +320,57 @@ Natives serveur : `CreateEntity`, `DeleteEntity`, `GetEntity`, `GetEntities`,
 `TaskLeaveVehicle`, `GetVehiclePedIsIn`. Côté client : `GetEntities`,
 `GetEntity`, `GetState`, `EnterVehicle`, `LeaveVehicle`, `GetLocalVehicle`.
 
+### Streaming d'assets (dossier `stream/`)
+
+Comme sur FiveM, une resource peut fournir des fichiers au jeu : modèles,
+textures, cartes, sons, fichiers de données. Il suffit de les ranger dans
+`resources/<nom>/stream/` ; `cargo xtask build-resources` les copie, le serveur
+les publie et les joueurs les téléchargent à la connexion.
+
+```
+resources/leonx-vehicles/
+  stream/
+    vehicles.meta
+    data/leonx_plates.json
+```
+
+**Vérifié au démarrage de la resource, avant tout téléchargement** (section
+`[streaming]` de `server.toml`) :
+- taille maximale par fichier (16 Mo par défaut : les textures énormes sont une
+  cause classique de crash sur FiveM), par resource et pour tout le serveur ;
+- nombre de fichiers par resource, extensions autorisées, noms simples ;
+- liens symboliques refusés (un lien vers un fichier du serveur le publierait) ;
+- **même nom de fichier dans deux resources : la seconde ne démarre pas**. Sur
+  FiveM, l'une écrase l'autre en silence, ce qui donne des bugs difficiles à trouver.
+
+**Côté joueur** :
+- les fichiers sont téléchargés en arrière-plan, quatre à la fois, les petits
+  d'abord, avec la progression affichée ; le jeu continue pendant ce temps ;
+- un téléchargement coupé **reprend** là où il s'était arrêté ;
+- chaque fichier est vérifié (SHA-256) avant d'entrer dans le cache
+  (`%LOCALAPPDATA%\LEONX\cache\assets`), puis à chaque lecture : un fichier
+  abîmé est supprimé et retéléchargé, au lieu de faire planter le jeu ;
+- le cache est adressé par empreinte : un fichier déjà téléchargé, même pour
+  un autre serveur, ne l'est pas une seconde fois. Il est plafonné à 8 Go, en
+  supprimant d'abord ce qui n'a pas servi depuis longtemps.
+
+Les scripts client lisent les fichiers texte streamés (l'équivalent de
+`LoadResourceFile`) :
+
+```rust
+on("assetsReady", |_: AssetsReady| {
+    let json = client::read_asset("leonx-vehicles", "data/leonx_plates.json")?;
+    // …
+});
+```
+
+Côté serveur, les fichiers sont servis sur `GET /assets/<empreinte>` (port
+HTTP), lus sur le disque au fil de l'envoi, avec un nombre limité de
+téléchargements simultanés (par IP et en tout).
+
+Le client de test télécharge et vérifie les fichiers, mais ne les charge dans
+aucun moteur : ce sera le rôle du client GTA VI, quand ses formats seront connus.
+
 ### Scripts client
 
 À la connexion, le serveur envoie la liste des scripts client avec leur empreinte
@@ -334,10 +387,12 @@ donc rien faire sur le PC du joueur en dehors des natives client :
 | `add_chat`, `notify`, `say` | chat et notifications |
 | `enter_vehicle`, `leave_vehicle`, `vehicle` | véhicules (validés par le serveur) |
 | `entities::all`, `entities::closest_vehicle` | entités à proximité |
+| `assets`, `read_asset` | fichiers streamés (liste, lecture des fichiers texte) |
 
 Événements client : `playerJoined`, `playerLeft`, `chatMessage` (annulable : masque
 le message), `teleported`, `tick`, `onResourceStart/Stop`, `entityStreamIn/Out`,
-`entityOwnerChanged`, `enteredVehicle`, `leftVehicle`, `stateBagChanged`.
+`entityOwnerChanged`, `enteredVehicle`, `leftVehicle`, `stateBagChanged`, `assetReady`,
+`assetsReady`.
 
 Dans le client de test, ces natives agissent sur un joueur simulé. Le futur client
 GTA VI les branchera sur le vrai personnage.
@@ -359,7 +414,7 @@ resources/
   leonx-core          framework de jeu (argent, métiers, inventaire)
   leonx-shop          exemple de resource dépendant de leonx-core
   leonx-admin         modération en jeu : kick, ban, goto, bring, annonce
-  leonx-vehicles      véhicules : /car, /dv, /lock, /entrer, /sortir, plaques
+  leonx-vehicles      véhicules : /car, /dv, /lock, /entrer, /sortir, plaques, stream/
 docs/
   stabilite.md        causes de crash FiveM et protections LEONX
 ```
@@ -381,6 +436,7 @@ docs/
 | `[rate_limit]` | voir fichier | débit des messages, événements et chat ; taille max d'un événement |
 | `[permissions]` | voir fichier | groupes, héritage, membres (voir plus haut) |
 | `[entities]` | voir fichier | quotas, modèles autorisés, vitesse max des véhicules, distance pour monter |
+| `[streaming]` | voir fichier | tailles max des fichiers streamés, extensions, téléchargements simultanés |
 
 Le moteur de scripts est générique : le serveur lui fournit ses *natives*
 (`GetPlayers`, `SetPlayerPosition`, `TriggerClientEvent`…) via le trait `Natives`.
@@ -399,6 +455,7 @@ Le futur client dans le jeu réutilisera le même moteur avec les natives de GTA
 - [x] Chiffrement de la connexion (TLS 1.3), empreinte du serveur retenue par le client
 - [ ] Comptes LEONX centralisés (aujourd'hui : une clé par PC, voir limites)
 - [x] Entités et véhicules, propriété réseau, state bags
+- [x] Streaming d'assets (dossier `stream/`, téléchargement vérifié avec reprise, cache)
 - [ ] Client dans le jeu, quand une version PC de GTA VI existera
 
 ## Licence

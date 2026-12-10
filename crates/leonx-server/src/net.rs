@@ -19,8 +19,13 @@
 use crate::config::{Config, RateLimit};
 use crate::ratelimit::TokenBucket;
 use crate::world::World;
-use axum::extract::{Path, State};
-use axum::http::{header, StatusCode};
+use crate::streaming::StreamingConfig;
+use axum::body::Body;
+use axum::extract::{ConnectInfo, FromRef, Path, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use futures_util::StreamExt;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio_util::io::ReaderStream;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
@@ -412,12 +417,36 @@ async fn handle_connection(
     Ok(())
 }
 
-pub fn http_router(world: Arc<Mutex<World>>) -> Router {
+/// État partagé des requêtes HTTP.
+#[derive(Clone)]
+pub struct HttpState {
+    world: Arc<Mutex<World>>,
+    /// Téléchargements d'assets en cours, pour tout le serveur.
+    downloads: Arc<tokio::sync::Semaphore>,
+    /// Téléchargements d'assets en cours, par IP.
+    per_ip: IpCounter,
+    per_ip_max: u32,
+}
+
+impl FromRef<HttpState> for Arc<Mutex<World>> {
+    fn from_ref(state: &HttpState) -> Self {
+        state.world.clone()
+    }
+}
+
+pub fn http_router(world: Arc<Mutex<World>>, streaming: &StreamingConfig) -> Router {
+    let state = HttpState {
+        world,
+        downloads: Arc::new(tokio::sync::Semaphore::new(streaming.max_downloads.max(1))),
+        per_ip: IpCounter::default(),
+        per_ip_max: streaming.max_downloads_per_ip.max(1),
+    };
     Router::new()
         .route("/info.json", get(info))
         .route("/players.json", get(players))
         .route("/client/{file}", get(client_file))
-        .with_state(world)
+        .route("/assets/{hash}", get(asset))
+        .with_state(state)
 }
 
 async fn info(State(world): State<Arc<Mutex<World>>>) -> Json<ServerInfo> {
@@ -451,6 +480,93 @@ async fn client_file(State(world): State<Arc<Mutex<World>>>, Path(file): Path<St
     ([(header::CONTENT_TYPE, "application/wasm")], (*bytes).clone()).into_response()
 }
 
+/// Partie demandée par l'en-tête `Range` : `(début, fin exclue, partiel)`.
+/// Seule la forme `bytes=N-` ou `bytes=N-M` est gérée (reprise d'un
+/// téléchargement) ; les autres formes donnent le fichier entier.
+fn parse_range(header: Option<&str>, size: u64) -> Result<(u64, u64, bool), ()> {
+    let full = Ok((0, size, false));
+    let Some(spec) = header.and_then(|h| h.trim().strip_prefix("bytes=")) else {
+        return full;
+    };
+    if spec.contains(',') {
+        return full;
+    }
+    let Some((start, end)) = spec.split_once('-') else {
+        return full;
+    };
+    let Ok(start) = start.trim().parse::<u64>() else {
+        return full; // `bytes=-500` (fin du fichier) : non géré
+    };
+    let end = match end.trim() {
+        "" => size,
+        e => e.parse::<u64>().map_err(|_| ())?.saturating_add(1).min(size),
+    };
+    if start >= size || end <= start {
+        return Err(());
+    }
+    Ok((start, end, true))
+}
+
+/// Sert un fichier streamé : `GET /assets/<empreinte>`, avec reprise
+/// (`Range`). Le fichier est lu sur le disque au fil de l'envoi, jamais
+/// chargé en entier en mémoire.
+async fn asset(
+    State(st): State<HttpState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Path(hash): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let Some((path, size)) = st.world.lock().assets.find(&hash).map(|f| (f.path.clone(), f.size)) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+    let Ok((start, end, partial)) = parse_range(range, size) else {
+        return (StatusCode::RANGE_NOT_SATISFIABLE, [(header::CONTENT_RANGE, format!("bytes */{size}"))])
+            .into_response();
+    };
+    // Trop de téléchargements : le client réessaie un peu plus tard.
+    let Some(ip_slot) = st.per_ip.acquire(addr.ip(), st.per_ip_max) else {
+        return (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "1")]).into_response();
+    };
+    let Ok(slot) = st.downloads.clone().try_acquire_owned() else {
+        return (StatusCode::SERVICE_UNAVAILABLE, [(header::RETRY_AFTER, "1")]).into_response();
+    };
+    let Ok(mut file) = tokio::fs::File::open(&path).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    // Fichier modifié depuis sa vérification : on ne sert pas autre chose
+    // que ce qui a été annoncé (`restart` de la resource pour le republier).
+    if file.metadata().await.map(|m| m.len()).ok() != Some(size) {
+        tracing::warn!("{} a changé sur le disque : redémarrez sa resource", path.display());
+        return StatusCode::CONFLICT.into_response();
+    }
+    if start > 0 && file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    // Les places sont rendues quand l'envoi se termine (ou est interrompu).
+    let stream = ReaderStream::with_capacity(file.take(end - start), 64 * 1024).map(move |chunk| {
+        let _held = (&ip_slot, &slot);
+        chunk
+    });
+    let mut resp = Response::new(Body::from_stream(stream));
+    let h = resp.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+    h.insert(header::CONTENT_LENGTH, HeaderValue::from(end - start));
+    h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    // Adressé par empreinte : le contenu d'une URL ne change jamais.
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=31536000, immutable"));
+    if partial {
+        *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
+        if let Ok(v) = HeaderValue::from_str(&format!("bytes {start}-{}/{size}", end - 1)) {
+            resp.headers_mut().insert(header::CONTENT_RANGE, v);
+        }
+    }
+    resp
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -475,6 +591,18 @@ mod tests {
         assert_eq!(l.check(&big), Ok(false));
         let small = ClientMsg::ServerEvent { name: "x".into(), payload: "1".into() };
         assert_eq!(l.check(&small), Ok(true));
+    }
+
+    #[test]
+    fn range_requests() {
+        assert_eq!(parse_range(None, 100), Ok((0, 100, false)));
+        assert_eq!(parse_range(Some("bytes=40-"), 100), Ok((40, 100, true)));
+        assert_eq!(parse_range(Some("bytes=0-9"), 100), Ok((0, 10, true)));
+        assert_eq!(parse_range(Some("bytes=90-500"), 100), Ok((90, 100, true)));
+        assert_eq!(parse_range(Some("bytes=-20"), 100), Ok((0, 100, false)));
+        assert_eq!(parse_range(Some("bytes=0-1,5-6"), 100), Ok((0, 100, false)));
+        assert!(parse_range(Some("bytes=100-"), 100).is_err());
+        assert!(parse_range(Some("bytes=50-10"), 100).is_err());
     }
 
     #[test]

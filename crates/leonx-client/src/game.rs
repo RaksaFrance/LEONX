@@ -1,13 +1,15 @@
 //! Mode interactif : boucle de jeu du client avec scripts.
 
 use crate::natives::{ClientNatives, ClientState, RemotePlayer, TokenBucket};
+use crate::assets::{self, AssetEvent, Downloader};
+use crate::natives::AssetEntry;
 use crate::{connect, resources, Session};
 use leonx_protocol::auth::Identity;
 use crate::natives::ClientEntity;
-use leonx_protocol::{Bag, ClientMsg, ClientResource, ServerMsg, Vec3};
+use leonx_protocol::{Bag, ClientMsg, ClientResource, ServerMsg, StreamAsset, Vec3};
 use leonx_script_host::{CompiledModule, Limits, Manifest, ScriptHost};
 use serde_json::json;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -48,6 +50,24 @@ struct Game {
     license: String,
     /// Dernier tick de snapshot appliqué.
     last_tick: u64,
+    /// Événements locaux (assets prêts…) mis de côté pendant le chargement des scripts.
+    local_deferred: Vec<(String, serde_json::Value)>,
+    asset_tx: mpsc::UnboundedSender<AssetEvent>,
+    downloader: Option<Downloader>,
+    /// Téléchargement d'assets en cours.
+    download: Option<DownloadStats>,
+}
+
+/// Avancement des téléchargements d'assets.
+struct DownloadStats {
+    /// Empreintes encore attendues.
+    pending: HashSet<String>,
+    files: usize,
+    bytes_total: u64,
+    bytes_done: u64,
+    failed: usize,
+    started: Instant,
+    last_print: Instant,
 }
 
 pub async fn run(server: &str, name: &str, identity: &Identity, password: Option<&str>) -> anyhow::Result<()> {
@@ -69,8 +89,10 @@ pub async fn run(server: &str, name: &str, identity: &Identity, password: Option
         vehicle: None,
         global_state: BTreeMap::new(),
         player_states: BTreeMap::new(),
+        assets: Vec::new(),
     }));
     let (ready_tx, mut ready_rx) = mpsc::unbounded_channel::<Prepared>();
+    let (asset_tx, mut asset_rx) = mpsc::unbounded_channel::<AssetEvent>();
     let mut game = Game {
         state,
         scripts: ScriptHost::new(CLIENT_LIMITS)?,
@@ -85,6 +107,10 @@ pub async fn run(server: &str, name: &str, identity: &Identity, password: Option
         start: Instant::now(),
         license: identity.license(),
         last_tick: 0,
+        local_deferred: Vec::new(),
+        asset_tx,
+        downloader: None,
+        download: None,
     };
 
     let mut lines = spawn_stdin();
@@ -99,6 +125,10 @@ pub async fn run(server: &str, name: &str, identity: &Identity, password: Option
             },
             Some(prepared) = ready_rx.recv() => {
                 game.on_prepared(prepared);
+                if !game.flush_queued() { break }
+            }
+            Some(event) = asset_rx.recv() => {
+                game.on_asset(event);
                 if !game.flush_queued() { break }
             }
             line = lines.recv() => match line {
@@ -290,7 +320,10 @@ impl Game {
                 self.state.lock().unwrap().teleport(pos);
                 self.scripts.trigger("teleported", &json!({ "pos": pos }));
             }
-            ServerMsg::Resources { http_port, resources } => self.sync_resources(http_port, resources),
+            ServerMsg::Resources { http_port, resources, assets } => {
+                self.sync_resources(http_port, resources);
+                self.sync_assets(http_port, assets);
+            }
             ServerMsg::Pong { t } => {
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -391,12 +424,156 @@ impl Game {
         }
     }
 
+    /// Déclenche un événement local, ou le garde de côté si des scripts sont
+    /// en cours de chargement (ils ne le rateront pas).
+    fn emit_local(&mut self, name: &str, data: serde_json::Value) {
+        if self.pending.is_empty() {
+            self.scripts.trigger(name, &data);
+        } else {
+            self.local_deferred.push((name.to_string(), data));
+        }
+    }
+
+    /// Aligne les assets sur la liste du serveur : ceux qui manquent dans le
+    /// cache sont téléchargés en arrière-plan.
+    fn sync_assets(&mut self, http_port: u16, list: Vec<StreamAsset>) {
+        let mut missing: Vec<StreamAsset> = Vec::new();
+        let mut seen = HashSet::new();
+        let entries: Vec<AssetEntry> = list
+            .iter()
+            .map(|a| {
+                let ready = assets::is_cached(a);
+                if ready {
+                    assets::touch(&a.hash);
+                } else if seen.insert(a.hash.clone()) {
+                    missing.push(a.clone());
+                }
+                AssetEntry { asset: a.clone(), ready }
+            })
+            .collect();
+        self.state.lock().unwrap().assets = entries;
+
+        let total: u64 = list.iter().map(|a| a.size).sum();
+        if missing.is_empty() {
+            if let Some(d) = &self.downloader {
+                d.set_queue(Vec::new());
+            }
+            self.download = None;
+            if !list.is_empty() {
+                println!("[assets] {} fichier(s) prêts ({}), depuis le cache", list.len(), mb(total));
+                self.emit_local("assetsReady", json!({ "count": list.len(), "bytes": total, "downloaded": 0 }));
+            }
+            return;
+        }
+
+        // Petits fichiers d'abord : les données et les textures légères sont
+        // vite prêtes, les gros modèles suivent.
+        missing.sort_by_key(|a| a.size);
+        let bytes_total: u64 = missing.iter().map(|a| a.size).sum();
+        println!(
+            "[assets] {} fichier(s) à télécharger ({}), {} déjà en cache",
+            missing.len(),
+            mb(bytes_total),
+            list.len() - missing.len()
+        );
+        let now = Instant::now();
+        self.download = Some(DownloadStats {
+            pending: missing.iter().map(|a| a.hash.clone()).collect(),
+            files: missing.len(),
+            bytes_total,
+            bytes_done: 0,
+            failed: 0,
+            started: now,
+            last_print: now,
+        });
+        let base_url = format!("http://{}:{http_port}", self.http_host);
+        let tx = self.asset_tx.clone();
+        self.downloader.get_or_insert_with(|| Downloader::new(base_url, tx)).set_queue(missing);
+    }
+
+    fn on_asset(&mut self, event: AssetEvent) {
+        let Some(dl) = self.download.as_mut() else { return };
+        match event {
+            AssetEvent::Progress(n) => {
+                dl.bytes_done += n;
+                if dl.last_print.elapsed() >= Duration::from_secs(1) {
+                    dl.last_print = Instant::now();
+                    let secs = dl.started.elapsed().as_secs_f64().max(0.001);
+                    println!(
+                        "[assets] {} / {} ({:.0} %), {}/s",
+                        mb(dl.bytes_done),
+                        mb(dl.bytes_total),
+                        dl.bytes_done as f64 * 100.0 / dl.bytes_total.max(1) as f64,
+                        mb((dl.bytes_done as f64 / secs) as u64)
+                    );
+                }
+                return;
+            }
+            AssetEvent::Done { asset, resumed } => {
+                if !dl.pending.remove(&asset.hash) {
+                    return; // d'une liste précédente
+                }
+                if resumed > 0 {
+                    println!("[assets] {} : reprise à {} au lieu de tout retélécharger", asset.name, mb(resumed));
+                    dl.bytes_done += resumed;
+                }
+                let names: Vec<(String, String)> = {
+                    let mut s = self.state.lock().unwrap();
+                    s.assets
+                        .iter_mut()
+                        .filter(|e| e.asset.hash == asset.hash)
+                        .map(|e| {
+                            e.ready = true;
+                            (e.asset.resource.clone(), e.asset.name.clone())
+                        })
+                        .collect()
+                };
+                for (resource, name) in names {
+                    self.emit_local("assetReady", json!({ "resource": resource, "name": name }));
+                }
+            }
+            AssetEvent::Failed { asset, error } => {
+                if !dl.pending.remove(&asset.hash) {
+                    return;
+                }
+                dl.failed += 1;
+                println!("[assets] échec pour {}/{} : {error}", asset.resource, asset.name);
+            }
+        }
+
+        let Some(dl) = self.download.as_ref().filter(|d| d.pending.is_empty()) else { return };
+        let secs = dl.started.elapsed().as_secs_f64();
+        let (files, bytes, failed) = (dl.files, dl.bytes_total, dl.failed);
+        println!(
+            "[assets] terminé : {} fichier(s), {} en {secs:.1} s{}",
+            files - failed,
+            mb(bytes),
+            if failed > 0 { format!(", {failed} échec(s)") } else { String::new() }
+        );
+        self.download = None;
+        let (count, keep): (usize, HashSet<String>) = {
+            let s = self.state.lock().unwrap();
+            (s.assets.len(), s.assets.iter().map(|e| e.asset.hash.clone()).collect())
+        };
+        self.emit_local("assetsReady", json!({ "count": count, "bytes": bytes, "downloaded": files - failed, "failed": failed }));
+        // Nettoyage du cache, hors de la boucle de jeu.
+        std::thread::spawn(move || {
+            let freed = assets::evict(&keep, assets::CACHE_LIMIT);
+            if freed > 0 {
+                println!("[assets] cache nettoyé : {} libérés", mb(freed));
+            }
+        });
+    }
+
     /// Livre les événements mis de côté une fois tous les scripts chargés,
     /// termine le chargement initial puis rejoue la saisie. `false` = quitter.
     fn flush_queued(&mut self) -> bool {
         if self.pending.is_empty() {
             for (name, payload) in std::mem::take(&mut self.deferred) {
                 self.deliver_client_event(&name, &payload);
+            }
+            for (name, data) in std::mem::take(&mut self.local_deferred) {
+                self.scripts.trigger(&name, &data);
             }
         }
         if !self.loading || !self.pending.is_empty() {
@@ -449,7 +626,19 @@ impl Game {
         let msg = match text {
             "!quit" => return false,
             "!help" => {
-                println!("texte → chat | /cmd → commande | !event nom {{json}} → événement serveur | !scripts | !ping | !entities | !id | !quit");
+                println!("texte → chat | /cmd → commande | !event nom {{json}} → événement serveur | !scripts | !assets | !ping | !entities | !id | !quit");
+                return true;
+            }
+            "!assets" => {
+                let s = self.state.lock().unwrap();
+                if s.assets.is_empty() {
+                    println!("Aucun fichier streamé sur ce serveur.");
+                }
+                for e in &s.assets {
+                    let state = if e.ready { "prêt" } else { "en attente" };
+                    println!("  {}/{} {} {state}", e.asset.resource, e.asset.name, mb(e.asset.size));
+                }
+                println!("Cache : {}", assets::dir().display());
                 return true;
             }
             "!entities" => {
@@ -533,4 +722,13 @@ fn spawn_stdin() -> mpsc::UnboundedReceiver<String> {
         }
     });
     rx
+}
+
+/// Taille lisible : `512 Ko`, `12,3 Mo`.
+fn mb(bytes: u64) -> String {
+    if bytes < 1024 * 1024 {
+        format!("{} Ko", bytes.div_ceil(1024))
+    } else {
+        format!("{:.1} Mo", bytes as f64 / (1024.0 * 1024.0)).replace('.', ",")
+    }
 }

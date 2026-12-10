@@ -17,7 +17,7 @@ use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Incrémenté à chaque changement incompatible du protocole.
-pub const PROTOCOL_VERSION: u32 = 6;
+pub const PROTOCOL_VERSION: u32 = 7;
 /// Port de jeu par défaut. Le port HTTP (infos du serveur) est `port + 1`.
 pub const DEFAULT_PORT: u16 = 30120;
 /// Taille maximale d'une trame envoyée par le serveur.
@@ -88,7 +88,9 @@ pub enum ServerMsg {
     /// Scripts client à exécuter. Envoyé après `Welcome`, puis à chaque
     /// start/stop/restart de resource. Les fichiers se téléchargent sur
     /// `http://hôte:http_port/client/<nom>.wasm`.
-    Resources { http_port: u16, resources: Vec<ClientResource> },
+    /// `assets` : fichiers streamés (dossier `stream/` des resources), à
+    /// télécharger sur `http://hôte:http_port/assets/<empreinte>`.
+    Resources { http_port: u16, resources: Vec<ClientResource>, assets: Vec<StreamAsset> },
     /// Envoyé après `Hello` si la version est bonne : le client doit signer
     /// `nonce` (voir [`auth`]). `password` : le serveur demande un mot de passe.
     Challenge { nonce: [u8; 32], password: bool },
@@ -158,6 +160,17 @@ pub enum Bag {
 pub struct ClientResource {
     pub name: String,
     /// SHA-256 du fichier `.wasm`, en hexadécimal.
+    pub hash: String,
+    pub size: u64,
+}
+
+/// Fichier streamé par une resource (modèle, texture, carte, son, données…).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Hash)]
+pub struct StreamAsset {
+    pub resource: String,
+    /// Chemin dans le dossier `stream/` de la resource, avec des `/`.
+    pub name: String,
+    /// SHA-256 du fichier, en hexadécimal : sert aussi d'adresse de téléchargement.
     pub hash: String,
     pub size: u64,
 }

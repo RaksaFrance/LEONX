@@ -43,6 +43,19 @@ pub fn start() {
         client::notify(&format!("Véhicule {plate} : {place}"));
     });
 
+    // Fichier streamé par cette resource (stream/data/leonx_plates.json),
+    // lu une fois téléchargé et vérifié.
+    on("assetsReady", |_: AssetsReady| {
+        if let Some(n) = plate_styles().map(|s| s.len()) {
+            client::notify(&format!("{n} styles de plaques chargés"));
+        }
+    });
+
+    command("plaques", |c| match plate_styles() {
+        Some(styles) => c.reply(&format!("Styles de plaques : {}", styles.join(", "))),
+        None => c.reply("Styles de plaques pas encore téléchargés."),
+    });
+
     // Le serveur a changé le verrou d'un véhicule proche : on prévient.
     on("stateBagChanged", |e: StateBagChanged| {
         if e.key == "locked" {
@@ -53,4 +66,12 @@ pub fn start() {
             }
         }
     });
+}
+
+/// Noms des styles de plaques, lus dans le fichier streamé.
+fn plate_styles() -> Option<Vec<String>> {
+    let text = client::read_asset("leonx-vehicles", "data/leonx_plates.json").ok()?;
+    let data: Value = leonx_sdk::serde_json::from_str(&text).ok()?;
+    let styles = data.get("styles")?.as_array()?;
+    Some(styles.iter().filter_map(|s| s.get("label")?.as_str().map(String::from)).collect())
 }

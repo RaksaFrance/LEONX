@@ -48,6 +48,8 @@ pub struct World {
     pub resources: Vec<String>,
     /// Scripts client publiés, servis sur `/client/<nom>.wasm`.
     pub client_files: BTreeMap<String, ClientFile>,
+    /// Fichiers streamés des resources démarrées.
+    pub assets: crate::streaming::Assets,
     pub started: Instant,
     /// Joueurs à déconnecter, traités par la boucle de jeu (les scripts ne
     /// peuvent pas déclencher `playerDropped` pendant leur propre exécution).
@@ -69,6 +71,7 @@ impl World {
             players: BTreeMap::new(),
             resources: Vec::new(),
             client_files: BTreeMap::new(),
+            assets: Default::default(),
             started: Instant::now(),
             pending_drops: Vec::new(),
             perms,
@@ -133,7 +136,8 @@ impl World {
                 })
             })
             .collect();
-        ServerMsg::Resources { http_port: self.config.http_port(), resources }
+        let assets = self.resources.iter().flat_map(|r| self.assets.of(r)).map(|f| f.to_msg()).collect();
+        ServerMsg::Resources { http_port: self.config.http_port(), resources, assets }
     }
 }
 
