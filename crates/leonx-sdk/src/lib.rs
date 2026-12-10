@@ -793,6 +793,11 @@ pub mod events {
     #[derive(Deserialize, Debug, Clone)]
     pub struct PedEvent {
         pub ped: u32,
+        /// `pedDied` : joueur qui l'a tué (s'il a été tué par un tir).
+        #[serde(default)]
+        pub killer: Option<u32>,
+        #[serde(default)]
+        pub weapon: Option<String>,
     }
 
     impl PedEvent {
@@ -1091,5 +1096,201 @@ pub mod entities {
             .into_iter()
             .filter(|v| v.kind == Kind::Vehicle && d(v) <= radius)
             .min_by(|a, b| d(a).total_cmp(&d(b)))
+    }
+}
+
+// --- Combat et armes --------------------------------------------------------------
+
+/// Armes, santé et tirs. Le serveur décide de tout : une arme n'existe pour
+/// un joueur que si un script serveur la lui a donnée, et les dégâts sont
+/// calculés par le serveur (voir `[combat]` dans `server.toml`).
+pub mod combat {
+    use super::*;
+
+    /// Arme possédée : munitions dans le chargeur et en réserve.
+    #[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
+    pub struct WeaponSlot {
+        pub name: String,
+        pub clip: u16,
+        pub ammo: u32,
+    }
+
+    /// Armes d'un joueur et arme en main. Événement client `loadoutChanged`.
+    #[derive(Deserialize, Debug, Clone, Default)]
+    pub struct Loadout {
+        pub current: String,
+        pub weapons: Vec<WeaponSlot>,
+    }
+
+    impl Loadout {
+        pub fn has(&self, weapon: &str) -> bool {
+            self.weapons.iter().any(|w| w.name == weapon)
+        }
+
+        pub fn slot(&self, weapon: &str) -> Option<&WeaponSlot> {
+            self.weapons.iter().find(|w| w.name == weapon)
+        }
+    }
+
+    #[derive(Deserialize, Debug, Clone, Default)]
+    pub struct Health {
+        pub health: u16,
+        pub armor: u16,
+        #[serde(default)]
+        pub max_health: u16,
+        #[serde(default)]
+        pub dead: bool,
+    }
+
+    /// Caractéristiques d'une arme (`GetWeaponInfo`).
+    #[derive(Deserialize, Debug, Clone)]
+    pub struct WeaponInfo {
+        pub damage: u16,
+        pub range: f32,
+        pub fire_ms: u32,
+        /// 0 : arme de mêlée.
+        pub clip: u16,
+        pub reload_ms: u32,
+        pub headshot: f32,
+    }
+
+    /// Serveur : caractéristiques d'une arme (None si inconnue).
+    pub fn weapon_info(weapon: &str) -> Option<WeaponInfo> {
+        call::<Option<WeaponInfo>>("GetWeaponInfo", json!({ "weapon": weapon })).ok().flatten()
+    }
+
+    /// Serveur : noms de toutes les armes connues.
+    pub fn weapon_names() -> Vec<String> {
+        call("GetWeaponNames", Value::Null).unwrap_or_default()
+    }
+
+    /// Cible d'un tir (client).
+    #[derive(Serialize, Debug, Clone, Copy, PartialEq)]
+    #[serde(rename_all = "lowercase")]
+    pub enum Target {
+        Player(u32),
+        Entity(u32),
+    }
+
+    /// Serveur : `weaponDamage`, avant que les dégâts soient appliqués.
+    /// [`cancel_event`](crate::cancel_event) les annule (zone protégée…).
+    #[derive(Deserialize, Debug, Clone)]
+    pub struct WeaponDamage {
+        pub attacker: u32,
+        /// Joueur touché…
+        pub victim: Option<u32>,
+        /// …ou PNJ touché.
+        pub ped: Option<u32>,
+        pub weapon: String,
+        /// Calculés par le serveur (tête comprise, avant l'armure).
+        pub damage: u16,
+        pub headshot: bool,
+    }
+
+    impl WeaponDamage {
+        pub fn attacker(&self) -> Player {
+            Player(self.attacker)
+        }
+    }
+
+    /// Serveur : `playerDied`. `killer` absent : tué par un script.
+    #[derive(Deserialize, Debug, Clone)]
+    pub struct PlayerDied {
+        pub player: u32,
+        pub killer: Option<u32>,
+        pub weapon: Option<String>,
+    }
+
+    impl PlayerDied {
+        pub fn player(&self) -> Player {
+            Player(self.player)
+        }
+    }
+
+    /// Client : `healthChanged` (le joueur local, ou un joueur qu'il a touché).
+    #[derive(Deserialize, Debug, Clone)]
+    pub struct HealthChanged {
+        pub player: u32,
+        pub health: u16,
+        pub armor: u16,
+    }
+
+    /// Client : `shotFired`, un joueur proche a tiré (effets, sons).
+    #[derive(Deserialize, Debug, Clone)]
+    pub struct ShotFired {
+        pub shooter: u32,
+        pub weapon: String,
+        pub hit: Vec3,
+    }
+}
+
+impl Player {
+    /// Serveur : donne une arme et `ammo` munitions (ajoutées si le joueur l'a
+    /// déjà). `equip` : la mettre en main.
+    pub fn give_weapon(self, weapon: &str, ammo: u32, equip: bool) -> Result<(), String> {
+        call::<Value>("GiveWeapon", json!({ "id": self.0, "weapon": weapon, "ammo": ammo, "equip": equip })).map(|_| ())
+    }
+
+    pub fn remove_weapon(self, weapon: &str) -> bool {
+        call("RemoveWeapon", json!({ "id": self.0, "weapon": weapon })).unwrap_or(false)
+    }
+
+    pub fn remove_all_weapons(self) {
+        report(call::<Value>("RemoveAllWeapons", json!({ "id": self.0 })));
+    }
+
+    pub fn weapons(self) -> combat::Loadout {
+        call("GetWeapons", json!({ "id": self.0 })).unwrap_or_default()
+    }
+
+    pub fn health(self) -> Option<combat::Health> {
+        call("GetPlayerHealth", json!({ "id": self.0 })).ok()
+    }
+
+    /// Serveur : 0 tue le joueur (`playerDied`), plus de 0 le relève sur place.
+    pub fn set_health(self, health: u16) {
+        report(call::<Value>("SetPlayerHealth", json!({ "id": self.0, "health": health })));
+    }
+
+    pub fn set_armor(self, armor: u16) {
+        report(call::<Value>("SetPlayerArmor", json!({ "id": self.0, "armor": armor })));
+    }
+
+    /// Serveur : santé au maximum, et téléportation si `pos` est donné.
+    pub fn revive(self, pos: Option<Vec3>) {
+        report(call::<Value>("RevivePlayer", json!({ "id": self.0, "pos": pos })));
+    }
+
+    pub fn is_dead(self) -> bool {
+        self.health().is_some_and(|h| h.dead)
+    }
+}
+
+/// Client : armes et tirs du joueur local.
+pub mod weapons {
+    use super::*;
+    use crate::combat::{Health, Loadout, Target};
+
+    pub fn loadout() -> Loadout {
+        call("GetLocalWeapons", Value::Null).unwrap_or_default()
+    }
+
+    pub fn health() -> Health {
+        call("GetLocalHealth", Value::Null).unwrap_or_default()
+    }
+
+    /// Met une arme en main (elle doit avoir été donnée par le serveur).
+    pub fn select(weapon: &str) {
+        report(call::<Value>("SelectWeapon", json!({ "weapon": weapon })));
+    }
+
+    /// Tire avec l'arme en main. `target` : ce qui est touché, `hit` : point
+    /// d'impact. Le serveur vérifie et applique les dégâts.
+    pub fn shoot(target: Option<Target>, hit: Vec3, headshot: bool) {
+        report(call::<Value>("Shoot", json!({ "target": target, "hit": hit, "headshot": headshot })));
+    }
+
+    pub fn reload() {
+        report(call::<Value>("Reload", Value::Null));
     }
 }

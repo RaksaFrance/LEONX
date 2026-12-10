@@ -34,6 +34,13 @@ de leur forum et de guides d'hébergeurs (sources en fin de page). Les protectio
 | PNJ « volés » par un tricheur qui en est propriétaire (téléportés, emmenés) | PNJ utilisés pour tricher, désynchronisation | Positions comparées à la tâche du PNJ (zone, destination, joueur suivi), refusées sinon ; un PNJ mort ne bouge plus ; santé et mort décidées par le serveur | fait |
 | Trop de PNJ | Saccades, crash du client | Quota `max_peds` ; positions de toutes les entités en un message par tick (pas d'expulsion pour flood) | fait |
 | PNJ sans propriétaire (personne à côté) | PNJ figés, ou supprimés par le jeu | Simulation par le serveur jusqu'au retour d'un joueur | fait |
+| Dégâts annoncés par le client (« one-shot », « god mode » des autres, dégâts modifiés) | Joueurs tués d'un coup, triche massive | Le client dit seulement « j'ai tiré sur X » ; le serveur calcule les dégâts (arme, tête, armure) et tient la santé ; événement `weaponDamage` annulable par les scripts | fait |
+| Armes données par un *mod menu* (« give weapon ») | Armes interdites en jeu | Une arme n'existe que si un script serveur l'a donnée : tir ou sélection d'une autre arme refusé | fait |
+| Cadence de tir et munitions modifiées (« rapid fire », munitions infinies) | Mitraillage impossible | Cadence, chargeur, réserve et rechargement comptés par le serveur (25 % de marge pour la latence) | fait |
+| Tirs à travers la carte, « magic bullet » | Joueurs tués hors de vue | Portée de l'arme et point d'impact comparés à la position que le serveur connaît de la cible | fait (sans ligne de vue) |
+| Rafales de tirs impossibles, « aimbot » | Triche | Expulsion au-delà de `max_invalid_shots` tirs refusés par minute ; part de tirs à la tête anormale signalée ; journal limité pour ne pas être noyé | rafales : fait ; aimbot : alerte seulement |
+| Explosions créées par un client (spam d'explosions) | Morts en masse, crash des clients | Aucun message réseau ne permet à un client de créer une explosion | fait |
+| Joueur mort qui continue d'agir | Désynchronisation, triche | Mort décidée par le serveur : positions, tirs et entrée en véhicule ignorés jusqu'à la réapparition | fait |
 
 ## Côté client
 

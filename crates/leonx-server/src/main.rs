@@ -3,6 +3,7 @@
 //! `leonx-server [chemin/vers/server.toml]`
 
 mod access;
+mod combat;
 mod config;
 mod db;
 mod entities;
@@ -16,7 +17,7 @@ mod world;
 
 use config::Config;
 use db::Database;
-use leonx_protocol::{auth, ClientMsg, EntityId, EntityPos, PlayerId, PlayerState, ServerMsg};
+use leonx_protocol::{auth, ClientMsg, EntityId, EntityPos, PlayerId, PlayerState, ServerMsg, Target as ShotTarget};
 use leonx_script_host::{Manifest, ScriptHost};
 use natives::ServerNatives;
 use net::GameEvent;
@@ -465,6 +466,9 @@ impl Server {
                             overflowed: false,
                             state: Default::default(),
                             known: HashSet::new(),
+                            health: self.config.combat.player_health.max(1),
+                            armor: 0,
+                            loadout: Default::default(),
                         },
                     );
                     w.send(
@@ -480,6 +484,8 @@ impl Server {
                     for msg in w.initial_state_msgs(id) {
                         w.send(id, msg);
                     }
+                    w.send_loadout(id);
+                    w.send_health(id, None);
                     let others: Vec<(PlayerId, String)> =
                         w.players.values().filter(|p| p.id != id).map(|p| (p.id, p.name.clone())).collect();
                     for (other, other_name) in others {
@@ -517,12 +523,25 @@ impl Server {
             }
             ClientMsg::EnterVehicle { id: vehicle, seat } => {
                 let mut w = self.world();
+                if w.players.get(&id).is_some_and(Player::is_dead) {
+                    return;
+                }
                 if let Err(e) = w.seat(id, vehicle, seat, true) {
                     w.send(id, ServerMsg::Chat { from: None, text: format!("Impossible de monter : {e}") });
                 }
             }
             ClientMsg::LeaveVehicle => {
                 self.world().unseat(id);
+            }
+            ClientMsg::SelectWeapon { weapon } => self.on_select_weapon(id, &weapon),
+            ClientMsg::Shoot { target, hit, headshot } => self.on_shoot(id, target, hit, headshot),
+            ClientMsg::Reload => {
+                let mut w = self.world();
+                let Some(p) = w.players.get_mut(&id) else { return };
+                let Some(def) = self.config.combat.weapon(p.loadout.current()) else { return };
+                if !p.is_dead() && p.loadout.reload(&def, Instant::now()) {
+                    w.send_loadout(id);
+                }
             }
             ClientMsg::Chat { text } => {
                 let text: String = text.trim().chars().filter(|c| !c.is_control()).take(MAX_CHAT_LEN).collect();
@@ -557,10 +576,151 @@ impl Server {
         }
     }
 
+    /// Tir refusé : compté s'il est suspect (expulsion au-delà du seuil), et
+    /// le client reçoit ses vraies armes pour se resynchroniser.
+    fn refuse_shot(&mut self, id: PlayerId, why: &str, suspicious: bool) {
+        let max = self.config.combat.max_invalid_shots;
+        let mut w = self.world();
+        let Some(p) = w.players.get_mut(&id) else { return };
+        if suspicious {
+            let n = p.loadout.record_invalid(Instant::now());
+            // Journal limité : un tricheur ne doit pas pouvoir le noyer.
+            if n <= 3 || n % 10 == 0 {
+                tracing::warn!("{} (#{id}) : tir refusé ({why}), {n} sur la dernière minute", p.name);
+            }
+            if n > max && !w.pending_drops.iter().any(|(d, _)| *d == id) {
+                w.pending_drops.push((id, "tirs impossibles (triche suspectée)".into()));
+            }
+        } else {
+            tracing::debug!("#{id} : tir refusé ({why})");
+        }
+        w.send_loadout(id);
+    }
+
+    fn on_select_weapon(&mut self, id: PlayerId, weapon: &str) {
+        let ok = {
+            let mut w = self.world();
+            let Some(p) = w.players.get_mut(&id) else { return };
+            if p.is_dead() {
+                return;
+            }
+            p.loadout.select(weapon)
+        };
+        if ok {
+            self.world().send_loadout(id);
+        } else {
+            self.refuse_shot(id, "arme non possédée sélectionnée", true);
+        }
+    }
+
+    /// Tir d'un joueur : tout est vérifié ici, puis `weaponDamage` (annulable)
+    /// est déclenché avant d'appliquer les dégâts calculés par le serveur.
+    fn on_shoot(&mut self, id: PlayerId, target: Option<ShotTarget>, hit: leonx_protocol::Vec3, headshot: bool) {
+        let combat = &self.config.combat;
+        let cull = self.config.cull_distance;
+        let checked = {
+            let mut guard = self.world();
+            let w = &mut *guard;
+            let Some(p) = w.players.get_mut(&id) else { return };
+            if p.is_dead() {
+                return;
+            }
+            let weapon = p.loadout.current().to_string();
+            let Some(def) = combat.weapon(&weapon) else {
+                drop(guard);
+                return self.refuse_shot(id, "arme inconnue", true);
+            };
+            if let Err(e) = p.loadout.try_fire(&def, Instant::now()) {
+                drop(guard);
+                return self.refuse_shot(id, e.describe(), e.suspicious());
+            }
+            let shooter = p.pos;
+            // Effets pour les joueurs proches (pas pour la mêlée).
+            if !def.is_melee() && hit.is_finite() {
+                for o in w.players_near(shooter, cull) {
+                    if o != id {
+                        w.send(o, ServerMsg::Shot { shooter: id, weapon: weapon.clone(), hit });
+                    }
+                }
+            }
+            let Some(target) = target else { return }; // raté
+            let target_pos = match target {
+                ShotTarget::Player(t) if t == id => Err("tir sur soi-même".to_string()),
+                ShotTarget::Player(_) if !combat.pvp => return,
+                ShotTarget::Player(t) => match w.players.get(&t) {
+                    Some(v) if !v.is_dead() => Ok(v.pos),
+                    _ => return, // déjà mort ou parti : tir perdu, sans soupçon
+                },
+                ShotTarget::Entity(e) => match w.entities.get(e) {
+                    Some(ent) if ent.ped.as_ref().is_some_and(|p| !p.is_dead()) => Ok(ent.pos),
+                    _ => return, // véhicules et objets : pas de dégâts pour l'instant
+                },
+            };
+            match target_pos.and_then(|t| combat::validate_hit(&def, shooter, t, hit, combat.hit_tolerance)) {
+                Ok(()) => {
+                    let p = w.players.get_mut(&id).expect("vérifié ci-dessus");
+                    if let Some(ratio) = p.loadout.record_hit(headshot && !def.is_melee(), combat) {
+                        tracing::warn!(
+                            "{} (#{id}) : {:.0} % de tirs à la tête, visée assistée possible",
+                            p.name,
+                            ratio * 100.0
+                        );
+                    }
+                    Ok((target, weapon, def.damage(headshot)))
+                }
+                Err(e) => Err(e),
+            }
+        };
+        let (target, weapon, damage) = match checked {
+            Ok(c) => c,
+            Err(why) => return self.refuse_shot(id, &why, true),
+        };
+
+        let (victim, ped) = match target {
+            ShotTarget::Player(t) => (Some(t), None),
+            ShotTarget::Entity(e) => (None, Some(e)),
+        };
+        let payload = json!({
+            "attacker": id, "victim": victim, "ped": ped, "weapon": weapon, "damage": damage, "headshot": headshot,
+        });
+        if self.scripts.trigger("weaponDamage", &payload) {
+            return; // annulé par un script (zone protégée…)
+        }
+
+        let mut w = self.world();
+        match target {
+            ShotTarget::Player(t) => {
+                let Some(v) = w.players.get(&t) else { return };
+                if v.is_dead() {
+                    return;
+                }
+                let (health, armor) = combat::apply_damage(v.health, v.armor, damage);
+                let _ = w.set_player_health(t, health, Some(armor), Some(id), Some(&weapon));
+            }
+            ShotTarget::Entity(e) => {
+                let Some(health) = w.entities.get(e).and_then(|x| x.ped.as_ref()).map(|p| p.health) else { return };
+                if health == 0 {
+                    return;
+                }
+                if let Ok(died) = w.entities.set_health(e, health.saturating_sub(damage)) {
+                    w.ped_changed(e);
+                    if died {
+                        w.pending_events
+                            .push(("pedDied".into(), json!({ "ped": e, "killer": id, "weapon": weapon })));
+                    }
+                }
+            }
+        }
+    }
+
     /// Accepte une position si elle est plausible ; sinon renvoie le joueur
     /// à sa dernière position valide (anti-téléportation).
     fn on_position(&mut self, id: PlayerId, pos: leonx_protocol::Vec3, heading: f32) {
         if !pos.is_finite() || !heading.is_finite() {
+            return;
+        }
+        // Mort : le corps reste où il est tombé.
+        if self.world().players.get(&id).is_some_and(Player::is_dead) {
             return;
         }
         // En véhicule, le joueur est là où est le véhicule.

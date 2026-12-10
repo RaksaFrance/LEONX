@@ -47,6 +47,7 @@ pub struct Config {
     /// les joueurs retiennent son empreinte.
     pub server_key: PathBuf,
     pub streaming: crate::streaming::StreamingConfig,
+    pub combat: crate::combat::CombatConfig,
     /// Empreinte du certificat, calculée au démarrage (pas dans le fichier).
     #[serde(skip)]
     pub fingerprint: String,
@@ -114,6 +115,7 @@ impl Default for Config {
             entities: Default::default(),
             server_key: "leonx-server.key".into(),
             streaming: Default::default(),
+            combat: Default::default(),
             fingerprint: String::new(),
         }
     }

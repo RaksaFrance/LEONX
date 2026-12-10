@@ -3,7 +3,7 @@
 //! Elles agissent ici sur un joueur simulé. Le futur client GTA VI fournira
 //! les mêmes natives, branchées sur le moteur du jeu.
 
-use leonx_protocol::{Bag, ClientMsg, EntityId, EntityInfo, EntityKind, PlayerId, StreamAsset, Vec3};
+use leonx_protocol::{Bag, ClientMsg, EntityId, EntityInfo, EntityKind, PlayerId, StreamAsset, Target, Vec3, WeaponSlot};
 use leonx_protocol::ped::{PedInfo, TaskJson};
 use leonx_script_host::Natives;
 use serde::de::DeserializeOwned;
@@ -84,6 +84,12 @@ pub struct ClientState {
     pub global_state: BTreeMap<String, String>,
     pub player_states: BTreeMap<PlayerId, BTreeMap<String, String>>,
     pub assets: Vec<AssetEntry>,
+    /// Santé et armes du joueur local, telles que le serveur les a envoyées
+    /// (le chargeur est décompté localement à chaque tir).
+    pub health: u16,
+    pub armor: u16,
+    pub weapon: String,
+    pub weapons: Vec<WeaponSlot>,
 }
 
 /// Seau à jetons : débit moyen avec rafales.
@@ -113,6 +119,17 @@ impl TokenBucket {
 }
 
 impl ClientState {
+    pub fn loadout_json(&self) -> Value {
+        json!({ "current": self.weapon, "weapons": self.weapons })
+    }
+
+    /// Décompte local d'une munition (le serveur fait le sien, qui fait foi).
+    pub fn fire_locally(&mut self) {
+        if let Some(w) = self.weapons.iter_mut().find(|w| w.name == self.weapon) {
+            w.clip = w.clip.saturating_sub(1);
+        }
+    }
+
     pub fn teleport(&mut self, pos: Vec3) {
         self.center = pos;
         self.pos = pos;
@@ -282,6 +299,44 @@ impl Natives for ClientNatives {
                         Err(format!("{e:#}"))
                     }
                 }
+            }
+            "GetLocalWeapons" => Ok(s.loadout_json()),
+            "GetLocalHealth" => Ok(json!({ "health": s.health, "armor": s.armor, "dead": s.health == 0 })),
+            "SelectWeapon" => {
+                #[derive(Deserialize)]
+                struct A {
+                    weapon: String,
+                }
+                let A { weapon } = args(a)?;
+                s.out.send(ClientMsg::SelectWeapon { weapon }).map_err(|_| "déconnecté".to_string())?;
+                Ok(Value::Null)
+            }
+            "Shoot" => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "lowercase")]
+                enum T {
+                    Player(PlayerId),
+                    Entity(EntityId),
+                }
+                #[derive(Deserialize)]
+                struct A {
+                    target: Option<T>,
+                    hit: Vec3,
+                    #[serde(default)]
+                    headshot: bool,
+                }
+                let A { target, hit, headshot } = args(a)?;
+                let target = target.map(|t| match t {
+                    T::Player(p) => Target::Player(p),
+                    T::Entity(e) => Target::Entity(e),
+                });
+                s.fire_locally();
+                s.out.send(ClientMsg::Shoot { target, hit, headshot }).map_err(|_| "déconnecté".to_string())?;
+                Ok(Value::Null)
+            }
+            "Reload" => {
+                s.out.send(ClientMsg::Reload).map_err(|_| "déconnecté".to_string())?;
+                Ok(Value::Null)
             }
             "GetLocalVehicle" => Ok(match s.vehicle {
                 Some((vehicle, seat)) => json!({ "vehicle": vehicle, "seat": seat }),

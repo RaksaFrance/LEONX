@@ -30,9 +30,17 @@ pub struct Player {
     pub state: StateBag,
     /// Entités que son client connaît (à portée).
     pub known: HashSet<EntityId>,
+    /// Santé (0 = mort) et armure, tenues par le serveur seul.
+    pub health: u16,
+    pub armor: u16,
+    pub loadout: crate::combat::Loadout,
 }
 
 impl Player {
+    pub fn is_dead(&self) -> bool {
+        self.health == 0
+    }
+
     pub fn grant_move_grace(&mut self, d: Duration) {
         self.move_grace_until = Instant::now() + d;
     }
@@ -317,5 +325,61 @@ impl World {
                 p.last_move = now;
             }
         }
+    }
+}
+
+/// Combat : santé, armes, morts.
+impl World {
+    pub fn send_loadout(&mut self, id: PlayerId) {
+        let Some(p) = self.players.get(&id) else { return };
+        let msg = ServerMsg::Loadout { current: p.loadout.current().to_string(), weapons: p.loadout.slots() };
+        self.send(id, msg);
+    }
+
+    /// Santé d'un joueur : envoyée à lui et, s'il y en a un, à son agresseur.
+    pub fn send_health(&mut self, id: PlayerId, also: Option<PlayerId>) {
+        let Some(p) = self.players.get(&id) else { return };
+        let msg = ServerMsg::Health { player: id, health: p.health, armor: p.armor };
+        if let Some(o) = also.filter(|&o| o != id) {
+            self.send(o, msg.clone());
+        }
+        self.send(id, msg);
+    }
+
+    /// Change la santé (bornée par `combat.player_health`). À 0, le joueur
+    /// meurt : il descend de son véhicule et `playerDied` est déclenché. Au-dessus
+    /// de 0, un mort revient à la vie là où il est. Renvoie `true` s'il vient de mourir.
+    pub fn set_player_health(
+        &mut self,
+        id: PlayerId,
+        health: u16,
+        armor: Option<u16>,
+        killer: Option<PlayerId>,
+        weapon: Option<&str>,
+    ) -> Result<bool, String> {
+        let (max_health, max_armor) = (self.config.combat.player_health.max(1), self.config.combat.max_armor);
+        let p = self.players.get_mut(&id).ok_or(format!("joueur {id} introuvable"))?;
+        let was_dead = p.is_dead();
+        p.health = health.min(max_health);
+        if let Some(a) = armor {
+            p.armor = a.min(max_armor);
+        }
+        if was_dead && !p.is_dead() {
+            // Pas de « téléportation » permise par le temps passé à terre.
+            p.last_move = Instant::now();
+        }
+        let died = p.is_dead() && !was_dead;
+        self.send_health(id, killer);
+        if died {
+            self.unseat(id);
+            self.pending_events
+                .push(("playerDied".into(), json!({ "player": id, "killer": killer, "weapon": weapon })));
+        }
+        Ok(died)
+    }
+
+    /// Joueurs à moins de `radius` mètres de `pos`.
+    pub fn players_near(&self, pos: Vec3, radius: f32) -> Vec<PlayerId> {
+        self.players.values().filter(|p| p.pos.distance(pos) <= radius).map(|p| p.id).collect()
     }
 }

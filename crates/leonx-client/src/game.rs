@@ -8,7 +8,7 @@ use leonx_protocol::auth::Identity;
 use crate::natives::ClientEntity;
 use leonx_protocol::ped::{self, Brain, PedTask, TaskJson};
 use leonx_protocol::{
-    Bag, ClientMsg, ClientResource, EntityId, EntityPos, ServerMsg, StreamAsset, Vec3, MAX_ENTITY_POSITIONS,
+    Bag, ClientMsg, ClientResource, EntityId, EntityPos, ServerMsg, StreamAsset, Target, Vec3, MAX_ENTITY_POSITIONS,
 };
 use leonx_script_host::{CompiledModule, Limits, Manifest, ScriptHost};
 use serde_json::json;
@@ -95,6 +95,10 @@ pub async fn run(server: &str, name: &str, identity: &Identity, password: Option
         global_state: BTreeMap::new(),
         player_states: BTreeMap::new(),
         assets: Vec::new(),
+        health: 0,
+        armor: 0,
+        weapon: "unarmed".into(),
+        weapons: Vec::new(),
     }));
     let (ready_tx, mut ready_rx) = mpsc::unbounded_channel::<Prepared>();
     let (asset_tx, mut asset_rx) = mpsc::unbounded_channel::<AssetEvent>();
@@ -382,6 +386,42 @@ impl Game {
                     .map(|d| d.as_millis() as u64)
                     .unwrap_or(t);
                 println!("ping : {} ms", now.saturating_sub(t));
+            }
+            ServerMsg::Loadout { current, weapons } => {
+                let list: Vec<String> = weapons
+                    .iter()
+                    .map(|w| if w.clip == 0 && w.ammo == 0 { w.name.clone() } else { format!("{} {}/{}", w.name, w.clip, w.ammo) })
+                    .collect();
+                println!("[armes] en main : {current} — {}", list.join(", "));
+                let data = {
+                    let mut s = self.state.lock().unwrap();
+                    s.weapon = current;
+                    s.weapons = weapons;
+                    s.loadout_json()
+                };
+                self.emit_local("loadoutChanged", data);
+            }
+            ServerMsg::Health { player, health, armor } => {
+                let local = {
+                    let mut s = self.state.lock().unwrap();
+                    if player == s.local_id {
+                        s.health = health;
+                        s.armor = armor;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                match (local, health) {
+                    (true, 0) => println!("[santé] Vous êtes mort."),
+                    (true, _) => println!("[santé] {health} (armure {armor})"),
+                    (false, 0) => println!("[touché] #{player} est mort"),
+                    (false, _) => println!("[touché] #{player} : santé {health} (armure {armor})"),
+                }
+                self.emit_local("healthChanged", json!({ "player": player, "health": health, "armor": armor }));
+            }
+            ServerMsg::Shot { shooter, weapon, hit } => {
+                self.scripts.trigger("shotFired", &json!({ "shooter": shooter, "weapon": weapon, "hit": hit }));
             }
             ServerMsg::Kicked { reason } => {
                 println!("Expulsé : {reason}");
@@ -678,7 +718,7 @@ impl Game {
         let msg = match text {
             "!quit" => return false,
             "!help" => {
-                println!("texte → chat | /cmd → commande | !event nom {{json}} → événement serveur | !scripts | !assets | !ping | !entities | !id | !quit");
+                println!("texte → chat | /cmd → commande | !event nom {{json}} → événement serveur | !scripts | !assets | !ping | !entities | !armes | !arme <nom> | !tirer … | !rafale … | !recharger | !id | !quit");
                 return true;
             }
             // Outil de test : envoie une fausse position, comme un tricheur. Le
@@ -691,6 +731,53 @@ impl Game {
                     println!("[test] position forcée envoyée pour #{id}");
                 } else {
                     println!("usage : !forcer <id> <x> <y>");
+                }
+                return true;
+            }
+            "!armes" => {
+                let s = self.state.lock().unwrap();
+                println!("Santé {} (armure {}) — en main : {}", s.health, s.armor, s.weapon);
+                for w in &s.weapons {
+                    println!("  {} chargeur {} réserve {}", w.name, w.clip, w.ammo);
+                }
+                return true;
+            }
+            "!recharger" => ClientMsg::Reload,
+            _ if text.starts_with("!arme ") => ClientMsg::SelectWeapon { weapon: text[6..].trim().to_string() },
+            // Tir sur un joueur ou un PNJ, à la position où ce client le voit.
+            // `!rafale` envoie plusieurs tirs d'un coup, comme un client
+            // modifié : le serveur doit refuser ceux qui sont trop rapides.
+            _ if text.starts_with("!tirer ") || text.starts_with("!rafale ") => {
+                let parts: Vec<&str> = text.split_whitespace().collect();
+                let burst = parts[0] == "!rafale";
+                let (kind, id) = (parts.get(1).copied().unwrap_or(""), parts.get(2).and_then(|n| n.parse::<u32>().ok()));
+                let headshot = parts.iter().any(|p| *p == "tete");
+                let count = if burst { parts.get(3).and_then(|n| n.parse().ok()).unwrap_or(10) } else { 1 };
+                let mut s = self.state.lock().unwrap();
+                let (target, hit) = match (kind, id) {
+                    ("joueur", Some(id)) => match s.players.get(&id) {
+                        Some(p) => (Some(Target::Player(id)), p.pos),
+                        None => {
+                            println!("joueur #{id} inconnu ou hors de portée");
+                            return true;
+                        }
+                    },
+                    ("pnj", Some(id)) => match s.entities.get(&id) {
+                        Some(e) => (Some(Target::Entity(id)), e.pos),
+                        None => {
+                            println!("entité #{id} inconnue ou hors de portée");
+                            return true;
+                        }
+                    },
+                    ("air", _) => (None, Vec3::new(s.pos.x + 10.0, s.pos.y, s.pos.z + 2.0)),
+                    _ => {
+                        println!("usage : !tirer joueur|pnj <id> [tete] | !tirer air | !rafale joueur|pnj <id> <n>");
+                        return true;
+                    }
+                };
+                for _ in 0..count {
+                    s.fire_locally();
+                    let _ = out.send(ClientMsg::Shoot { target, hit, headshot });
                 }
                 return true;
             }

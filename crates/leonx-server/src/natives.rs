@@ -233,6 +233,116 @@ impl Natives for ServerNatives {
                 w.ped_changed(id);
                 Ok(Value::Null)
             }
+            "GiveWeapon" => {
+                #[derive(Deserialize)]
+                struct A {
+                    id: PlayerId,
+                    weapon: String,
+                    #[serde(default)]
+                    ammo: u32,
+                    /// La mettre en main.
+                    #[serde(default)]
+                    equip: bool,
+                }
+                let A { id, weapon, ammo, equip } = args(a)?;
+                require(&w, id)?;
+                let def = w.config.combat.weapon(&weapon).ok_or(format!("arme inconnue : {weapon}"))?;
+                let max_ammo = w.config.combat.max_ammo;
+                let p = w.players.get_mut(&id).expect("vérifié ci-dessus");
+                p.loadout.give(&weapon, &def, ammo, max_ammo);
+                if equip {
+                    p.loadout.select(&weapon);
+                }
+                w.send_loadout(id);
+                Ok(Value::Null)
+            }
+            "RemoveWeapon" => {
+                #[derive(Deserialize)]
+                struct A {
+                    id: PlayerId,
+                    weapon: String,
+                }
+                let A { id, weapon } = args(a)?;
+                require(&w, id)?;
+                let had = w.players.get_mut(&id).expect("vérifié ci-dessus").loadout.remove(&weapon);
+                w.send_loadout(id);
+                Ok(json!(had))
+            }
+            "RemoveAllWeapons" => {
+                let Id { id } = args(a)?;
+                require(&w, id)?;
+                w.players.get_mut(&id).expect("vérifié ci-dessus").loadout.clear();
+                w.send_loadout(id);
+                Ok(Value::Null)
+            }
+            "GetWeapons" => {
+                let Id { id } = args(a)?;
+                require(&w, id)?;
+                let l = &w.players[&id].loadout;
+                Ok(json!({ "current": l.current(), "weapons": l.slots().iter().map(|s| json!({
+                    "name": s.name, "clip": s.clip, "ammo": s.ammo,
+                })).collect::<Vec<_>>() }))
+            }
+            "GetWeaponInfo" => {
+                #[derive(Deserialize)]
+                struct A {
+                    weapon: String,
+                }
+                let A { weapon } = args(a)?;
+                Ok(w.config.combat.weapon(&weapon).map(|d| json!(d)).unwrap_or(Value::Null))
+            }
+            "GetWeaponNames" => Ok(json!(w.config.combat.weapon_names())),
+            "GetPlayerHealth" => {
+                let Id { id } = args(a)?;
+                require(&w, id)?;
+                let p = &w.players[&id];
+                Ok(json!({
+                    "health": p.health, "armor": p.armor, "max_health": w.config.combat.player_health,
+                    "dead": p.is_dead(),
+                }))
+            }
+            "SetPlayerHealth" => {
+                #[derive(Deserialize)]
+                struct A {
+                    id: PlayerId,
+                    health: u16,
+                }
+                let A { id, health } = args(a)?;
+                Ok(json!(w.set_player_health(id, health, None, None, None)?))
+            }
+            "SetPlayerArmor" => {
+                #[derive(Deserialize)]
+                struct A {
+                    id: PlayerId,
+                    armor: u16,
+                }
+                let A { id, armor } = args(a)?;
+                require(&w, id)?;
+                let health = w.players[&id].health;
+                w.set_player_health(id, health, Some(armor), None, None)?;
+                Ok(Value::Null)
+            }
+            "RevivePlayer" => {
+                #[derive(Deserialize)]
+                struct A {
+                    id: PlayerId,
+                    pos: Option<Vec3>,
+                }
+                let A { id, pos } = args(a)?;
+                require(&w, id)?;
+                if pos.is_some_and(|p| !p.is_finite()) {
+                    return Err("position invalide".into());
+                }
+                let max = w.config.combat.player_health;
+                w.set_player_health(id, max, None, None, None)?;
+                if let Some(pos) = pos {
+                    let p = w.players.get_mut(&id).expect("vérifié ci-dessus");
+                    p.pos = pos;
+                    p.grant_move_grace(Duration::from_secs(2));
+                    w.send(id, ServerMsg::Teleport { pos });
+                }
+                Ok(Value::Null)
+            }
             "SetPedHealth" => {
                 #[derive(Deserialize)]
                 struct A {

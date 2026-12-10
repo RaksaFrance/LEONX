@@ -2432,6 +2432,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "leonx-armes"
+version = "0.1.0"
+dependencies = [
+ "leonx-sdk",
+]
+
+[[package]]
 name = "leonx-client"
 version = "0.1.0"
 dependencies = [

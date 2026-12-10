@@ -33,6 +33,9 @@ serveur, launcher, client et scripts.
   `GlobalState`). `leonx-vehicles` en donne un exemple complet.
 - **PNJ synchronisés** : tâches (promenade, aller à, suivre), simulés par le joueur le plus
   proche ou par le serveur, positions contrôlées selon la tâche, santé décidée par le serveur.
+- **Combat et armes** vérifiés par le serveur : armes données par les scripts seulement,
+  cadence, munitions, portée et position de la cible contrôlées, dégâts calculés par le
+  serveur, événement `weaponDamage` annulable. `leonx-armes` en donne un exemple.
 - **Streaming d'assets** : dossier `stream/` des resources, vérifié par le serveur,
   téléchargé en arrière-plan par les joueurs avec reprise et cache vérifié.
 - **Base de données** SQLite intégrée (`db::execute`, `db::query`), avec délai maximal par requête.
@@ -361,6 +364,61 @@ de compagnie (`/pnj stop | suivre | promener | aller <x> <y> | tuer | info`).
 Natives serveur : `SetPedTask`, `SetPedHealth` (et `GetEntity`, qui renvoie
 santé et tâche).
 
+### Combat et armes
+
+Sur FiveM, c'est le client qui annonce les dégâts qu'il inflige : un *mod menu*
+peut se donner n'importe quelle arme, tirer sans recharger, tuer d'un coup ou
+toucher un joueur à l'autre bout de la carte. Dans LEONX, **le client dit
+seulement « j'ai tiré sur X »** ; le serveur vérifie tout et calcule lui-même
+les dégâts.
+
+```rust
+// Serveur
+p.give_weapon("pistol", 48, true)?;   // seul un script serveur donne des armes
+p.set_armor(100);
+p.revive(Some(spawn));                // santé au maximum, téléportation
+on("weaponDamage", |e: WeaponDamage| if zone_protegee(&e) { cancel_event() });
+on("playerDied", |e: PlayerDied| server::broadcast(&format!("{} est mort", e.player().name())));
+
+// Client
+weapons::select("pistol");
+weapons::shoot(Some(Target::Player(id)), point_d_impact, tete);
+weapons::reload();
+```
+
+Vérifications du serveur pour chaque tir :
+
+- **Arme possédée** : donnée par un script (`GiveWeapon`), sinon refusé.
+- **Cadence** et **rechargement** : impossible de tirer plus vite que l'arme
+  (25 % de marge pour la latence) ou pendant le rechargement.
+- **Munitions** : le chargeur et la réserve sont comptés par le serveur.
+- **Portée** et **position** : la cible doit être à portée de l'arme et le
+  point d'impact près de l'endroit où *le serveur* sait qu'elle se trouve.
+- **Joueurs morts** : ils ne tirent pas, ne bougent pas, ne montent pas en véhicule.
+- **Dégâts** calculés par le serveur (arme, tête, armure qui encaisse d'abord).
+  L'événement `weaponDamage` est déclenché avant, et un script peut l'annuler.
+- **Sanctions** : au-delà de `max_invalid_shots` tirs impossibles par minute,
+  le joueur est expulsé. Une part de tirs à la tête anormale (80 % après 20
+  touches par défaut) est signalée dans la console (visée assistée possible).
+
+Les armes par défaut sont `unarmed`, `knife`, `bat`, `pistol`, `smg`, `carbine`,
+`shotgun` et `sniper`. On les modifie, ou on en ajoute, dans `[combat.weapons]`.
+Les PNJ se blessent de la même façon (événement `pedDied` avec `killer`).
+
+Événements serveur : `weaponDamage` (annulable), `playerDied`. Événements client :
+`healthChanged`, `loadoutChanged`, `shotFired` (tir d'un joueur proche, pour les effets).
+
+Natives serveur : `GiveWeapon`, `RemoveWeapon`, `RemoveAllWeapons`, `GetWeapons`,
+`GetWeaponInfo`, `GetWeaponNames`, `GetPlayerHealth`, `SetPlayerHealth`,
+`SetPlayerArmor`, `RevivePlayer`. Natives client : `SelectWeapon`, `Shoot`,
+`Reload`, `GetLocalWeapons`, `GetLocalHealth`.
+
+`leonx-armes` en donne un exemple : un pistolet à l'arrivée, `/arme <nom>`
+(permission `command.arme`), `/soigner`, `/armes`, un fil des morts dans le chat,
+la réapparition après 5 s et une zone protégée où l'on ne peut ni blesser ni
+être blessé. Dans le client de test : `!armes`, `!arme <nom>`,
+`!tirer joueur|pnj <id> [tete]`, `!recharger`, et `!rafale`, qui imite un tricheur.
+
 ### Streaming d'assets (dossier `stream/`)
 
 Comme sur FiveM, une resource peut fournir des fichiers au jeu : modèles,
@@ -457,6 +515,7 @@ resources/
   leonx-admin         modération en jeu : kick, ban, goto, bring, annonce
   leonx-vehicles      véhicules : /car, /dv, /lock, /entrer, /sortir, plaques, stream/
   leonx-pnj           PNJ : vendeur, passants, PNJ de compagnie (/pnj)
+  leonx-armes         combat : armes, mort, réapparition, zone protégée
 docs/
   stabilite.md        causes de crash FiveM et protections LEONX
 ```
@@ -479,6 +538,7 @@ docs/
 | `[permissions]` | voir fichier | groupes, héritage, membres (voir plus haut) |
 | `[entities]` | voir fichier | quotas, modèles autorisés, vitesse max des véhicules et des PNJ, nombre de PNJ, distance pour monter |
 | `[streaming]` | voir fichier | tailles max des fichiers streamés, extensions, téléchargements simultanés |
+| `[combat]` | voir fichier | PvP, santé, armure, tolérance des tirs, sanctions, armes |
 
 Le moteur de scripts est générique : le serveur lui fournit ses *natives*
 (`GetPlayers`, `SetPlayerPosition`, `TriggerClientEvent`…) via le trait `Natives`.
@@ -499,6 +559,7 @@ Le futur client dans le jeu réutilisera le même moteur avec les natives de GTA
 - [x] Entités et véhicules, propriété réseau, state bags
 - [x] Streaming d'assets (dossier `stream/`, téléchargement vérifié avec reprise, cache)
 - [x] PNJ : tâches répliquées, simulation par le joueur proche ou le serveur, santé et mort
+- [x] Combat et armes vérifiés par le serveur (dégâts, cadence, munitions, portée)
 - [ ] Client dans le jeu, quand une version PC de GTA VI existera
 
 ## Licence

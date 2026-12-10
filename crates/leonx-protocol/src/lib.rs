@@ -18,7 +18,7 @@ use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Incrémenté à chaque changement incompatible du protocole.
-pub const PROTOCOL_VERSION: u32 = 8;
+pub const PROTOCOL_VERSION: u32 = 9;
 /// Port de jeu par défaut. Le port HTTP (infos du serveur) est `port + 1`.
 pub const DEFAULT_PORT: u16 = 30120;
 /// Taille maximale d'une trame envoyée par le serveur.
@@ -72,6 +72,14 @@ pub enum ClientMsg {
     /// Demande à monter dans un véhicule (le serveur vérifie distance, verrou, place).
     EnterVehicle { id: EntityId, seat: u8 },
     LeaveVehicle,
+    /// Arme en main (doit avoir été donnée par le serveur).
+    SelectWeapon { weapon: String },
+    /// Tir (ou coup) avec l'arme en main. `target` : ce que le client dit
+    /// avoir touché, `hit` : point d'impact. Le serveur vérifie tout
+    /// (arme, cadence, munitions, portée, position de la cible) et calcule
+    /// lui-même les dégâts.
+    Shoot { target: Option<Target>, hit: Vec3, headshot: bool },
+    Reload,
 }
 
 /// Messages envoyés par le serveur au client.
@@ -112,6 +120,27 @@ pub enum ServerMsg {
     StateBag { bag: Bag, key: String, value: Option<String> },
     /// Santé ou tâche d'un PNJ modifiée.
     PedUpdate { id: EntityId, ped: ped::PedInfo },
+    /// Armes du joueur (après un changement fait par le serveur).
+    Loadout { current: String, weapons: Vec<WeaponSlot> },
+    /// Santé et armure d'un joueur (envoyé à la victime et au tireur).
+    Health { player: PlayerId, health: u16, armor: u16 },
+    /// Tir validé, pour les effets (joueurs à portée).
+    Shot { shooter: PlayerId, weapon: String, hit: Vec3 },
+}
+
+/// Cible d'un tir.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    Player(PlayerId),
+    Entity(EntityId),
+}
+
+/// Une arme possédée : munitions dans le chargeur et en réserve.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct WeaponSlot {
+    pub name: String,
+    pub clip: u16,
+    pub ammo: u32,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
