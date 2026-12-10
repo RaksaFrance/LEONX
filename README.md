@@ -683,6 +683,21 @@ on("voiceTalking", |e: voice::VoiceTalking| { /* e.player, e.talking, e.target *
     total +0,3 dB.
   - **Pas de clic.** Quand quelqu'un bouge, on passe de l'ancien jeu d'échos
     au nouveau en fondu, et les parois amortissent les aigus comme la traîne.
+  - **Second ordre** (par défaut) : les échos qui touchent deux parois
+    s'ajoutent aux six premiers, jusqu'à 24 en tout.
+    - Ce sont les coins (mur puis mur voisin), les arêtes mur-sol ou
+      mur-plafond, et les allers-retours entre deux murs opposés.
+    - Ils reviennent plus tard, plus faibles (réflectivité²) et plus sourds
+      (aigus amortis deux fois). Ils comblent le vide entre les premiers échos
+      et la traîne.
+    - Les échos sous −40 dB sont ignorés. Le jeu d'échos n'est recalculé en
+      fondu que s'il a changé.
+    - Mesuré dans la salle de bain de `leonx-voix` : 23 échos (5 + 18 ; le
+      reflet du sol se confond avec les joueurs, posés au sol). Oreille
+      gauche à −37,5 dBFS sans échos, −27,7 au premier ordre, −25,2 au second.
+    - Réglage du joueur : `!effets ordre 1|2` dans le client de test,
+      `SetVoiceEffects { reflection_order }`, `voice::set_reflection_order`
+      dans le SDK. L'ordre 1 coûte moins cher.
 - **Réglages du joueur** : écho, bruit et gain automatique réglables à part ;
   voix 3D et effets activables séparément, volume de
   la radio et du téléphone à part de la proximité. Rien de tout cela ne passe
@@ -895,6 +910,7 @@ Le futur client dans le jeu réutilisera le même moteur avec les natives de GTA
 - [x] Occlusion de la voix par les murs (géométrie décrite par les resources, habitacles de véhicules)
 - [x] Réverbération des pièces (acoustiques décrites par les resources)
 - [x] Premières réflexions (sources images, échos des six faces de la pièce)
+- [x] Réflexions du second ordre (coins, arêtes, allers-retours : jusqu'à 24 échos)
 - [ ] Occlusion et pièces tirées des collisions du jeu lui-même (demande le client GTA VI)
 - [ ] Rendu graphique de l'interface dans le jeu (aujourd'hui : rendu texte du client de test)
 - [ ] Client dans le jeu, quand une version PC de GTA VI existera

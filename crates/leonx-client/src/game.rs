@@ -954,7 +954,7 @@ impl Game {
         let msg = match text {
             "!quit" => return false,
             "!help" => {
-                println!("texte → chat | /cmd → commande | !event nom {{json}} → événement serveur | !scripts | !assets | !ping | !entities | !armes | !arme <nom> | !tirer … | !rafale … | !recharger | !foncer <m/s> | !stop | !cercle | !ui | !clic <bouton> | !saisir <champ> <texte> | !echap | !parler <s> [radio|appel] [Hz|voix] | !parler-wav <f> | !micro-simule <s> [voix|rien] [bruit] [écho] | !traitement [on|off] | !echo on|off | !bruit <niveau> | !gain on|off | !enregistrer <f> <s> | !micro on|off|liste|ptt|vad | !ptt [canal] | !perte <%> | !volume <id> <%> | !placer <x> <y> [cap] | !effets 3d|radio|murs|reverb|reflexions on|off | !mur <x1> <y1> <x2> <y2> [matière] | !piece <x1> <y1> <x2> <y2> <acoustique> | !murs [effacer] | !volradio <%> | !portee <n> | !voix | !id | !quit");
+                println!("texte → chat | /cmd → commande | !event nom {{json}} → événement serveur | !scripts | !assets | !ping | !entities | !armes | !arme <nom> | !tirer … | !rafale … | !recharger | !foncer <m/s> | !stop | !cercle | !ui | !clic <bouton> | !saisir <champ> <texte> | !echap | !parler <s> [radio|appel] [Hz|voix] | !parler-wav <f> | !micro-simule <s> [voix|rien] [bruit] [écho] | !traitement [on|off] | !echo on|off | !bruit <niveau> | !gain on|off | !enregistrer <f> <s> | !micro on|off|liste|ptt|vad | !ptt [canal] | !perte <%> | !volume <id> <%> | !placer <x> <y> [cap] | !effets 3d|radio|murs|reverb|reflexions on|off | !effets ordre 1|2 | !mur <x1> <y1> <x2> <y2> [matière] | !piece <x1> <y1> <x2> <y2> <acoustique> | !murs [effacer] | !volradio <%> | !portee <n> | !voix | !id | !quit");
                 return true;
             }
             // Outil de test : envoie une fausse position, comme un tricheur. Le
@@ -1292,18 +1292,20 @@ impl Game {
                     ["murs", v] if v == "on" || v == "off" => io.engine.effects.occlusion = v == "on",
                     ["reverb", v] if v == "on" || v == "off" => io.engine.effects.reverb = v == "on",
                     ["reflexions" | "echos", v] if v == "on" || v == "off" => io.engine.effects.reflections = v == "on",
+                    ["ordre", v] if v == "1" || v == "2" => io.engine.effects.reflection_order = if v == "1" { 1 } else { 2 },
                     _ => {
-                        println!("usage : !effets 3d|radio|murs|reverb|reflexions on|off");
+                        println!("usage : !effets 3d|radio|murs|reverb|reflexions on|off, ou !effets ordre 1|2");
                         return true;
                     }
                 }
                 println!(
-                    "[voix] voix 3D : {}, effets radio et téléphone : {}, murs : {}, réverbération : {}, premières réflexions : {}",
+                    "[voix] voix 3D : {}, effets radio et téléphone : {}, murs : {}, réverbération : {}, premières réflexions : {} (ordre {})",
                     on_off(io.engine.effects.spatial),
                     on_off(io.engine.effects.radio),
                     on_off(io.engine.effects.occlusion),
                     on_off(io.engine.effects.reverb),
-                    on_off(io.engine.effects.reflections)
+                    on_off(io.engine.effects.reflections),
+                    io.engine.effects.reflection_order
                 );
                 return true;
             }
@@ -1424,7 +1426,8 @@ impl Game {
                             .iter()
                             .map(|t| format!("{:.1} ms {:.0} dB", t.delay_ms(), 20.0 * t.gain().max(1e-6).log10()))
                             .collect();
-                        println!("    {} échos : {}", taps.len(), list.join(", "));
+                        let second = taps.iter().filter(|t| t.order >= 2).count();
+                        println!("    {} échos ({} du premier ordre, {} du second) : {}", taps.len(), taps.len() - second, second, list.join(", "));
                     }
                 }
                 drop(io);

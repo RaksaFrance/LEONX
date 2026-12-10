@@ -10,8 +10,14 @@
 //! miroir. Le chemin de l'écho est la ligne droite de ce reflet à
 //! l'auditeur : son retard (chemin en plus / vitesse du son), son volume
 //! (réflectivité × distance directe / distance du reflet) et sa direction
-//! (placée en stéréo comme la voix 3D). Six échos du premier ordre ; la
-//! traîne de la réverbération prend la suite.
+//! (placée en stéréo comme la voix 3D).
+//!
+//! Premier ordre : un rebond, six échos (une face chacun). Second ordre :
+//! deux rebonds, dix-huit de plus : sur les deux murs opposés d'un même
+//! axe (aller-retour), ou sur deux faces voisines (un coin, l'arête entre un
+//! mur et le sol). Chaque rebond prend sa part (réflectivité²) et ces échos,
+//! qui ont touché deux parois, sont plus sourds. La traîne de la
+//! réverbération prend la suite.
 //!
 //! Quand quelqu'un bouge, les échos changent de retard : on passe de
 //! l'ancien jeu d'échos au nouveau en fondu sur la trame (pas de clic).
@@ -28,6 +34,11 @@ pub const MAX_DELAY_MS: f32 = 150.0;
 const MAX_DELAY: usize = (SAMPLE_RATE as f32 * MAX_DELAY_MS / 1000.0) as usize;
 /// Distance directe minimale (évite des échos démesurés quand on se colle).
 const MIN_DIRECT: f32 = 0.5;
+/// Écho plus faible que ça (-40 dB) : ignoré (inaudible sous la voix, et
+/// moins de calcul).
+const MIN_GAIN: f32 = 0.01;
+/// Ordre maximal (rebonds par écho).
+pub const MAX_ORDER: u8 = 2;
 
 /// Un écho : retard (échantillons) et gains gauche / droite.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -35,6 +46,8 @@ pub struct Tap {
     pub delay: usize,
     pub left: f32,
     pub right: f32,
+    /// Nombre de rebonds (1 ou 2).
+    pub order: u8,
 }
 
 impl Tap {
@@ -47,33 +60,50 @@ impl Tap {
     }
 }
 
-/// Échos du premier ordre d'un orateur pour un auditeur, tous deux dans la
-/// pièce `room` (boîte), de réflectivité `reflectivity`.
-pub fn image_sources(room: &Wall, reflectivity: f32, listener: &Listener, speaker: [f32; 3]) -> Vec<Tap> {
+/// Position d'une image le long d'un axe, après `n` rebonds (n < 0 : en
+/// commençant par la face négative) dans une boîte de demi-taille `h` :
+/// x = 2·n·h + (−1)ⁿ·s.
+fn image_coord(n: i32, h: f32, s: f32) -> f32 {
+    2.0 * n as f32 * h + if n % 2 == 0 { s } else { -s }
+}
+
+/// Échos d'un orateur pour un auditeur, tous deux dans la pièce `room`
+/// (boîte), de réflectivité `reflectivity`, jusqu'à `order` rebonds (1 ou 2).
+pub fn image_sources(room: &Wall, reflectivity: f32, listener: &Listener, speaker: [f32; 3], order: u8) -> Vec<Tap> {
     let (l, s) = (room.to_local(listener.pos), room.to_local(speaker));
     let dist = |a: [f32; 3], b: [f32; 3]| ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
     let direct = dist(l, s).max(MIN_DIRECT);
     let r = reflectivity.clamp(0.0, 0.95);
-    let mut taps = Vec::with_capacity(6);
-    for axis in 0..3 {
-        for side in [-1.0f32, 1.0] {
-            let mut img = s;
-            // Reflet à travers la face (axe, côté) : x' = 2·(±h) − x.
-            img[axis] = 2.0 * side * room.half[axis] - s[axis];
-            let d = dist(l, img);
-            let delay = ((d - direct) / SPEED_OF_SOUND * SAMPLE_RATE as f32) as usize;
-            if d <= direct || delay == 0 || delay >= MAX_DELAY {
-                continue;
+    let order = order.clamp(1, MAX_ORDER) as i32;
+    let mut taps = Vec::with_capacity(24);
+    for nx in -order..=order {
+        for ny in -order..=order {
+            for nz in -order..=order {
+                let k = nx.abs() + ny.abs() + nz.abs();
+                if k == 0 || k > order {
+                    continue;
+                }
+                let img = [image_coord(nx, room.half[0], s[0]), image_coord(ny, room.half[1], s[1]), image_coord(nz, room.half[2], s[2])];
+                let d = dist(l, img);
+                let delay = ((d - direct) / SPEED_OF_SOUND * SAMPLE_RATE as f32) as usize;
+                let gain = r.powi(k) * direct / d;
+                if d <= direct || delay == 0 || delay >= MAX_DELAY || gain < MIN_GAIN {
+                    continue;
+                }
+                let (pan, front) = direction(listener, room.from_local(img));
+                let theta = FRAC_PI_4 * (1.0 + 0.8 * pan.clamp(-1.0, 1.0));
+                // Écho venu de derrière : un peu plus faible (l'oreille est tournée).
+                let back = if front < 0.0 { 1.0 + 0.25 * front } else { 1.0 };
+                taps.push(Tap {
+                    delay,
+                    left: theta.cos() * SQRT_2 * gain * back,
+                    right: theta.sin() * SQRT_2 * gain * back,
+                    order: k as u8,
+                });
             }
-            let gain = r * direct / d;
-            let (pan, front) = direction(listener, room.from_local(img));
-            let theta = FRAC_PI_4 * (1.0 + 0.8 * pan.clamp(-1.0, 1.0));
-            // Écho venu de derrière : un peu plus faible (l'oreille est tournée).
-            let back = if front < 0.0 { 1.0 + 0.25 * front } else { 1.0 };
-            taps.push(Tap { delay, left: theta.cos() * SQRT_2 * gain * back, right: theta.sin() * SQRT_2 * gain * back });
         }
     }
-    taps.sort_by_key(|t| t.delay);
+    taps.sort_by(|a, b| a.delay.cmp(&b.delay).then(a.order.cmp(&b.order)));
     taps
 }
 
@@ -84,13 +114,14 @@ pub struct Early {
     pos: usize,
     taps: Vec<Tap>,
     active: bool,
-    /// Amortissement des aigus (parois) : état du passe-bas, gauche / droite.
-    lp: [f32; 2],
+    /// Amortissement des aigus (parois) : état des passe-bas, gauche /
+    /// droite, pour les échos à un rebond puis à deux (plus sourds).
+    lp: [f32; 4],
 }
 
 impl Default for Early {
     fn default() -> Self {
-        Self { buf: vec![0.0; MAX_DELAY + crate::FRAME], pos: 0, taps: Vec::new(), active: false, lp: [0.0; 2] }
+        Self { buf: vec![0.0; MAX_DELAY + crate::FRAME], pos: 0, taps: Vec::new(), active: false, lp: [0.0; 4] }
     }
 }
 
@@ -105,7 +136,7 @@ impl Early {
         }
         if !self.active {
             self.buf.fill(0.0);
-            self.lp = [0.0; 2];
+            self.lp = [0.0; 4];
             self.active = true;
         }
         let n = self.buf.len();
@@ -114,25 +145,39 @@ impl Early {
             self.buf[(start + i) % n] = if x.is_finite() { *x } else { 0.0 };
         }
         self.pos = (start + frame.len()) % n;
-        let a = (-std::f32::consts::TAU * damping.clamp(500.0, 16_000.0) / SAMPLE_RATE as f32).exp();
+        let coef = |fc: f32| (-std::f32::consts::TAU * fc.clamp(300.0, 16_000.0) / SAMPLE_RATE as f32).exp();
+        // Deux rebonds : les aigus ont été absorbés deux fois.
+        let (a1, a2) = (coef(damping), coef(damping * 0.6));
         let len = frame.len().max(1) as f32;
+        let buf = &self.buf;
+        // (gauche, droite) des échos à un rebond, puis à deux.
         let read = |taps: &[Tap], i: usize| {
-            taps.iter().fold((0.0, 0.0), |(l, r), t| {
-                let v = self.buf[(start + i + n - t.delay) % n];
-                (l + v * t.left, r + v * t.right)
+            taps.iter().fold([0.0f32; 4], |mut acc, t| {
+                let v = buf[(start + i + n - t.delay) % n];
+                let b = if t.order >= 2 { 2 } else { 0 };
+                acc[b] += v * t.left;
+                acc[b + 1] += v * t.right;
+                acc
             })
         };
+        // Fondu de l'ancien jeu d'échos vers le nouveau, seulement s'il a changé.
+        let changed = self.taps != taps;
         for i in 0..frame.len() {
-            // Fondu de l'ancien jeu d'échos vers le nouveau.
-            let w = (i as f32 + 0.5) / len;
-            let (ol, or) = read(&self.taps, i);
-            let (nl, nr) = read(&taps, i);
-            let (l, r) = (ol * (1.0 - w) + nl * w, or * (1.0 - w) + nr * w);
-            self.lp[0] = (1.0 - a) * l + a * self.lp[0];
-            self.lp[1] = (1.0 - a) * r + a * self.lp[1];
+            let mut x = read(&taps, i);
+            if changed {
+                let w = (i as f32 + 0.5) / len;
+                let old = read(&self.taps, i);
+                for (x, o) in x.iter_mut().zip(old) {
+                    *x = o * (1.0 - w) + *x * w;
+                }
+            }
+            for c in 0..4 {
+                let a = if c < 2 { a1 } else { a2 };
+                self.lp[c] = (1.0 - a) * x[c] + a * self.lp[c];
+            }
             if let Some(o) = out.get_mut(2 * i..2 * i + 2) {
-                o[0] += self.lp[0];
-                o[1] += self.lp[1];
+                o[0] += self.lp[0] + self.lp[2];
+                o[1] += self.lp[1] + self.lp[3];
             }
         }
         if taps.is_empty() {
@@ -162,7 +207,7 @@ mod tests {
     #[test]
     fn image_source_geometry() {
         let l = Listener { pos: [0.0, 0.0, 1.0], heading: 0.0 };
-        let taps = image_sources(&room(0.0), 0.8, &l, [2.0, 0.0, 1.0]);
+        let taps = image_sources(&room(0.0), 0.8, &l, [2.0, 0.0, 1.0], 1);
         assert_eq!(taps.len(), 6);
         // Face +x (x = 5) : reflet en x = 8, chemin 8 m contre 2 m direct.
         let ms = (8.0 - 2.0) / SPEED_OF_SOUND * 1000.0;
@@ -179,20 +224,93 @@ mod tests {
             [c * p[0] - s * p[1], s * p[0] + c * p[1], p[2]]
         };
         let lr = Listener { pos: rot(l.pos), heading: 40.0 };
-        let taps_r = image_sources(&room(40.0), 0.8, &lr, rot([2.0, 0.0, 1.0]));
+        let taps_r = image_sources(&room(40.0), 0.8, &lr, rot([2.0, 0.0, 1.0]), 1);
         let d: Vec<usize> = taps.iter().map(|t| t.delay).collect();
         let dr: Vec<usize> = taps_r.iter().map(|t| t.delay).collect();
         assert_eq!(d, dr);
         // Pièce immense : les échos trop tardifs sont laissés à la traîne.
         let hall = Wall::new([0.0, 0.0, 1.0], [400.0, 400.0, 4.0], 0.0, Material::Glass).unwrap();
-        assert_eq!(image_sources(&hall, 0.8, &l, [2.0, 0.0, 1.0]).len(), 2);
+        assert_eq!(image_sources(&hall, 0.8, &l, [2.0, 0.0, 1.0], 2).len(), 4);
+    }
+
+    /// Second ordre : 18 échos de plus (24 en tout), là où la géométrie les
+    /// met : un coin (deux murs voisins) et un aller-retour entre deux murs
+    /// opposés, avec réflectivité² ; même chose dans une pièce tournée.
+    /// Avec un bruit blanc (sans corrélation entre les échos), l'énergie
+    /// rendue suit la somme des gains au carré : le second ordre l'augmente.
+    #[test]
+    fn second_order_adds_energy() {
+        let room = Wall::new([0.0, 0.0, 1.5], [4.0, 3.0, 3.0], 0.0, Material::Glass).unwrap();
+        let l = Listener { pos: [0.0, 0.0, 1.0], heading: 0.0 };
+        let energy = |order: u8| {
+            let taps = image_sources(&room, 0.85, &l, [1.0, 0.5, 1.0], order);
+            let predicted: f32 = taps.iter().map(|t| t.left * t.left).sum();
+            let mut e = Early::default();
+            let mut seed = 7u32;
+            let (mut out, mut inp) = (0.0f64, 0.0f64);
+            for f in 0..200 {
+                let input: Vec<f32> = (0..FRAME)
+                    .map(|_| {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 17;
+                        seed ^= seed << 5;
+                        seed as f32 / u32::MAX as f32 * 2.0 - 1.0
+                    })
+                    .collect();
+                let mut o = vec![0.0f32; FRAME * 2];
+                e.process(&input, taps.clone(), 16_000.0, &mut o);
+                if f > 20 {
+                    out += o.iter().step_by(2).map(|v| (*v as f64).powi(2)).sum::<f64>();
+                    inp += input.iter().map(|v| (*v as f64).powi(2)).sum::<f64>();
+                }
+            }
+            (predicted, (out / inp) as f32)
+        };
+        let (p1, m1) = energy(1);
+        let (p2, m2) = energy(2);
+        assert!(p2 > p1 * 2.0, "{p1} {p2}");
+        // Le filtre d'amortissement mange un peu des aigus : 70 à 100 % du prévu.
+        assert!(m1 > p1 * 0.7 && m1 < p1 * 1.05, "ordre 1 : {m1} / {p1}");
+        assert!(m2 > p2 * 0.7 && m2 < p2 * 1.05, "ordre 2 : {m2} / {p2}");
+    }
+
+    #[test]
+    fn second_order_images() {
+        let l = Listener { pos: [0.0, 0.0, 1.0], heading: 0.0 };
+        let first = image_sources(&room(0.0), 0.8, &l, [2.0, 0.0, 1.0], 1);
+        let both = image_sources(&room(0.0), 0.8, &l, [2.0, 0.0, 1.0], 2);
+        assert_eq!(both.len(), 24, "{both:?}");
+        assert_eq!(both.iter().filter(|t| t.order == 1).count(), 6);
+        // Les échos à un rebond n'ont pas changé.
+        let f: Vec<(usize, u8)> = both.iter().filter(|t| t.order == 1).map(|t| (t.delay, t.order)).collect();
+        assert_eq!(f, first.iter().map(|t| (t.delay, t.order)).collect::<Vec<_>>());
+        let find = |d: f32| {
+            let ms = (d - 2.0) / SPEED_OF_SOUND * 1000.0;
+            both.iter().filter(|t| t.order == 2).find(|t| (t.delay_ms() - ms).abs() < 0.05).copied()
+        };
+        // Coin (+x, +y) : reflet en (8, 6), à 10 m.
+        let corner = find(10.0).expect("écho du coin");
+        assert!((corner.gain() - 0.64 * 2.0 / 10.0).abs() < 0.02, "coin : {}", corner.gain());
+        // Aller-retour sur l'axe x (+x puis −x) : reflet en x = −20 + 2 = −18.
+        let back_forth = find(18.0).expect("aller-retour");
+        assert!((back_forth.gain() - 0.64 * 2.0 / 18.0).abs() < 0.02);
+        assert!(back_forth.left > back_forth.right, "vient de l'ouest");
+        // Rotation : mêmes retards.
+        let rot = |p: [f32; 3]| {
+            let (s, c) = 25f32.to_radians().sin_cos();
+            [c * p[0] - s * p[1], s * p[0] + c * p[1], p[2]]
+        };
+        let r = image_sources(&room(25.0), 0.8, &Listener { pos: rot(l.pos), heading: 25.0 }, rot([2.0, 0.0, 1.0]), 2);
+        assert_eq!(r.iter().map(|t| t.delay).collect::<Vec<_>>(), both.iter().map(|t| t.delay).collect::<Vec<_>>());
+        // Parois molles : les échos trop faibles (< -40 dB) sont ignorés.
+        assert!(image_sources(&room(0.0), 0.05, &l, [2.0, 0.0, 1.0], 2).len() < 6);
     }
 
     /// Une impulsion ressort aux bons retards, avec les bons gains.
     #[test]
     fn impulse_comes_back_at_each_tap() {
         let mut e = Early::default();
-        let taps = vec![Tap { delay: 300, left: 0.5, right: 0.0 }, Tap { delay: 1500, left: 0.0, right: 0.25 }];
+        let taps = vec![Tap { delay: 300, left: 0.5, right: 0.0, order: 1 }, Tap { delay: 1500, left: 0.0, right: 0.25, order: 1 }];
         let mut out = Vec::new();
         for f in 0..4 {
             let mut input = vec![0.0f32; FRAME];
@@ -223,7 +341,7 @@ mod tests {
             let input = crate::tone(&mut phase, 300.0, 0.5, FRAME);
             let delay = if f % 2 == 0 { 400 } else { 1300 };
             let mut o = vec![0.0f32; FRAME * 2];
-            e.process(&input, vec![Tap { delay, left: 0.5, right: 0.5 }], 16_000.0, &mut o);
+            e.process(&input, vec![Tap { delay, left: 0.5, right: 0.5, order: 1 }], 16_000.0, &mut o);
             for s in o.iter().step_by(2) {
                 if f > 1 {
                     worst = worst.max((s - last).abs());

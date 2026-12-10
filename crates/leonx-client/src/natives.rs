@@ -393,6 +393,7 @@ impl Natives for ClientNatives {
                     "walls": io.engine.world.len(),
                     "reverb": io.engine.effects.reverb,
                     "reflections": io.engine.effects.reflections,
+                    "reflection_order": io.engine.effects.reflection_order,
                     "rooms": io.engine.world.room_count(),
                 }))
             }
@@ -434,8 +435,14 @@ impl Natives for ClientNatives {
                     occlusion: Option<bool>,
                     reverb: Option<bool>,
                     reflections: Option<bool>,
+                    reflection_order: Option<u8>,
                 }
-                let A { spatial, radio, occlusion, reverb, reflections } = args(a)?;
+                let A { spatial, radio, occlusion, reverb, reflections, reflection_order } = args(a)?;
+                if let Some(o) = reflection_order {
+                    if !(1..=leonx_voice::early::MAX_ORDER).contains(&o) {
+                        return Err(format!("ordre des réflexions : 1 à {}", leonx_voice::early::MAX_ORDER));
+                    }
+                }
                 let mut io = s.audio.lock().unwrap();
                 if let Some(v) = spatial {
                     io.engine.effects.spatial = v;
@@ -451,6 +458,9 @@ impl Natives for ClientNatives {
                 }
                 if let Some(v) = reflections {
                     io.engine.effects.reflections = v;
+                }
+                if let Some(v) = reflection_order {
+                    io.engine.effects.reflection_order = v;
                 }
                 Ok(Value::Null)
             }

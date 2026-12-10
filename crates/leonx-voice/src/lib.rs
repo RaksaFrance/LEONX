@@ -115,11 +115,13 @@ pub struct Effects {
     pub reverb: bool,
     /// Premières réflexions (échos des parois quand on est dans la même pièce).
     pub reflections: bool,
+    /// Rebonds par écho : 1 (6 échos) ou 2 (24 échos, par défaut).
+    pub reflection_order: u8,
 }
 
 impl Default for Effects {
     fn default() -> Self {
-        Self { spatial: true, radio: true, occlusion: true, reverb: true, reflections: true }
+        Self { spatial: true, radio: true, occlusion: true, reverb: true, reflections: true, reflection_order: 2 }
     }
 }
 
@@ -359,7 +361,7 @@ impl Engine {
                     // les murs entre nous les rendent inaudibles).
                     let same_room = sroom.filter(|r| lroom == Some(*r)).and_then(|r| world.room(r));
                     let taps = match (fx.reflections, &listener, same_room, self.positions.get(id)) {
-                        (true, Some(l), Some(room), Some(pos)) => early::image_sources(&room.area, room.acoustics.reflectivity, l, *pos),
+                        (true, Some(l), Some(room), Some(pos)) => early::image_sources(&room.area, room.acoustics.reflectivity, l, *pos, fx.reflection_order),
                         _ => Vec::new(),
                     };
                     let damping = same_room.map_or(16_000.0, |r| r.acoustics.damping);
@@ -991,9 +993,9 @@ mod tests {
         assert!((db(in_voice, out_voice)).abs() < 6.0);
     }
 
-    /// Premières réflexions : dans la même salle de bain, six échos (le
-    /// premier après quelques ms) s'ajoutent à la voix ; réglage coupé ou
-    /// pièces différentes : aucun.
+    /// Premières réflexions : dans la même salle de bain, six échos à un
+    /// rebond (le premier après quelques ms), 24 avec le second ordre ;
+    /// réglage coupé ou pièces différentes : aucun.
     #[test]
     fn early_reflections_in_the_same_room() {
         let mut voice = Speech::new(9);
@@ -1002,10 +1004,11 @@ mod tests {
             a.forced = true;
             a.capture_clean(&voice.take(FRAME * 40))
         };
-        let run = |speaker: [f32; 3], reflections: bool| {
+        let run = |speaker: [f32; 3], reflections: bool, order: u8| {
             let mut b = Engine::new();
             b.effects.reverb = false; // les échos seuls
             b.effects.reflections = reflections;
+            b.effects.reflection_order = order;
             b.listener = Some(Listener { pos: [0.0, 0.0, 1.0], heading: 0.0 });
             b.set_position(5, speaker);
             b.world.add_room("r", Room::new([0.0, 0.0, 1.5], [4.0, 3.0, 3.0], 0.0, Acoustics::preset("salle_de_bain").unwrap()).unwrap()).unwrap();
@@ -1023,9 +1026,12 @@ mod tests {
             }
             (out, taps)
         };
-        let (with, taps) = run([1.0, 0.5, 1.0], true);
-        let (without, none) = run([1.0, 0.5, 1.0], false);
+        let (with, taps) = run([1.0, 0.5, 1.0], true, 1);
+        let (without, none) = run([1.0, 0.5, 1.0], false, 2);
+        let (with2, taps2) = run([1.0, 0.5, 1.0], true, 2);
         assert_eq!(taps.len(), 6, "{taps:?}");
+        assert_eq!(taps2.len(), 24);
+        assert_eq!(taps2.iter().filter(|t| t.order == 2).count(), 18);
         assert!(none.is_empty());
         assert!(taps[0].delay_ms() > 1.0 && taps[0].delay_ms() < 15.0, "premier écho {} ms", taps[0].delay_ms());
         // Les échos seuls (avec − sans, le reste est identique) : quelques dB
@@ -1035,8 +1041,19 @@ mod tests {
         let echoes: Vec<f32> = with.iter().zip(&without).map(|(a, b)| a - b).collect();
         let db = 20.0 * (vad::rms(&echoes) / vad::rms(&without)).log10();
         assert!(db > -10.0 && db < 0.0, "échos à {db:.1} dB de la voix");
+        // Le second ordre change le signal réfléchi, sans l'emballer. Son
+        // énergie avec une voix n'est pas forcément plus forte : 24 copies
+        // corrélées d'un signal grave se renforcent ou s'annulent selon leurs
+        // retards (la somme des gains au carré est vérifiée au bruit blanc
+        // dans early).
+        let echoes2: Vec<f32> = with2.iter().zip(&without).map(|(a, b)| a - b).collect();
+        let db2 = 20.0 * (vad::rms(&echoes2) / vad::rms(&without)).log10();
+        assert!(db2 > -12.0 && db2 < 3.0, "second ordre : {db2:.1} dB");
+        let diff: Vec<f32> = echoes2.iter().zip(&echoes).map(|(a, b)| a - b).collect();
+        let changed = 20.0 * (vad::rms(&diff) / vad::rms(&echoes)).log10();
+        assert!(changed > -10.0, "le second ordre ne change rien : {changed:.1} dB");
         // Orateur dehors (hors de la salle de bain) : aucun écho.
-        let (_, outside) = run([10.0, 0.0, 1.0], true);
+        let (_, outside) = run([10.0, 0.0, 1.0], true, 2);
         assert!(outside.is_empty());
     }
 

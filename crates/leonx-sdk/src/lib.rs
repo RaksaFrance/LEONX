@@ -1609,6 +1609,10 @@ pub mod voice {
         /// Premières réflexions (échos des parois, réglage du joueur).
         #[serde(default)]
         pub reflections: bool,
+        /// Ordre des réflexions : 1 (6 échos, une paroi) ou 2 (jusqu'à 24,
+        /// coins et allers-retours compris).
+        #[serde(default)]
+        pub reflection_order: u8,
     }
 
     /// Client : une pièce qui résonne (zone de réverbération). Elle ne
@@ -1653,6 +1657,12 @@ pub mod voice {
     /// joueur, activées par défaut).
     pub fn set_reflections_enabled(on: bool) {
         report(call::<Value>("SetVoiceEffects", json!({ "reflections": on })));
+    }
+
+    /// Client : ordre des réflexions, 1 (une paroi, 6 échos) ou 2 (deux
+    /// parois, jusqu'à 24 échos, par défaut). L'ordre 1 coûte moins cher.
+    pub fn set_reflection_order(order: u8) {
+        report(call::<Value>("SetVoiceEffects", json!({ "reflection_order": order })));
     }
 
     /// Client : réverbération des pièces (réglage du joueur, activée par défaut).
