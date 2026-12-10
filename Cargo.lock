@@ -2486,6 +2486,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "leonx-pnj"
+version = "0.1.0"
+dependencies = [
+ "leonx-sdk",
+]
+
+[[package]]
 name = "leonx-protocol"
 version = "0.1.0"
 dependencies = [

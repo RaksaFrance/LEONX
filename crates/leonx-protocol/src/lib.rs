@@ -11,13 +11,14 @@
 //! deux versions différentes puissent au moins se dire qu'elles le sont.
 
 pub mod auth;
+pub mod ped;
 
 use serde::{Deserialize, Serialize};
 use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Incrémenté à chaque changement incompatible du protocole.
-pub const PROTOCOL_VERSION: u32 = 7;
+pub const PROTOCOL_VERSION: u32 = 8;
 /// Port de jeu par défaut. Le port HTTP (infos du serveur) est `port + 1`.
 pub const DEFAULT_PORT: u16 = 30120;
 /// Taille maximale d'une trame envoyée par le serveur.
@@ -29,6 +30,8 @@ pub const MAX_CLIENT_FRAME_LEN: usize = 64 * 1024;
 pub type PlayerId = u32;
 /// Identifiant réseau d'une entité (véhicule, objet, PNJ), attribué par le serveur.
 pub type EntityId = u32;
+/// Positions d'entités par message `EntityPositions` (tient dans un datagramme).
+pub const MAX_ENTITY_POSITIONS: usize = 40;
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Default)]
 pub struct Vec3 {
@@ -63,8 +66,9 @@ pub enum ClientMsg {
     Ping { t: u64 },
     /// Réponse au défi `ServerMsg::Challenge` (voir [`auth`]).
     Auth { public_key: [u8; 32], signature: Vec<u8>, password: Option<String> },
-    /// Position d'une entité dont ce client est propriétaire réseau (refusée sinon).
-    EntityPosition { id: EntityId, pos: Vec3, heading: f32 },
+    /// Positions des entités dont ce client est propriétaire réseau (refusées
+    /// sinon) : toutes en un message, [`MAX_ENTITY_POSITIONS`] au plus.
+    EntityPositions { list: Vec<EntityPos> },
     /// Demande à monter dans un véhicule (le serveur vérifie distance, verrou, place).
     EnterVehicle { id: EntityId, seat: u8 },
     LeaveVehicle,
@@ -106,6 +110,8 @@ pub enum ServerMsg {
     Seat { vehicle: EntityId, seat: u8, player: Option<PlayerId> },
     /// Valeur d'un state bag modifiée (`None` : clé supprimée). Valeur en JSON.
     StateBag { bag: Bag, key: String, value: Option<String> },
+    /// Santé ou tâche d'un PNJ modifiée.
+    PedUpdate { id: EntityId, ped: ped::PedInfo },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -143,6 +149,8 @@ pub struct EntityInfo {
     pub seats: Vec<Option<PlayerId>>,
     /// State bag de l'entité : clé → valeur JSON.
     pub state: Vec<(String, String)>,
+    /// PNJ seulement : santé et tâche.
+    pub ped: Option<ped::PedInfo>,
 }
 
 /// Propriétaire d'un state bag (données répliquées par le serveur, à la

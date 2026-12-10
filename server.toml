@@ -10,7 +10,7 @@ cull_distance = 500.0 # mètres : au-delà, les joueurs ne sont pas synchronisé
 resources_dir = "dist/resources"
 # Équivalent de `ensure` dans FiveM. Les dépendances (par exemple le
 # framework leonx-core) sont démarrées automatiquement avant.
-resources = ["leonx-core", "leonx-shop", "leonx-admin", "leonx-vehicles", "basic-commands"]
+resources = ["leonx-core", "leonx-shop", "leonx-admin", "leonx-vehicles", "leonx-pnj", "basic-commands"]
 
 # --- Accès ---
 # Chaque joueur a un identifiant `license:…` lié à une clé créée sur son PC
@@ -52,6 +52,8 @@ max_per_resource = 1024   # par resource (anti boucle de création)
 models = []               # modèles autorisés ; vide = tous les noms valides
 max_vehicle_speed = 120.0 # m/s : au-delà, le véhicule est replacé
 enter_distance = 10.0     # mètres : distance max pour monter dans un véhicule
+max_peds = 512            # PNJ au maximum (ils coûtent plus cher à simuler)
+max_ped_speed = 12.0      # m/s : un PNJ plus rapide est replacé
 
 # --- Streaming d'assets (dossier stream/ des resources) ---
 [streaming]
@@ -83,7 +85,7 @@ inherits = ["moderator"]
 allow = ["command", "leonx"]    # toutes les commandes, toutes les permissions leonx.*
 
 [permissions.groups.vip]          # exemple : faire apparaître des véhicules
-allow = ["command.car"]
+allow = ["command.car", "command.pnj"]
 
 [permissions.players]
 # "license:0123456789abcdef0123456789abcdef01234567" = ["admin"]

@@ -4,6 +4,7 @@
 //! les mêmes natives, branchées sur le moteur du jeu.
 
 use leonx_protocol::{Bag, ClientMsg, EntityId, EntityInfo, EntityKind, PlayerId, StreamAsset, Vec3};
+use leonx_protocol::ped::{PedInfo, TaskJson};
 use leonx_script_host::Natives;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
@@ -30,6 +31,8 @@ pub struct ClientEntity {
     pub owner: Option<PlayerId>,
     pub seats: Vec<Option<PlayerId>>,
     pub state: BTreeMap<String, String>,
+    /// PNJ seulement : santé et tâche.
+    pub ped: Option<PedInfo>,
 }
 
 impl ClientEntity {
@@ -42,12 +45,14 @@ impl ClientEntity {
             owner: e.owner,
             seats: e.seats,
             state: e.state.into_iter().collect(),
+            ped: e.ped,
         }
     }
 
     pub fn to_json(&self, id: EntityId) -> Value {
         json!({ "id": id, "kind": self.kind, "model": self.model, "pos": self.pos, "heading": self.heading,
-                "owner": self.owner, "seats": self.seats })
+                "owner": self.owner, "seats": self.seats,
+                "ped": self.ped.as_ref().map(|p| json!({ "health": p.health, "max_health": p.max_health, "dead": p.is_dead(), "task": TaskJson::from(&p.task) })) })
     }
 }
 

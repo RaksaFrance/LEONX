@@ -366,6 +366,14 @@ impl Server {
                 for (id, owner) in w.entities.choose_owners(&positions, cull) {
                     w.send_to_knowers(id, ServerMsg::EntityOwner { id, owner });
                 }
+                // PNJ sans joueur à portée : le serveur les fait avancer.
+                let dt = OWNER_EVERY_TICKS as f32 / self.config.tick_rate as f32;
+                let w2 = &mut *w;
+                let players = &w2.players;
+                let arrived = w2.entities.simulate_orphans(dt, |p| players.get(&p).map(|pl| pl.pos));
+                for id in arrived {
+                    w.ped_task_done(id);
+                }
             }
 
             let visible = grid::visible_sets(&states, cull);
@@ -501,7 +509,12 @@ impl Server {
             ClientMsg::Hello { .. } | ClientMsg::Auth { .. } => {} // seulement pendant la connexion
             ClientMsg::Ping { t } => self.world().send(id, ServerMsg::Pong { t }),
             ClientMsg::Position { pos, heading } => self.on_position(id, pos, heading),
-            ClientMsg::EntityPosition { id: entity, pos, heading } => self.on_entity_position(id, entity, pos, heading),
+            ClientMsg::EntityPositions { list } => {
+                // Au-delà de la limite, le reste est ignoré (message forgé).
+                for e in list.into_iter().take(leonx_protocol::MAX_ENTITY_POSITIONS) {
+                    self.on_entity_position(id, e.id, e.pos, e.heading);
+                }
+            }
             ClientMsg::EnterVehicle { id: vehicle, seat } => {
                 let mut w = self.world();
                 if let Err(e) = w.seat(id, vehicle, seat, true) {
@@ -583,14 +596,19 @@ impl Server {
     fn on_entity_position(&mut self, from: PlayerId, id: EntityId, pos: leonx_protocol::Vec3, heading: f32) {
         let max_speed = self.config.max_speed;
         let cfg = self.config.entities.clone();
-        let mut w = self.world();
-        match w.entities.client_move(&cfg, max_speed, from, id, pos, heading) {
-            Ok(()) => {
+        let mut guard = self.world();
+        let w = &mut *guard;
+        let players = &w.players;
+        match w.entities.client_move(&cfg, max_speed, from, id, pos, heading, |p| players.get(&p).map(|pl| pl.pos)) {
+            Ok(arrived) => {
                 let occupants: Vec<PlayerId> = w.entities.get(id).map(|e| e.occupants().collect()).unwrap_or_default();
                 w.move_occupants(&occupants, pos);
+                if arrived {
+                    w.ped_task_done(id);
+                }
             }
             Err(entities::MoveError::Ignored) => {}
-            Err(entities::MoveError::TooFast { back, heading }) => {
+            Err(entities::MoveError::Refused { back, heading }) => {
                 tracing::warn!("#{from} : déplacement impossible de l'entité #{id}, position corrigée");
                 w.send(from, ServerMsg::EntityTeleport { id, pos: back, heading });
             }
@@ -625,6 +643,9 @@ impl Server {
             let mut w = self.world();
             w.unseat(id);
             w.entities.forget_owner(id);
+            for ped in w.entities.stop_following(id) {
+                w.ped_changed(ped);
+            }
             let removed = w.players.remove(&id);
             if let Some(p) = &removed {
                 if kicked {

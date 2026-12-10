@@ -325,7 +325,7 @@ pub fn describe(e: &ConnectionError) -> String {
 
 /// Messages client envoyés en datagramme (non fiables, remplacés au tick suivant).
 pub fn client_unreliable(msg: &ClientMsg) -> bool {
-    matches!(msg, ClientMsg::Position { .. } | ClientMsg::EntityPosition { .. })
+    matches!(msg, ClientMsg::Position { .. } | ClientMsg::EntityPositions { .. })
 }
 
 /// Messages serveur envoyés en datagramme.

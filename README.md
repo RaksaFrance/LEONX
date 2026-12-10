@@ -31,6 +31,8 @@ serveur, launcher, client et scripts.
   conducteur, sinon le joueur le plus proche simule l'entité), places validées par le
   serveur, verrouillage, et *state bags* répliqués (équivalent de `Entity(x).state` et
   `GlobalState`). `leonx-vehicles` en donne un exemple complet.
+- **PNJ synchronisés** : tâches (promenade, aller à, suivre), simulés par le joueur le plus
+  proche ou par le serveur, positions contrôlées selon la tâche, santé décidée par le serveur.
 - **Streaming d'assets** : dossier `stream/` des resources, vérifié par le serveur,
   téléchargé en arrière-plan par les joueurs avec reprise et cache vérifié.
 - **Base de données** SQLite intégrée (`db::execute`, `db::query`), avec délai maximal par requête.
@@ -320,6 +322,45 @@ Natives serveur : `CreateEntity`, `DeleteEntity`, `GetEntity`, `GetEntities`,
 `TaskLeaveVehicle`, `GetVehiclePedIsIn`. Côté client : `GetEntities`,
 `GetEntity`, `GetState`, `EnterVehicle`, `LeaveVehicle`, `GetLocalVehicle`.
 
+### PNJ
+
+Un PNJ est une entité de type `ped`, créée par le serveur comme les véhicules.
+Le serveur lui donne une **tâche** et décide de sa **santé** ; le joueur le plus
+proche le fait bouger.
+
+```rust
+let vendeur = entities::create_ped("s_m_m_shopkeeper", comptoir, 180.0)?; // immobile
+let passant = entities::create_ped("a_m_y_hipster", pos, 0.0)?;
+passant.set_task(&PedTask::Wander { center: None, radius: 40.0, speed: None })?;
+chien.set_task(&PedTask::FollowPlayer { player: p.0, distance: Some(2.0), speed: None })?;
+taxi.set_task(&PedTask::GoTo { target, speed: Some(4.0) })?; // → événement `pedTaskDone`
+cible.set_health(0)?;                                          // → événement `pedDied`
+```
+
+- **Tâches** : `Idle` (reste sur place), `GoTo`, `Wander` (promenade dans un
+  disque), `FollowPlayer`. Elles sont répliquées aux joueurs proches
+  (événement client `pedUpdated`).
+- **Simulation** : le joueur propriétaire exécute la tâche et envoie les
+  positions. Quand personne n'est à portée, **le serveur la simule lui-même**
+  (deux fois par seconde) : un passant continue sa promenade et un PNJ envoyé
+  quelque part y arrive, même sans joueur à côté. Sur FiveM, un PNJ sans
+  propriétaire se fige ou disparaît.
+- **Anti-triche** : chaque position est comparée à la tâche. Un vendeur (`Idle`)
+  ne quitte pas son comptoir, un passant reste dans sa zone, un PNJ en route ne
+  s'éloigne pas de sa destination, un PNJ mort ne bouge plus. Une position
+  impossible est refusée et le PNJ est replacé, même si elle vient de son
+  propriétaire. La vitesse est bornée (`max_ped_speed`).
+- **Santé et mort** décidées par le serveur seulement (`SetPedHealth`).
+- **Quota** : `max_peds` (512 par défaut), en plus des quotas d'entités.
+- Les positions de toutes les entités qu'un joueur simule partent en un seul
+  message par tick : 20 PNJ ne déclenchent pas l'anti-flood.
+
+`leonx-pnj` en donne un exemple : un vendeur, quatre passants et `/pnj`, un PNJ
+de compagnie (`/pnj stop | suivre | promener | aller <x> <y> | tuer | info`).
+
+Natives serveur : `SetPedTask`, `SetPedHealth` (et `GetEntity`, qui renvoie
+santé et tâche).
+
 ### Streaming d'assets (dossier `stream/`)
 
 Comme sur FiveM, une resource peut fournir des fichiers au jeu : modèles,
@@ -391,8 +432,8 @@ donc rien faire sur le PC du joueur en dehors des natives client :
 
 Événements client : `playerJoined`, `playerLeft`, `chatMessage` (annulable : masque
 le message), `teleported`, `tick`, `onResourceStart/Stop`, `entityStreamIn/Out`,
-`entityOwnerChanged`, `enteredVehicle`, `leftVehicle`, `stateBagChanged`, `assetReady`,
-`assetsReady`.
+`entityOwnerChanged`, `enteredVehicle`, `leftVehicle`, `stateBagChanged`, `pedUpdated`,
+`assetReady`, `assetsReady`.
 
 Dans le client de test, ces natives agissent sur un joueur simulé. Le futur client
 GTA VI les branchera sur le vrai personnage.
@@ -415,6 +456,7 @@ resources/
   leonx-shop          exemple de resource dépendant de leonx-core
   leonx-admin         modération en jeu : kick, ban, goto, bring, annonce
   leonx-vehicles      véhicules : /car, /dv, /lock, /entrer, /sortir, plaques, stream/
+  leonx-pnj           PNJ : vendeur, passants, PNJ de compagnie (/pnj)
 docs/
   stabilite.md        causes de crash FiveM et protections LEONX
 ```
@@ -435,7 +477,7 @@ docs/
 | `server_key` | `leonx-server.key` | certificat et clé du serveur (créés au premier lancement, à garder) |
 | `[rate_limit]` | voir fichier | débit des messages, événements et chat ; taille max d'un événement |
 | `[permissions]` | voir fichier | groupes, héritage, membres (voir plus haut) |
-| `[entities]` | voir fichier | quotas, modèles autorisés, vitesse max des véhicules, distance pour monter |
+| `[entities]` | voir fichier | quotas, modèles autorisés, vitesse max des véhicules et des PNJ, nombre de PNJ, distance pour monter |
 | `[streaming]` | voir fichier | tailles max des fichiers streamés, extensions, téléchargements simultanés |
 
 Le moteur de scripts est générique : le serveur lui fournit ses *natives*
@@ -456,6 +498,7 @@ Le futur client dans le jeu réutilisera le même moteur avec les natives de GTA
 - [ ] Comptes LEONX centralisés (aujourd'hui : une clé par PC, voir limites)
 - [x] Entités et véhicules, propriété réseau, state bags
 - [x] Streaming d'assets (dossier `stream/`, téléchargement vérifié avec reprise, cache)
+- [x] PNJ : tâches répliquées, simulation par le joueur proche ou le serveur, santé et mort
 - [ ] Client dans le jeu, quand une version PC de GTA VI existera
 
 ## Licence

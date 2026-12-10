@@ -6,7 +6,10 @@ use crate::natives::AssetEntry;
 use crate::{connect, resources, Session};
 use leonx_protocol::auth::Identity;
 use crate::natives::ClientEntity;
-use leonx_protocol::{Bag, ClientMsg, ClientResource, ServerMsg, StreamAsset, Vec3};
+use leonx_protocol::ped::{self, Brain, PedTask, TaskJson};
+use leonx_protocol::{
+    Bag, ClientMsg, ClientResource, EntityId, EntityPos, ServerMsg, StreamAsset, Vec3, MAX_ENTITY_POSITIONS,
+};
 use leonx_script_host::{CompiledModule, Limits, Manifest, ScriptHost};
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -56,6 +59,8 @@ struct Game {
     downloader: Option<Downloader>,
     /// Téléchargement d'assets en cours.
     download: Option<DownloadStats>,
+    /// Simulation des PNJ dont ce client est propriétaire.
+    brains: HashMap<EntityId, Brain>,
 }
 
 /// Avancement des téléchargements d'assets.
@@ -111,6 +116,7 @@ pub async fn run(server: &str, name: &str, identity: &Identity, password: Option
         asset_tx,
         downloader: None,
         download: None,
+        brains: HashMap::new(),
     };
 
     let mut lines = spawn_stdin();
@@ -167,6 +173,8 @@ impl Game {
             s.pos = Vec3::new(c.x + off.x, c.y + off.y, c.z);
             s.heading = (t.to_degrees() + 90.0) % 360.0;
             let (pos, heading) = (s.pos, s.heading);
+            // Positions des entités que ce client simule, envoyées en un message.
+            let mut owned: Vec<EntityPos> = Vec::new();
             match s.vehicle {
                 // Au volant : le client simule le véhicule et en envoie la position.
                 Some((vehicle, 0)) => {
@@ -174,7 +182,7 @@ impl Game {
                         e.pos = pos;
                         e.heading = heading;
                     }
-                    let _ = s.out.send(ClientMsg::EntityPosition { id: vehicle, pos, heading });
+                    owned.push(EntityPos { id: vehicle, pos, heading });
                 }
                 // Passager : on est là où est le véhicule.
                 Some((vehicle, _)) => {
@@ -185,6 +193,39 @@ impl Game {
                 None => {
                     let _ = s.out.send(ClientMsg::Position { pos, heading });
                 }
+            }
+
+            // PNJ dont ce client est propriétaire : il exécute leur tâche (le
+            // serveur vérifie que les positions restent compatibles avec elle).
+            let local = s.local_id;
+            let me = s.pos;
+            let dt = TICK.as_secs_f32();
+            let simulated: Vec<(EntityId, PedTask)> = s
+                .entities
+                .iter()
+                .filter(|(_, e)| e.owner == Some(local))
+                .filter_map(|(id, e)| e.ped.as_ref().filter(|p| !p.is_dead()).map(|p| (*id, p.task.clone())))
+                .filter(|(_, task)| *task != PedTask::Idle)
+                .collect();
+            for (id, task) in simulated {
+                let follow = match task {
+                    PedTask::FollowPlayer { player, .. } if player == local => Some(me),
+                    PedTask::FollowPlayer { player, .. } => {
+                        s.players.get(&player).filter(|p| p.visible).map(|p| p.pos)
+                    }
+                    _ => None,
+                };
+                let brain = self.brains.entry(id).or_insert_with(|| Brain::new(id as u64));
+                let Some(e) = s.entities.get_mut(&id) else { continue };
+                let (pos, heading) = ped::step(&task, brain, e.pos, e.heading, dt, follow);
+                if pos != e.pos || heading != e.heading {
+                    e.pos = pos;
+                    e.heading = heading;
+                    owned.push(EntityPos { id, pos, heading });
+                }
+            }
+            for chunk in owned.chunks(MAX_ENTITY_POSITIONS) {
+                let _ = s.out.send(ClientMsg::EntityPositions { list: chunk.to_vec() });
             }
         }
         let now_ms = self.start.elapsed().as_millis() as u64;
@@ -263,10 +304,12 @@ impl Game {
                 self.scripts.trigger("entityStreamIn", &data);
             }
             ServerMsg::EntityRemoved { id } => {
+                self.brains.remove(&id);
                 self.state.lock().unwrap().entities.remove(&id);
                 self.scripts.trigger("entityStreamOut", &json!({ "id": id }));
             }
             ServerMsg::EntityOwner { id, owner } => {
+                self.brains.remove(&id);
                 let mut s = self.state.lock().unwrap();
                 let local = s.local_id;
                 if let Some(e) = s.entities.get_mut(&id) {
@@ -290,6 +333,15 @@ impl Game {
                 }
             }
             ServerMsg::Seat { vehicle, seat, player } => self.on_seat(vehicle, seat, player),
+            ServerMsg::PedUpdate { id, ped } => {
+                // Nouvelle tâche : la simulation repart de zéro.
+                self.brains.remove(&id);
+                let data = json!({ "id": id, "health": ped.health, "dead": ped.is_dead(), "task": TaskJson::from(&ped.task) });
+                if let Some(e) = self.state.lock().unwrap().entities.get_mut(&id) {
+                    e.ped = Some(ped);
+                }
+                self.scripts.trigger("pedUpdated", &data);
+            }
             ServerMsg::StateBag { bag, key, value } => {
                 let parsed: serde_json::Value =
                     value.as_deref().and_then(|v| serde_json::from_str(v).ok()).unwrap_or(serde_json::Value::Null);
@@ -629,6 +681,19 @@ impl Game {
                 println!("texte → chat | /cmd → commande | !event nom {{json}} → événement serveur | !scripts | !assets | !ping | !entities | !id | !quit");
                 return true;
             }
+            // Outil de test : envoie une fausse position, comme un tricheur. Le
+            // serveur doit la refuser si elle sort de ce que la tâche permet.
+            _ if text.starts_with("!forcer ") => {
+                let n: Vec<f32> = text.split_whitespace().skip(1).filter_map(|a| a.parse().ok()).collect();
+                if let [id, x, y] = n[..] {
+                    let pos = Vec3::new(x, y, 0.0);
+                    let _ = out.send(ClientMsg::EntityPositions { list: vec![EntityPos { id: id as u32, pos, heading: 0.0 }] });
+                    println!("[test] position forcée envoyée pour #{id}");
+                } else {
+                    println!("usage : !forcer <id> <x> <y>");
+                }
+                return true;
+            }
             "!assets" => {
                 let s = self.state.lock().unwrap();
                 if s.assets.is_empty() {
@@ -649,8 +714,9 @@ impl Game {
                 for (id, e) in &s.entities {
                     let owner = e.owner.map(|o| format!("#{o}")).unwrap_or_else(|| "serveur".into());
                     let state: Vec<String> = e.state.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                    let ped = e.ped.as_ref().map(|p| format!(" santé {}/{} tâche {:?}", p.health, p.max_health, p.task)).unwrap_or_default();
                     println!(
-                        "  #{id} {:?} {} ({:.1}, {:.1}, {:.1}) simulé par {owner} places {:?} {}",
+                        "  #{id} {:?} {} ({:.1}, {:.1}, {:.1}) simulé par {owner} places {:?}{ped} {}",
                         e.kind, e.model, e.pos.x, e.pos.y, e.pos.z, e.seats, state.join(" ")
                     );
                 }

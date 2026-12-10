@@ -17,6 +17,7 @@
 //!   avec des tailles bornées.
 
 use crate::grid;
+use leonx_protocol::ped::{self, Brain, PedInfo, PedTask};
 use leonx_protocol::{EntityId, EntityInfo, EntityKind, PlayerId, Vec3};
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap};
@@ -44,6 +45,12 @@ pub struct EntityConfig {
     pub max_vehicle_speed: f32,
     /// Distance maximale pour monter dans un véhicule, en mètres.
     pub enter_distance: f32,
+    /// PNJ au maximum sur le serveur (ils coûtent plus cher à simuler).
+    pub max_peds: usize,
+    /// Vitesse maximale d'un PNJ, en m/s.
+    pub max_ped_speed: f32,
+    /// Santé d'un PNJ à sa création.
+    pub ped_health: u16,
 }
 
 impl Default for EntityConfig {
@@ -54,6 +61,9 @@ impl Default for EntityConfig {
             models: Vec::new(),
             max_vehicle_speed: 120.0,
             enter_distance: 10.0,
+            max_peds: 512,
+            max_ped_speed: 12.0,
+            ped_health: 200,
         }
     }
 }
@@ -108,6 +118,29 @@ pub struct Entity {
     pub resource: String,
     pub last_move: Instant,
     pub move_grace_until: Instant,
+    /// PNJ seulement.
+    pub ped: Option<PedState>,
+}
+
+/// État d'un PNJ, décidé par le serveur.
+pub struct PedState {
+    pub health: u16,
+    pub max_health: u16,
+    pub task: PedTask,
+    /// Position quand la tâche a été donnée (contrôle des déplacements).
+    pub anchor: Vec3,
+    /// Simulation par le serveur quand personne n'est à portée.
+    pub brain: Brain,
+}
+
+impl PedState {
+    pub fn info(&self) -> PedInfo {
+        PedInfo { health: self.health, max_health: self.max_health, task: self.task.clone() }
+    }
+
+    pub fn is_dead(&self) -> bool {
+        self.health == 0
+    }
 }
 
 impl Entity {
@@ -121,6 +154,7 @@ impl Entity {
             owner: self.owner,
             seats: self.seats.clone(),
             state: self.state.to_vec(),
+            ped: self.ped.as_ref().map(PedState::info),
         }
     }
 
@@ -196,6 +230,9 @@ impl Entities {
         if mine >= cfg.max_per_resource {
             return Err(format!("limite d'entités par resource atteinte ({})", cfg.max_per_resource));
         }
+        if n.kind == EntityKind::Ped && self.map.values().filter(|e| e.ped.is_some()).count() >= cfg.max_peds {
+            return Err(format!("limite de PNJ atteinte ({})", cfg.max_peds));
+        }
         let seats = match n.kind {
             EntityKind::Vehicle => n.seats.unwrap_or(DEFAULT_SEATS).clamp(1, MAX_SEATS),
             _ => 0,
@@ -216,6 +253,13 @@ impl Entities {
                 resource: n.resource.to_string(),
                 last_move: now,
                 move_grace_until: now + TELEPORT_GRACE,
+                ped: (n.kind == EntityKind::Ped).then(|| PedState {
+                    health: cfg.ped_health.max(1),
+                    max_health: cfg.ped_health.max(1),
+                    task: PedTask::Idle,
+                    anchor: n.pos,
+                    brain: Brain::new(id as u64),
+                }),
             },
         );
         Ok(id)
@@ -347,7 +391,9 @@ impl Entities {
     }
 
     /// Position envoyée par un client : acceptée seulement de son
-    /// propriétaire, finie, et à une vitesse plausible.
+    /// propriétaire, finie, à une vitesse plausible et, pour un PNJ,
+    /// compatible avec sa tâche. `follow` : position d'un joueur (tâche
+    /// « suivre »). Renvoie `true` si le PNJ vient d'atteindre sa destination.
     pub fn client_move(
         &mut self,
         cfg: &EntityConfig,
@@ -356,24 +402,122 @@ impl Entities {
         id: EntityId,
         pos: Vec3,
         heading: f32,
-    ) -> Result<(), MoveError> {
+        follow: impl Fn(PlayerId) -> Option<Vec3>,
+    ) -> Result<bool, MoveError> {
         let e = self.map.get_mut(&id).ok_or(MoveError::Ignored)?;
         if e.owner != Some(from) || !pos.is_finite() || !heading.is_finite() {
             return Err(MoveError::Ignored);
         }
         let now = Instant::now();
+        let refused = |e: &mut Entity| {
+            e.move_grace_until = now + Duration::from_secs(1);
+            MoveError::Refused { back: e.pos, heading: e.heading }
+        };
+        if let Some(p) = &e.ped {
+            if p.is_dead() {
+                return Err(MoveError::Ignored); // un mort ne bouge plus
+            }
+            if !ped::allows(&p.task, p.anchor, pos, follow_target(&p.task, &follow)) {
+                return Err(refused(e));
+            }
+        }
         if now >= e.move_grace_until {
-            let max_speed = if e.kind == EntityKind::Vehicle { cfg.max_vehicle_speed } else { max_speed_on_foot };
+            let max_speed = match e.kind {
+                EntityKind::Vehicle => cfg.max_vehicle_speed,
+                EntityKind::Ped => cfg.max_ped_speed,
+                EntityKind::Object => max_speed_on_foot,
+            };
             let dt = now.saturating_duration_since(e.last_move).as_secs_f32().max(0.05);
             if pos.distance(e.pos) > max_speed * dt + 5.0 {
-                e.move_grace_until = now + Duration::from_secs(1);
-                return Err(MoveError::TooFast { back: e.pos, heading: e.heading });
+                return Err(refused(e));
             }
         }
         e.pos = pos;
         e.heading = heading;
         e.last_move = now;
+        Ok(e.ped.as_mut().is_some_and(|p| finish_if_arrived(p, pos)))
+    }
+
+    /// Donne une tâche à un PNJ (vivant).
+    pub fn set_task(&mut self, id: EntityId, task: PedTask) -> Result<(), String> {
+        let e = self.map.get_mut(&id).ok_or("entité introuvable")?;
+        let pos = e.pos;
+        let p = e.ped.as_mut().ok_or("ce n'est pas un PNJ")?;
+        if p.is_dead() {
+            return Err("ce PNJ est mort".into());
+        }
+        p.task = task;
+        p.anchor = pos;
+        p.brain = Brain::new(id as u64 ^ pos.x.to_bits() as u64);
         Ok(())
+    }
+
+    /// Change la santé d'un PNJ (bornée à sa santé maximale). Renvoie `true`
+    /// s'il vient de mourir : il s'arrête là où il est.
+    pub fn set_health(&mut self, id: EntityId, health: u16) -> Result<bool, String> {
+        let e = self.map.get_mut(&id).ok_or("entité introuvable")?;
+        let pos = e.pos;
+        let p = e.ped.as_mut().ok_or("ce n'est pas un PNJ")?;
+        let was_dead = p.is_dead();
+        p.health = health.min(p.max_health);
+        if p.is_dead() {
+            p.task = PedTask::Idle;
+            p.anchor = pos;
+        }
+        Ok(p.is_dead() && !was_dead)
+    }
+
+    /// Simule les PNJ que personne ne simule (aucun joueur à portée) :
+    /// ils continuent leur tâche au lieu de se figer. Renvoie ceux qui
+    /// viennent d'arriver à destination.
+    pub fn simulate_orphans(&mut self, dt: f32, follow: impl Fn(PlayerId) -> Option<Vec3>) -> Vec<EntityId> {
+        let mut arrived = Vec::new();
+        for e in self.map.values_mut().filter(|e| e.owner.is_none()) {
+            let Some(p) = e.ped.as_mut().filter(|p| !p.is_dead() && p.task != PedTask::Idle) else { continue };
+            let target = follow_target(&p.task, &follow);
+            let (pos, heading) = ped::step(&p.task, &mut p.brain, e.pos, e.heading, dt, target);
+            e.pos = pos;
+            e.heading = heading;
+            if finish_if_arrived(p, pos) {
+                arrived.push(e.id);
+            }
+        }
+        arrived
+    }
+
+    /// Le joueur part : les PNJ qui le suivaient s'arrêtent. Renvoie ces PNJ.
+    pub fn stop_following(&mut self, player: PlayerId) -> Vec<EntityId> {
+        let mut stopped = Vec::new();
+        for e in self.map.values_mut() {
+            let pos = e.pos;
+            if let Some(p) = e.ped.as_mut() {
+                if matches!(p.task, PedTask::FollowPlayer { player: f, .. } if f == player) {
+                    p.task = PedTask::Idle;
+                    p.anchor = pos;
+                    stopped.push(e.id);
+                }
+            }
+        }
+        stopped
+    }
+}
+
+/// Position du joueur suivi, si la tâche en suit un.
+fn follow_target(task: &PedTask, follow: &impl Fn(PlayerId) -> Option<Vec3>) -> Option<Vec3> {
+    match *task {
+        PedTask::FollowPlayer { player, .. } => follow(player),
+        _ => None,
+    }
+}
+
+/// `GoTo` atteint : le PNJ reste à destination (tâche `Idle`).
+fn finish_if_arrived(p: &mut PedState, pos: Vec3) -> bool {
+    if ped::arrived(&p.task, pos) {
+        p.task = PedTask::Idle;
+        p.anchor = pos;
+        true
+    } else {
+        false
     }
 }
 
@@ -381,8 +525,9 @@ impl Entities {
 pub enum MoveError {
     /// Pas propriétaire, entité inconnue, valeurs invalides : ignoré.
     Ignored,
-    /// Déplacement impossible : l'entité est renvoyée à sa dernière position.
-    TooFast { back: Vec3, heading: f32 },
+    /// Déplacement impossible (trop rapide, ou hors de la tâche du PNJ) :
+    /// l'entité est renvoyée à sa dernière position.
+    Refused { back: Vec3, heading: f32 },
 }
 
 #[cfg(test)]
@@ -469,11 +614,11 @@ mod tests {
         es.enter(&cfg, 1, Vec3::default(), v, 0, false).unwrap();
         es.get_mut(v).unwrap().move_grace_until = Instant::now();
         let p = Vec3::new(1.0, 0.0, 0.0);
-        assert_eq!(es.client_move(&cfg, 10.0, 2, v, p, 0.0), Err(MoveError::Ignored), "pas propriétaire");
-        assert_eq!(es.client_move(&cfg, 10.0, 1, v, Vec3::new(f32::NAN, 0.0, 0.0), 0.0), Err(MoveError::Ignored));
-        assert_eq!(es.client_move(&cfg, 10.0, 1, v, p, 0.0), Ok(()));
+        assert_eq!(es.client_move(&cfg, 10.0, 2, v, p, 0.0, |_| None), Err(MoveError::Ignored), "pas propriétaire");
+        assert_eq!(es.client_move(&cfg, 10.0, 1, v, Vec3::new(f32::NAN, 0.0, 0.0), 0.0, |_| None), Err(MoveError::Ignored));
+        assert_eq!(es.client_move(&cfg, 10.0, 1, v, p, 0.0, |_| None), Ok(false));
         let far = Vec3::new(5000.0, 0.0, 0.0);
-        assert!(matches!(es.client_move(&cfg, 10.0, 1, v, far, 0.0), Err(MoveError::TooFast { .. })));
+        assert!(matches!(es.client_move(&cfg, 10.0, 1, v, far, 0.0, |_| None), Err(MoveError::Refused { .. })));
         assert_eq!(es.get(v).unwrap().pos, p);
     }
 
@@ -500,5 +645,60 @@ mod tests {
         let scope = es.scope(&[(1, Vec3::new(10.0, 0.0, 0.0)), (2, Vec3::new(990.0, 0.0, 0.0))], 100.0);
         assert_eq!(scope, vec![vec![a], vec![b]]);
         assert_eq!(es.ids_of_resource("r").len(), 2);
+    }
+
+    fn ped(es: &mut Entities, cfg: &EntityConfig, pos: Vec3) -> Result<EntityId, String> {
+        es.create(cfg, NewEntity { resource: "r", kind: EntityKind::Ped, model: "a_m_y_hipster", pos, heading: 0.0, seats: None })
+    }
+
+    #[test]
+    fn peds_follow_their_task() {
+        let cfg = EntityConfig { max_peds: 2, ..Default::default() };
+        let mut es = Entities::default();
+        let o = Vec3::default();
+        let a = ped(&mut es, &cfg, o).unwrap();
+        ped(&mut es, &cfg, o).unwrap();
+        assert!(ped(&mut es, &cfg, o).unwrap_err().contains("PNJ"));
+        assert_eq!(es.get(a).unwrap().info().ped.unwrap().health, 200);
+
+        // Propriétaire : le joueur 1. Un vendeur (`Idle`) ne se laisse pas emmener.
+        es.choose_owners(&[(1, o)], 100.0);
+        es.get_mut(a).unwrap().move_grace_until = Instant::now();
+        let away = Vec3::new(4.0, 0.0, 0.0);
+        assert!(matches!(es.client_move(&cfg, 10.0, 1, a, away, 0.0, |_| None), Err(MoveError::Refused { .. })));
+
+        // Avec une tâche `GoTo`, il peut y aller ; arrivé, il repasse en `Idle`.
+        let target = Vec3::new(3.0, 0.0, 0.0);
+        es.set_task(a, PedTask::GoTo { target, speed: 2.0 }).unwrap();
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(es.client_move(&cfg, 10.0, 1, a, Vec3::new(1.0, 0.0, 0.0), 0.0, |_| None), Ok(false));
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(es.client_move(&cfg, 10.0, 1, a, Vec3::new(2.5, 0.0, 0.0), 0.0, |_| None), Ok(true));
+        assert_eq!(es.get(a).unwrap().ped.as_ref().unwrap().task, PedTask::Idle);
+
+        // Mort : immobile, plus de tâche.
+        assert_eq!(es.set_health(a, 0), Ok(true));
+        assert_eq!(es.set_health(a, 0), Ok(false), "déjà mort");
+        assert!(es.set_task(a, PedTask::Idle).is_err());
+        assert_eq!(es.client_move(&cfg, 10.0, 1, a, Vec3::new(2.0, 0.0, 0.0), 0.0, |_| None), Err(MoveError::Ignored));
+    }
+
+    #[test]
+    fn orphan_peds_keep_walking_and_followers_stop() {
+        let cfg = EntityConfig::default();
+        let mut es = Entities::default();
+        let a = ped(&mut es, &cfg, Vec3::default()).unwrap();
+        let b = ped(&mut es, &cfg, Vec3::default()).unwrap();
+        es.set_task(a, PedTask::GoTo { target: Vec3::new(4.0, 0.0, 0.0), speed: 2.0 }).unwrap();
+        es.set_task(b, PedTask::FollowPlayer { player: 7, distance: 2.0, speed: 4.0 }).unwrap();
+        // Personne à portée : le serveur simule.
+        let player = |p| (p == 7).then_some(Vec3::new(0.0, 20.0, 0.0));
+        assert!(es.simulate_orphans(0.5, player).is_empty());
+        assert_eq!(es.get(a).unwrap().pos, Vec3::new(1.0, 0.0, 0.0));
+        assert!(es.get(b).unwrap().pos.y > 1.9);
+        assert!(es.simulate_orphans(0.5, player).is_empty());
+        assert_eq!(es.simulate_orphans(1.0, player), vec![a]);
+        assert_eq!(es.stop_following(7), vec![b]);
+        assert_eq!(es.get(b).unwrap().ped.as_ref().unwrap().task, PedTask::Idle);
     }
 }

@@ -789,6 +789,18 @@ pub mod events {
         pub value: Value,
     }
 
+    /// Serveur : `pedTaskDone` (arrivé à destination) et `pedDied`.
+    #[derive(Deserialize, Debug, Clone)]
+    pub struct PedEvent {
+        pub ped: u32,
+    }
+
+    impl PedEvent {
+        pub fn entity(&self) -> Entity {
+            Entity(self.ped)
+        }
+    }
+
     /// Client : `entityStreamOut`.
     #[derive(Deserialize, Debug, Clone)]
     pub struct EntityGone {
@@ -890,6 +902,25 @@ impl Entity {
     pub fn is_locked(self) -> bool {
         self.state().get::<bool>("locked").unwrap_or(false)
     }
+
+    /// PNJ : santé, tâche (None si ce n'est pas un PNJ ou s'il n'existe plus).
+    pub fn ped(self) -> Option<entities::PedInfo> {
+        self.info()?.ped
+    }
+
+    /// Serveur : donne une tâche à un PNJ (`TaskWanderStandard`, `TaskGoToCoord`…).
+    pub fn set_task(self, task: &entities::PedTask) -> Result<(), String> {
+        call::<Value>("SetPedTask", json!({ "id": self.0, "task": task })).map(|_| ())
+    }
+
+    /// Serveur : change la santé d'un PNJ ; 0 le tue (événement `pedDied`).
+    pub fn set_health(self, health: u16) -> Result<(), String> {
+        call::<Value>("SetPedHealth", json!({ "id": self.0, "health": health })).map(|_| ())
+    }
+
+    pub fn is_dead(self) -> bool {
+        self.ped().is_some_and(|p| p.dead)
+    }
 }
 
 /// Données répliquées par le serveur vers les clients (`state bags` de FiveM).
@@ -971,6 +1002,45 @@ pub mod entities {
         /// Resource qui l'a créée (serveur).
         #[serde(default)]
         pub resource: String,
+        /// PNJ seulement.
+        #[serde(default)]
+        pub ped: Option<PedInfo>,
+    }
+
+    /// État d'un PNJ.
+    #[derive(Deserialize, Debug, Clone)]
+    pub struct PedInfo {
+        pub health: u16,
+        pub max_health: u16,
+        pub dead: bool,
+        pub task: PedTask,
+    }
+
+    /// Tâche d'un PNJ. Le joueur le plus proche la simule ; personne à portée :
+    /// le serveur. Les vitesses sont en m/s (marche 1,4 ; course 4).
+    #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    pub enum PedTask {
+        /// Reste sur place (et ne se laisse pas déplacer par un client).
+        Idle,
+        /// Va à un point ; à l'arrivée : événement `pedTaskDone`, puis `Idle`.
+        GoTo { target: Vec3, #[serde(default, skip_serializing_if = "Option::is_none")] speed: Option<f32> },
+        /// Se promène au hasard dans un disque (centre par défaut : sa position).
+        Wander {
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            center: Option<Vec3>,
+            radius: f32,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            speed: Option<f32>,
+        },
+        /// Suit un joueur à `distance` mètres (2 par défaut).
+        FollowPlayer {
+            player: u32,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            distance: Option<f32>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            speed: Option<f32>,
+        },
     }
 
     impl EntityInfo {
@@ -993,6 +1063,11 @@ pub mod entities {
     /// `CreateVehicle`.
     pub fn create_vehicle(model: &str, pos: Vec3, heading: f32) -> Result<Entity, String> {
         create(Kind::Vehicle, model, pos, heading, None)
+    }
+
+    /// `CreatePed` : un PNJ, immobile tant qu'il n'a pas de tâche.
+    pub fn create_ped(model: &str, pos: Vec3, heading: f32) -> Result<Entity, String> {
+        create(Kind::Ped, model, pos, heading, None)
     }
 
     /// `CreateObject`.

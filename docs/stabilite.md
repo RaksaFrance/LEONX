@@ -31,6 +31,9 @@ de leur forum et de guides d'hébergeurs (sources en fin de page). Les protectio
 | Modèles invalides ou modifiés (ex. un véhicule déguisé en hélicoptère) | Crash des autres joueurs | Noms de modèles validés et liste blanche optionnelle (`[entities] models`) ; type d'entité fixé par le serveur à la création | fait |
 | Client qui déplace l'entité d'un autre ou la « téléporte » | Véhicules volés, désynchronisation | Seul le joueur propriétaire (conducteur ou le plus proche) envoie la position ; vitesse vérifiée, sinon le véhicule est replacé | fait |
 | State bags remplis par un client | Mémoire, désynchronisation | State bags écrits par le serveur seulement ; clés, valeurs et nombre de clés bornés | fait |
+| PNJ « volés » par un tricheur qui en est propriétaire (téléportés, emmenés) | PNJ utilisés pour tricher, désynchronisation | Positions comparées à la tâche du PNJ (zone, destination, joueur suivi), refusées sinon ; un PNJ mort ne bouge plus ; santé et mort décidées par le serveur | fait |
+| Trop de PNJ | Saccades, crash du client | Quota `max_peds` ; positions de toutes les entités en un message par tick (pas d'expulsion pour flood) | fait |
+| PNJ sans propriétaire (personne à côté) | PNJ figés, ou supprimés par le jeu | Simulation par le serveur jusqu'au retour d'un joueur | fait |
 
 ## Côté client
 

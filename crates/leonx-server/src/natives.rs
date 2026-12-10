@@ -6,6 +6,7 @@
 use crate::db::Database;
 use crate::world::World;
 use crate::entities::{Entity, NewEntity};
+use leonx_protocol::ped::TaskJson;
 use leonx_protocol::{Bag, EntityId, EntityKind, PlayerId, ServerMsg, Vec3};
 use leonx_script_host::Natives;
 use parking_lot::Mutex;
@@ -218,6 +219,34 @@ impl Natives for ServerNatives {
                     w.entities.iter().filter(|e| kind.is_none_or(|k| e.kind == k)).map(entity_json).collect();
                 Ok(json!(list))
             }
+            // --- PNJ -----------------------------------------------------
+            "SetPedTask" => {
+                #[derive(Deserialize)]
+                struct A {
+                    id: EntityId,
+                    task: TaskJson,
+                }
+                let A { id, task } = args(a)?;
+                let pos = w.entities.get(id).ok_or("entité introuvable")?.pos;
+                let task = task.into_task(pos, w.config.entities.max_ped_speed)?;
+                w.entities.set_task(id, task)?;
+                w.ped_changed(id);
+                Ok(Value::Null)
+            }
+            "SetPedHealth" => {
+                #[derive(Deserialize)]
+                struct A {
+                    id: EntityId,
+                    health: u16,
+                }
+                let A { id, health } = args(a)?;
+                let died = w.entities.set_health(id, health)?;
+                w.ped_changed(id);
+                if died {
+                    w.pending_events.push(("pedDied".into(), json!({ "ped": id })));
+                }
+                Ok(json!(died))
+            }
             "SetEntityPosition" => {
                 #[derive(Deserialize)]
                 struct A {
@@ -337,5 +366,11 @@ fn entity_json(e: &Entity) -> Value {
         "owner": e.owner,
         "seats": e.seats,
         "resource": e.resource,
+        "ped": e.ped.as_ref().map(|p| json!({
+            "health": p.health,
+            "max_health": p.max_health,
+            "dead": p.is_dead(),
+            "task": TaskJson::from(&p.task),
+        })),
     })
 }

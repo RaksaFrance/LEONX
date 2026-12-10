@@ -156,6 +156,24 @@ impl ClientFile {
 
 /// Entités, sièges et state bags.
 impl World {
+    /// Santé ou tâche d'un PNJ modifiée : prévient les joueurs qui le voient.
+    pub fn ped_changed(&mut self, id: EntityId) {
+        if let Some(ped) = self.entities.get(id).and_then(|e| e.ped.as_ref()).map(|p| p.info()) {
+            self.send_to_knowers(id, ServerMsg::PedUpdate { id, ped });
+        }
+    }
+
+    /// Un PNJ est arrivé à destination : événement serveur `pedTaskDone`.
+    pub fn ped_task_done(&mut self, id: EntityId) {
+        self.ped_changed(id);
+        self.pending_events.push(("pedTaskDone".into(), json!({ "ped": id })));
+    }
+
+    /// Position d'un joueur (pour les PNJ qui le suivent).
+    pub fn player_pos(&self, id: PlayerId) -> Option<Vec3> {
+        self.players.get(&id).map(|p| p.pos)
+    }
+
     /// Envoie `msg` aux joueurs qui connaissent l'entité.
     pub fn send_to_knowers(&mut self, id: EntityId, msg: ServerMsg) {
         let ids: Vec<PlayerId> = self.players.values().filter(|p| p.known.contains(&id)).map(|p| p.id).collect();
@@ -281,6 +299,9 @@ impl World {
         }
         e.move_grace_until = Instant::now() + crate::entities::TELEPORT_GRACE;
         let heading = e.heading;
+        if let Some(p) = e.ped.as_mut() {
+            p.anchor = pos; // sa tâche repart d'ici
+        }
         let occupants: Vec<PlayerId> = e.occupants().collect();
         self.move_occupants(&occupants, pos);
         self.send_to_knowers(id, ServerMsg::EntityTeleport { id, pos, heading });
