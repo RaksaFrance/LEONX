@@ -43,7 +43,8 @@ serveur, launcher, client et scripts.
   dessinés par le client. Pas de CEF, donc pas d'injection HTML. Échap rend toujours la
   main, et les panneaux d'une resource plantée disparaissent.
 - **Chat vocal** relayé par le serveur, qui choisit seul les auditeurs : proximité (3 portées),
-  radio et appels attribués par les scripts serveur. Débit limité à part. `leonx-voix` en donne un exemple.
+  radio et appels attribués par les scripts serveur. Débit limité à part. Côté client : Opus en Rust pur,
+  micro et haut-parleur, touche ou détection de voix, tampon de gigue et FEC. `leonx-voix` en donne un exemple.
 - **Streaming d'assets** : dossier `stream/` des resources, vérifié par le serveur,
   téléchargé en arrière-plan par les joueurs avec reprise et cache vérifié.
 - **Base de données** SQLite intégrée (`db::execute`, `db::query`), avec délai maximal par requête.
@@ -556,23 +557,56 @@ voice::set_range(2);                   // crier (le serveur confirme)
 on("voiceTalking", |e: voice::VoiceTalking| { /* e.player, e.talking, e.target */ });
 ```
 
-- **Codec** : le serveur ne décode rien, il relaie des trames compressées (512
-  octets au plus, Opus 20 ms dans le jeu). Une trame perdue n'est pas
-  renvoyée : en voix, mieux vaut une trame perdue qu'une trame en retard.
+- **Relais** : le serveur ne décode rien, il relaie des trames compressées (512
+  octets au plus). Une trame perdue n'est pas renvoyée : en voix, mieux vaut
+  une trame perdue qu'une trame en retard.
 - **Débit** : la voix a sa propre limite (`voice_per_sec` 60, rafale 100),
   séparée du reste. Un joueur qui parle ne risque donc pas d'être expulsé pour
   ses positions. Au-delà, les trames sont jetées, puis le joueur est expulsé.
 - **Appels** : un joueur est dans un appel au plus. Un appel réduit à une
   personne (raccroché, déconnexion) se termine et prévient l'autre.
 
+#### Audio côté client (`crates/leonx-voice`)
+
+- **Opus en Rust pur** ([opus-pure](https://crates.io/crates/opus-pure), sans
+  libopus ni C) : voix mono 48 kHz, trames de 20 ms, 24 kb/s (environ 60 octets
+  par trame), FEC activée (chaque paquet porte de quoi reconstruire le précédent).
+- **Micro et haut-parleur** avec [cpal](https://crates.io/crates/cpal) (WASAPI
+  sous Windows), toute fréquence et tout nombre de canaux (conversion en mono
+  48 kHz). Sans micro, on écoute quand même.
+- **Quand le micro émet** : par défaut **touche enfoncée seulement** (`ptt`) ;
+  rien ne part sans un geste du joueur. Détection de voix au choix (`vad`) :
+  bruit de fond suivi en continu, 300 ms gardées après la dernière syllabe.
+- **Tampon de gigue** par orateur : 60 ms de réserve au début de chaque
+  prise de parole, remise dans l'ordre, trame perdue reconstruite par la FEC
+  ou masquée par le codec, latence bornée à 300 ms (au-delà, les plus vieilles
+  trames sont jetées).
+- **Mixage** : volume décidé par le serveur (distance) × volume choisi par le
+  joueur pour cet orateur (`/sourdine`), écrêtage doux quand plusieurs crient.
+- **Paquets forgés** : un client modifié peut envoyer n'importe quels octets.
+  Le décodeur les refuse sans planter (erreur ou panique rattrapée, décodeur
+  réinitialisé), et aucun échantillon invalide ou démesuré n'atteint le
+  haut-parleur. Testé avec 3000 paquets aléatoires.
+
+```rust
+// Client
+voice::set_input_mode("vad")?;              // ou "ptt" (défaut), "off"
+voice::push_to_talk(true, "radio");         // touche radio enfoncée
+voice::set_player_volume(12, 0);            // je n'entends plus le joueur 12
+let a = voice::audio();                     // a.transmitting, a.input_level (vu-mètre)…
+```
+
 Exemple : `leonx-voix`.
 - `/radio <canal>|off` ; les canaux 900 à 999 demandent `leonx.radio.services`.
 - `/appel <joueur>`, `/decrocher`, `/raccrocher`.
 - `/muet <joueur>` (permission `command.muet`).
-- Côté client : `/portee`, et un panneau qui montre qui parle.
+- Côté client : `/portee`, `/micro vad|ptt|off`, `/sourdine <joueur> [%]`, et un panneau qui montre qui parle.
 
-Dans le client de test :
-- `!parler <s> [proximite|radio|appel]` envoie des trames synthétiques, à 50 par seconde ;
+Dans le client de test (`--audio` ouvre le micro et le haut-parleur) :
+- `!micro on|off|liste|ptt|vad`, `!ptt [canal]` (touche parler) ;
+- `!parler <s> [canal] [Hz]` parle avec un son de synthèse, `!parler-wav <fichier>` avec un fichier WAV, encodés en Opus ;
+- `!enregistrer <fichier.wav> <s>` enregistre ce qu'on entend (niveau et fréquence affichés) ;
+- `!perte <%>` simule des pertes réseau, `!volume <joueur> <%>` ;
 - `!portee <n>` change la portée ;
 - `!voix` affiche l'état et les compteurs ;
 - `!inonder <n/s>` simule un client modifié.
@@ -663,6 +697,7 @@ crates/
   leonx-script-host   moteur de scripts : wasmtime, ABI, watchdog, mémoire, exports
   leonx-sdk           bibliothèque des scripts (on, emit, command, Player, server…)
   leonx-ui            interface (NUI) : panneaux, validation, focus, limites
+  leonx-voice         audio du chat vocal : Opus (Rust pur), gigue, détection de voix, micro, haut-parleur
   leonx-server        serveur dédié : boucle de jeu, natives, réseau, HTTP, console
   leonx-client        client de test : scripts client, mode interactif et bots
   leonx-launcher      launcher LEONX (binaire `leonx`)
@@ -724,7 +759,8 @@ Le futur client dans le jeu réutilisera le même moteur avec les natives de GTA
 - [x] Dégâts des véhicules (tirs, chocs, moteur, explosions) décidés par le serveur
 - [x] Interface (NUI) sans navigateur : panneaux Rust, focus, isolation, limites
 - [x] Chat vocal relayé par le serveur (proximité, radio, appels)
-- [ ] Capture micro et codec Opus dans le client (aujourd'hui : trames synthétiques du client de test)
+- [x] Capture micro et codec Opus (Rust pur), tampon de gigue, FEC, détection de voix
+- [ ] Suppression d'écho et de bruit, voix spatialisée (3D) dans le jeu
 - [ ] Rendu graphique de l'interface dans le jeu (aujourd'hui : rendu texte du client de test)
 - [ ] Client dans le jeu, quand une version PC de GTA VI existera
 

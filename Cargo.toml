@@ -6,6 +6,7 @@ members = [
     "crates/leonx-script-host",
     "crates/leonx-sdk",
     "crates/leonx-ui",
+    "crates/leonx-voice",
     "crates/leonx-server",
     "crates/leonx-client",
     "crates/leonx-launcher",
@@ -24,6 +25,7 @@ leonx-net = { path = "crates/leonx-net" }
 leonx-script-host = { path = "crates/leonx-script-host" }
 leonx-sdk = { path = "crates/leonx-sdk" }
 leonx-ui = { path = "crates/leonx-ui" }
+leonx-voice = { path = "crates/leonx-voice" }
 
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }

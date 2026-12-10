@@ -58,6 +58,29 @@ pub fn start() {
         c.reply(&format!("Portée : {} m", v.ranges[next]));
     });
 
+    // Micro : `/micro vad` (émet dès qu'on parle), `/micro ptt` (touche), `/micro off`.
+    command("micro", |c| {
+        let Some(mode) = c.args.first() else {
+            let a = voice::audio();
+            let device = a.microphone.unwrap_or_else(|| "aucun micro ouvert".into());
+            return c.reply(&format!("Micro : mode {} ({device}). Usage : /micro vad|ptt|off", a.mode));
+        };
+        match voice::set_input_mode(mode) {
+            Ok(()) => c.reply(&format!("Micro : mode {mode}.")),
+            Err(e) => c.reply(&e),
+        }
+    });
+
+    // Ne plus entendre un joueur (pour moi seul) : `/sourdine <id> [volume %]`.
+    command("sourdine", |c| {
+        let Some(id) = c.args.first().and_then(|a| a.parse::<u32>().ok()) else {
+            return c.reply("Usage : /sourdine <joueur> [volume en %, 0 par défaut]");
+        };
+        let volume = c.args.get(1).and_then(|a| a.parse::<u8>().ok()).unwrap_or(0).min(200);
+        voice::set_player_volume(id, volume);
+        c.reply(&format!("Volume de #{id} : {volume} %."));
+    });
+
     on("voiceConfig", |_: LocalVoice| refresh());
 
     on("voiceTalking", |e: VoiceTalking| {

@@ -69,6 +69,11 @@ de leur forum et de guides d'hébergeurs (sources en fin de page). Les protectio
 | Souris bloquée à l'écran (`SetNuiFocus` jamais rendu) | Joueur coincé, obligé de quitter | Un seul panneau a le focus ; Échap le ferme toujours, quoi que fasse le script | fait |
 | Injection HTML/JavaScript dans la NUI (pseudo ou message piégé) | Code exécuté chez tous les joueurs, vol de données | Ni HTML ni JavaScript : un texte est affiché tel quel ; images limitées aux png/jpg streamés | fait |
 | Resource plantée ou arrêtée qui laisse son interface ouverte | Menu figé, focus perdu | Panneaux d'une resource arrêtée ou en défaut fermés dans la seconde ; une resource ne touche qu'à ses panneaux et ne reçoit que leurs événements | fait |
+| Paquet audio malformé envoyé par un autre joueur | Crash du décodeur, donc du jeu, chez tous ceux qui l'entendent | Décodeur Opus en Rust pur ; erreur ou panique rattrapée, décodeur réinitialisé, trame perdue ; échantillons invalides (NaN) ou démesurés remplacés ; testé avec 3000 paquets aléatoires | fait |
+| Voix qui prend du retard au fil de la partie (horloges qui dérivent, rafales réseau) | Décalage croissant entre la voix et le jeu | Tampon de gigue borné à 300 ms par orateur : au-delà, les plus vieilles trames sont jetées ; micro limité à 1 s de son en attente | fait |
+| Voix hachée dès qu'un paquet se perd | Mots coupés | FEC Opus (la trame perdue est reconstruite depuis la suivante) et masquage du codec ; remise dans l'ordre des paquets | fait |
+| Micro ouvert sans le vouloir | Conversations privées diffusées | Touche « parler » par défaut ; la détection de voix est un choix du joueur ou du script | fait |
+| Plusieurs joueurs qui crient en même temps | Son saturé, douloureux au casque | Écrêtage doux du mixage ; volume par joueur réglable par chacun (`/sourdine`) | fait |
 
 ## Sources
 

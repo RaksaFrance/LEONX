@@ -105,6 +105,8 @@ pub struct ClientState {
     pub voice: LocalVoice,
     /// Joueurs entendus en ce moment.
     pub talking: BTreeMap<PlayerId, Talker>,
+    /// Audio du chat vocal (micro, Opus, haut-parleur), partagé avec la boucle audio.
+    pub audio: std::sync::Arc<Mutex<crate::audio::VoiceIo>>,
 }
 
 /// État vocal du joueur local (message `VoiceConfig`).
@@ -342,6 +344,58 @@ impl Natives for ClientNatives {
                 }
             }
             "GetLocalVoice" => Ok(json!(s.voice)),
+            "GetVoiceAudio" => {
+                let io = s.audio.lock().unwrap();
+                Ok(json!({
+                    "mode": io.engine.mode.name(),
+                    "push_to_talk": io.engine.ptt,
+                    "target": target_name(io.target),
+                    "transmitting": io.engine.is_transmitting(),
+                    "input_level": io.engine.input_level(),
+                    "microphone": io.devices.as_ref().and_then(|d| d.input.as_ref()).map(|i| i.name.clone()),
+                    "speaker": io.devices.as_ref().and_then(|d| d.output.as_ref()).map(|o| o.name.clone()),
+                }))
+            }
+            "SetVoiceInputMode" => {
+                #[derive(Deserialize)]
+                struct A {
+                    mode: String,
+                }
+                let A { mode } = args(a)?;
+                let mode = leonx_voice::InputMode::parse(&mode).ok_or("mode inconnu (off, ptt, vad)")?;
+                s.audio.lock().unwrap().engine.mode = mode;
+                Ok(Value::Null)
+            }
+            "SetVoicePushToTalk" => {
+                #[derive(Deserialize)]
+                struct A {
+                    pressed: bool,
+                    target: Option<String>,
+                }
+                let A { pressed, target } = args(a)?;
+                let target = match target.as_deref() {
+                    None | Some("proximity") => VoiceTarget::Proximity,
+                    Some("radio") => VoiceTarget::Radio,
+                    Some("call") => VoiceTarget::Call,
+                    Some(_) => return Err("canal inconnu (proximity, radio, call)".into()),
+                };
+                let mut io = s.audio.lock().unwrap();
+                io.engine.ptt = pressed;
+                if pressed {
+                    io.target = target;
+                }
+                Ok(Value::Null)
+            }
+            "SetPlayerVoiceVolume" => {
+                #[derive(Deserialize)]
+                struct A {
+                    player: PlayerId,
+                    volume: u8,
+                }
+                let A { player, volume } = args(a)?;
+                s.audio.lock().unwrap().engine.set_volume(player, volume);
+                Ok(Value::Null)
+            }
             "GetTalkingPlayers" => Ok(json!(s.talking.keys().collect::<Vec<_>>())),
             "SetVoiceRange" => {
                 #[derive(Deserialize)]

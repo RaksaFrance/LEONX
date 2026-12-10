@@ -1,0 +1,15 @@
+[package]
+name = "leonx-voice"
+description = "Audio du chat vocal LEONX : Opus (pur Rust), tampon de gigue, détection de voix, mixage, micro et haut-parleurs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# Micro et haut-parleurs (cpal). Sans elle : codec, tampon, mixage seulement.
+device = ["dep:cpal"]
+
+[dependencies]
+leonx-protocol.workspace = true
+opus-pure = "0.2"
+cpal = { version = "0.18", optional = true }

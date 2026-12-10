@@ -4,8 +4,9 @@
 //! - Serveur : `/radio <canal>|off` (les canaux 900 à 999 sont réservés aux
 //!   services : permission `leonx.radio.services`), `/appel <joueur>`,
 //!   `/decrocher`, `/raccrocher`, `/muet <joueur>` (permission `command.muet`).
-//! - Client : `/portee` change la portée (chuchoter, parler, crier) et un
-//!   panneau indique qui parle.
+//! - Client : `/portee` change la portée (chuchoter, parler, crier), `/micro
+//!   vad|ptt|off`, `/sourdine <joueur> [%]` (pour soi seul), et un panneau
+//!   indique qui parle.
 
 #[cfg(feature = "server")]
 mod server;

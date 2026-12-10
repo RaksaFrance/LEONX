@@ -10,6 +10,7 @@
 //! (SHA-256), mis en cache et exécutés dans le moteur WebAssembly isolé.
 
 mod assets;
+mod audio;
 mod game;
 mod identity;
 mod known;
@@ -44,6 +45,9 @@ pub struct Args {
     /// Mot de passe du serveur, s'il en a un
     #[arg(long)]
     password: Option<String>,
+    /// Ouvre le micro et le haut-parleur (chat vocal) dès la connexion
+    #[arg(long)]
+    audio: bool,
 }
 
 pub struct Session {
@@ -182,7 +186,7 @@ async fn main() -> anyhow::Result<()> {
             .with_target(false)
             .init();
         let identity = identity::load_or_create(&args.profile)?;
-        game::run(&args.server, &args.name, &identity, args.password.as_deref()).await
+        game::run(&args.server, &args.name, &identity, args.password.as_deref(), args.audio).await
     }
 }
 

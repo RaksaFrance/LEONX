@@ -24,12 +24,10 @@ const CLIENT_LIMITS: Limits = Limits {
     slow_call: Duration::from_millis(5),
 };
 const TICK: Duration = Duration::from_millis(50);
-/// Durée d'une trame audio (Opus : 20 ms).
-const VOICE_FRAME: Duration = Duration::from_millis(20);
 /// Sans trame pendant ce temps, un joueur a fini de parler.
 const TALK_TIMEOUT: Duration = Duration::from_millis(300);
 
-/// Outil de test : le joueur « parle » (trames synthétiques, pas de micro).
+/// Outil de test `!inonder` : trames brutes (pas de l'Opus), comme un client modifié.
 struct Speaking {
     target: VoiceTarget,
     /// Intervalle entre deux trames (20 ms ; moins pour simuler un flood).
@@ -43,7 +41,6 @@ struct Speaking {
 #[derive(Default)]
 struct VoiceStats {
     seq: u32,
-    sent: u64,
     received: u64,
 }
 
@@ -105,7 +102,7 @@ struct DownloadStats {
     last_print: Instant,
 }
 
-pub async fn run(server: &str, name: &str, identity: &Identity, password: Option<&str>) -> anyhow::Result<()> {
+pub async fn run(server: &str, name: &str, identity: &Identity, password: Option<&str>, audio: bool) -> anyhow::Result<()> {
     let Session { incoming: mut srv_rx, out, player_id, server_name, link } =
         connect(server, name, identity, password, true).await?;
     println!("Connecté à « {server_name} » ({server}) en tant que {name} (#{player_id}). Tapez !help.");
@@ -133,7 +130,13 @@ pub async fn run(server: &str, name: &str, identity: &Identity, password: Option
         ui_warned: BTreeMap::new(),
         voice: Default::default(),
         talking: BTreeMap::new(),
+        audio: Default::default(),
     }));
+    let voice_io = state.lock().unwrap().audio.clone();
+    crate::audio::spawn(voice_io.clone(), out.clone());
+    if audio {
+        open_audio(&voice_io);
+    }
     let (ready_tx, mut ready_rx) = mpsc::unbounded_channel::<Prepared>();
     let (asset_tx, mut asset_rx) = mpsc::unbounded_channel::<AssetEvent>();
     let mut game = Game {
@@ -312,6 +315,7 @@ impl Game {
                 let removed = {
                     let mut s = self.state.lock().unwrap();
                     s.player_states.remove(&id);
+                    s.audio.lock().unwrap().engine.forget(id);
                     s.players.remove(&id)
                 };
                 let name = removed.map(|p| p.name).unwrap_or_else(|| format!("#{id}"));
@@ -494,7 +498,7 @@ impl Game {
                 println!("[explosion] ({:.1}, {:.1}, {:.1}) rayon {radius:.0} m", pos.x, pos.y, pos.z);
                 self.scripts.trigger("explosion", &json!({ "pos": pos, "radius": radius }));
             }
-            ServerMsg::Voice { from, seq: _, target, gain, data } => self.on_voice(from, target, gain, data.len()),
+            ServerMsg::Voice { from, seq, target, gain, data } => self.on_voice(from, seq, target, gain, data),
             ServerMsg::VoiceConfig { ranges, level, radio, call, muted } => {
                 let voice = crate::natives::LocalVoice { ranges, level, radio, call, muted };
                 let range = voice.ranges.get(level as usize).copied().unwrap_or(0.0);
@@ -625,11 +629,14 @@ impl Game {
         }
     }
 
-    /// Trame audio reçue (dans le jeu : décodée Opus puis jouée au volume `gain`).
-    fn on_voice(&mut self, from: u32, target: VoiceTarget, gain: u8, len: usize) {
+    /// Trame audio reçue : au tampon de gigue (la boucle audio la décode et
+    /// la joue au volume `gain` décidé par le serveur).
+    fn on_voice(&mut self, from: u32, seq: u32, target: VoiceTarget, gain: u8, data: Vec<u8>) {
         self.voice_stats.received += 1;
+        let len = data.len();
         let started = {
             let mut s = self.state.lock().unwrap();
+            s.audio.lock().unwrap().receive(from, seq, gain, data);
             let now = Instant::now();
             match s.talking.get_mut(&from) {
                 Some(t) => {
@@ -665,7 +672,6 @@ impl Game {
                 let _ = out.send(ClientMsg::Voice { seq: self.voice_stats.seq, target: sp.target, data });
                 sp.next += sp.interval;
                 sp.sent += 1;
-                self.voice_stats.sent += 1;
             }
             if now >= sp.until {
                 println!("[voix] fin de la parole ({} trames envoyées)", sp.sent);
@@ -886,7 +892,7 @@ impl Game {
         let msg = match text {
             "!quit" => return false,
             "!help" => {
-                println!("texte → chat | /cmd → commande | !event nom {{json}} → événement serveur | !scripts | !assets | !ping | !entities | !armes | !arme <nom> | !tirer … | !rafale … | !recharger | !foncer <m/s> | !stop | !cercle | !ui | !clic <bouton> | !saisir <champ> <texte> | !echap | !parler <s> [radio|appel] | !portee <n> | !voix | !id | !quit");
+                println!("texte → chat | /cmd → commande | !event nom {{json}} → événement serveur | !scripts | !assets | !ping | !entities | !armes | !arme <nom> | !tirer … | !rafale … | !recharger | !foncer <m/s> | !stop | !cercle | !ui | !clic <bouton> | !saisir <champ> <texte> | !echap | !parler <s> [radio|appel] [Hz] | !parler-wav <f> | !enregistrer <f> <s> | !micro on|off|liste|ptt|vad | !ptt [canal] | !perte <%> | !volume <id> <%> | !portee <n> | !voix | !id | !quit");
                 return true;
             }
             // Outil de test : envoie une fausse position, comme un tricheur. Le
@@ -965,24 +971,101 @@ impl Game {
                 }
                 return true;
             }
-            // Chat vocal : trames synthétiques (pas de micro dans le client de test).
+            // Chat vocal. Sans micro (`--audio` ou `!micro on`), on parle avec
+            // une sinusoïde ou un fichier WAV, encodés en Opus comme la voix.
             _ if text.starts_with("!parler ") => {
                 let mut parts = text.split_whitespace().skip(1);
                 let secs = parts.next().and_then(|s| s.parse::<f32>().ok()).filter(|s| s.is_finite() && *s > 0.0);
-                let target = match parts.next() {
-                    None | Some("proximite") => Some(VoiceTarget::Proximity),
-                    Some("radio") => Some(VoiceTarget::Radio),
-                    Some("appel") => Some(VoiceTarget::Call),
-                    _ => None,
-                };
-                match (secs, target) {
-                    (Some(secs), Some(target)) => {
-                        let now = Instant::now();
-                        let until = now + Duration::from_secs_f32(secs.min(60.0));
-                        self.speaking = Some(Speaking { target, interval: VOICE_FRAME, next: now, until, sent: 0 });
-                        println!("[voix] je parle pendant {secs} s ({})", target_name(target));
+                let target = parse_target(parts.next());
+                let hz = parts.next().map_or(Some(440.0), |h| h.parse::<f32>().ok().filter(|h| (50.0..=8000.0).contains(h)));
+                match (secs, target, hz) {
+                    (Some(secs), Some(target), Some(hz)) => {
+                        self.state.lock().unwrap().audio.lock().unwrap().speak_tone(secs, hz, target);
+                        println!("[voix] je parle pendant {secs} s ({}, son de {hz} Hz encodé en Opus)", target_name(target));
                     }
-                    _ => println!("usage : !parler <secondes> [proximite|radio|appel]"),
+                    _ => println!("usage : !parler <secondes> [proximite|radio|appel] [Hz]"),
+                }
+                return true;
+            }
+            _ if text.starts_with("!parler-wav ") => {
+                let mut parts = text.split_whitespace().skip(1);
+                let (Some(path), Some(target)) = (parts.next(), parse_target(parts.next())) else {
+                    println!("usage : !parler-wav <fichier.wav> [proximite|radio|appel]");
+                    return true;
+                };
+                let r = self.state.lock().unwrap().audio.lock().unwrap().speak_wav(path, target);
+                match r {
+                    Ok(secs) => println!("[voix] j'envoie {path} ({secs:.1} s, {})", target_name(target)),
+                    Err(e) => println!("[voix] {e}"),
+                }
+                return true;
+            }
+            _ if text.starts_with("!enregistrer ") => {
+                let mut parts = text.split_whitespace().skip(1);
+                match (parts.next(), parts.next().and_then(|s| s.parse::<f32>().ok()).filter(|s| s.is_finite() && *s > 0.0)) {
+                    (Some(path), Some(secs)) => {
+                        self.state.lock().unwrap().audio.lock().unwrap().record(path, secs);
+                        println!("[voix] j'enregistre ce que j'entends pendant {secs} s → {path}");
+                    }
+                    _ => println!("usage : !enregistrer <fichier.wav> <secondes>"),
+                }
+                return true;
+            }
+            _ if text == "!micro" || text.starts_with("!micro ") => {
+                let arg = text.split_whitespace().nth(1).unwrap_or("");
+                let io = self.state.lock().unwrap().audio.clone();
+                match arg {
+                    "on" => open_audio(&io),
+                    "off" => {
+                        io.lock().unwrap().devices = None;
+                        println!("[voix] micro et haut-parleur fermés");
+                    }
+                    "liste" => {
+                        let (inputs, outputs) = leonx_voice::device::list();
+                        println!("Micros : {}", if inputs.is_empty() { "aucun".into() } else { inputs.join(" | ") });
+                        println!("Sorties : {}", if outputs.is_empty() { "aucune".into() } else { outputs.join(" | ") });
+                    }
+                    mode => match leonx_voice::InputMode::parse(mode) {
+                        Some(m) => {
+                            io.lock().unwrap().engine.mode = m;
+                            println!("[voix] mode du micro : {}", m.name());
+                        }
+                        None => println!("usage : !micro on|off|liste|ptt|vad|off"),
+                    },
+                }
+                return true;
+            }
+            // Touche « parler » (dans le jeu : maintenue ; ici : bascule).
+            _ if text == "!ptt" || text.starts_with("!ptt ") => {
+                let Some(target) = parse_target(text.split_whitespace().nth(1)) else {
+                    println!("usage : !ptt [proximite|radio|appel]");
+                    return true;
+                };
+                let io = self.state.lock().unwrap().audio.clone();
+                let mut io = io.lock().unwrap();
+                io.engine.ptt = !io.engine.ptt;
+                io.target = target;
+                println!("[voix] touche parler {} ({})", if io.engine.ptt { "enfoncée" } else { "relâchée" }, target_name(target));
+                return true;
+            }
+            _ if text.starts_with("!perte ") => {
+                match text[7..].trim().parse::<u8>() {
+                    Ok(p) if p <= 100 => {
+                        self.state.lock().unwrap().audio.lock().unwrap().loss = p;
+                        println!("[test] {p} % des trames reçues seront perdues");
+                    }
+                    _ => println!("usage : !perte <0-100>"),
+                }
+                return true;
+            }
+            _ if text.starts_with("!volume ") => {
+                let n: Vec<u32> = text.split_whitespace().skip(1).filter_map(|a| a.parse().ok()).collect();
+                match n[..] {
+                    [id, pct] if pct <= 200 => {
+                        self.state.lock().unwrap().audio.lock().unwrap().engine.set_volume(id, pct as u8);
+                        println!("[voix] volume de #{id} : {pct} %");
+                    }
+                    _ => println!("usage : !volume <joueur> <0-200>"),
                 }
                 return true;
             }
@@ -1009,7 +1092,28 @@ impl Game {
                     "Voix : portée {} m (niveau {} parmi {} m), radio {:?}, appel {:?}, muet {}",
                     v.ranges.get(v.level as usize).copied().unwrap_or(0.0), v.level, ranges.join("/"), v.radio, v.call, v.muted
                 );
-                println!("  trames envoyées {}, reçues {}", self.voice_stats.sent, self.voice_stats.received);
+                let io = s.audio.lock().unwrap();
+                let st = io.engine.stats();
+                let kbps = if st.frames_sent > 0 { st.bytes_sent as f64 * 8.0 / (st.frames_sent as f64 * 0.02) / 1000.0 } else { 0.0 };
+                println!(
+                    "  micro : mode {}, touche {}, {}",
+                    io.engine.mode.name(),
+                    if io.engine.ptt { "enfoncée" } else { "relâchée" },
+                    match io.devices.as_ref().and_then(|d| d.input.as_ref()) {
+                        Some(i) => format!("{} ({} Hz, {} canaux)", i.name, i.sample_rate, i.channels),
+                        None => "aucun périphérique ouvert".into(),
+                    }
+                );
+                println!("  envoyé : {} trames Opus, {} octets ({kbps:.1} kb/s)", st.frames_sent, st.bytes_sent);
+                println!(
+                    "  reçu : {} trames, jouées {}, reconstruites (FEC) {}, masquées {}, en retard {}, jetées {}, invalides {}",
+                    st.received, st.played, st.recovered, st.concealed, st.late, st.dropped, st.invalid
+                );
+                if let Some(d) = &io.devices {
+                    let (errors, underruns) = d.problems();
+                    println!("  haut-parleur : {} ms en attente, {underruns} trous, {errors} erreurs", d.queued_ms());
+                }
+                drop(io);
                 for (id, t) in &s.talking {
                     println!("  #{id} parle ({}, volume {})", target_name(t.target), t.gain);
                 }
@@ -1172,5 +1276,34 @@ fn mb(bytes: u64) -> String {
         format!("{} Ko", bytes.div_ceil(1024))
     } else {
         format!("{:.1} Mo", bytes as f64 / (1024.0 * 1024.0)).replace('.', ",")
+    }
+}
+
+fn parse_target(arg: Option<&str>) -> Option<VoiceTarget> {
+    match arg {
+        None | Some("proximite") => Some(VoiceTarget::Proximity),
+        Some("radio") => Some(VoiceTarget::Radio),
+        Some("appel") => Some(VoiceTarget::Call),
+        _ => None,
+    }
+}
+
+/// Ouvre le micro et le haut-parleur par défaut. Le micro n'émet que touche
+/// enfoncée (`!ptt`), sauf si le joueur choisit la détection de voix.
+fn open_audio(io: &Arc<Mutex<crate::audio::VoiceIo>>) {
+    match leonx_voice::device::Devices::open(true, true) {
+        Ok(d) => {
+            let describe = |i: &Option<leonx_voice::device::DeviceInfo>| {
+                i.as_ref().map_or("aucun".into(), |i| format!("{} ({} Hz, {} canaux)", i.name, i.sample_rate, i.channels))
+            };
+            println!("[voix] micro : {} ; haut-parleur : {}", describe(&d.input), describe(&d.output));
+            for w in &d.warnings {
+                println!("[voix] {w}");
+            }
+            let mut io = io.lock().unwrap();
+            println!("[voix] mode du micro : {} (!ptt pour parler, !micro vad pour la détection de voix)", io.engine.mode.name());
+            io.devices = Some(d);
+        }
+        Err(e) => println!("[voix] audio indisponible : {e}"),
     }
 }

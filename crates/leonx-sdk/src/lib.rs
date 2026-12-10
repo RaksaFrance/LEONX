@@ -1557,4 +1557,42 @@ pub mod voice {
     pub fn talking() -> Vec<u32> {
         call("GetTalkingPlayers", Value::Null).unwrap_or_default()
     }
+
+    /// Client : état du micro et des périphériques.
+    #[derive(Deserialize, Debug, Clone, Default)]
+    pub struct AudioInfo {
+        /// `off`, `ptt` (touche) ou `vad` (détection de voix).
+        pub mode: String,
+        pub push_to_talk: bool,
+        /// Canal de la touche : `proximity`, `radio` ou `call`.
+        pub target: String,
+        /// Le micro émet en ce moment.
+        pub transmitting: bool,
+        /// Niveau du micro, de 0 à 1 (vu-mètre).
+        pub input_level: f32,
+        pub microphone: Option<String>,
+        pub speaker: Option<String>,
+    }
+
+    /// Client.
+    pub fn audio() -> AudioInfo {
+        call("GetVoiceAudio", Value::Null).unwrap_or_default()
+    }
+
+    /// Client : `off`, `ptt` (par défaut : rien ne part sans la touche) ou
+    /// `vad` (le micro émet dès que le joueur parle).
+    pub fn set_input_mode(mode: &str) -> Result<(), String> {
+        call::<Value>("SetVoiceInputMode", json!({ "mode": mode })).map(|_| ())
+    }
+
+    /// Client : touche « parler » enfoncée ou relâchée, et sur quel canal
+    /// (`proximity`, `radio`, `call`). Le serveur vérifie le canal.
+    pub fn push_to_talk(pressed: bool, target: &str) {
+        report(call::<Value>("SetVoicePushToTalk", json!({ "pressed": pressed, "target": target })));
+    }
+
+    /// Client : volume d'un joueur pour moi seul (0 : je ne l'entends plus ; 100 : normal ; 200 au plus).
+    pub fn set_player_volume(player: u32, percent: u8) {
+        report(call::<Value>("SetPlayerVoiceVolume", json!({ "player": player, "volume": percent })));
+    }
 }
