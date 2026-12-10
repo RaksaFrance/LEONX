@@ -9,3 +9,6 @@
 
 # Notes personnelles
 /négociation Rockstar
+
+# Réglages locaux de Claude Code
+.claude/settings.local.json
