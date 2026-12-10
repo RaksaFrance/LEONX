@@ -2,6 +2,8 @@
 //!
 //! Protections appliquées ici, avant que quoi que ce soit n'atteigne la
 //! boucle de jeu :
+//! - authentification : le joueur prouve son identifiant (`license:…`) en
+//!   signant un défi aléatoire, et donne le mot de passe du serveur s'il y en a un ;
 //! - délai maximal pour le handshake ;
 //! - nombre de connexions simultanées par IP ;
 //! - taille maximale des messages des clients ;
@@ -18,14 +20,16 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use leonx_protocol::{
-    read_msg, write_msg, ClientMsg, PlayerId, PlayerListEntry, ServerInfo, ServerMsg, MAX_CLIENT_FRAME_LEN,
+    auth, read_msg, write_msg, ClientMsg, PlayerId, PlayerListEntry, ServerInfo, ServerMsg, MAX_CLIENT_FRAME_LEN,
     PROTOCOL_VERSION,
 };
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use sha2::{Digest, Sha256};
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 
@@ -35,7 +39,7 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 pub enum GameEvent {
     Join {
         name: String,
-        protocol: u32,
+        license: String,
         addr: SocketAddr,
         tx: mpsc::Sender<ServerMsg>,
         reply: oneshot::Sender<Result<PlayerId, String>>,
@@ -158,6 +162,58 @@ impl Limiter {
     }
 }
 
+#[derive(Debug, PartialEq)]
+struct Refusal {
+    reason: String,
+    slow_down: bool,
+}
+
+impl Refusal {
+    fn new(reason: impl Into<String>) -> Self {
+        Self { reason: reason.into(), slow_down: false }
+    }
+}
+
+/// Compare deux secrets sans que le temps de réponse dépende du nombre de
+/// caractères corrects.
+fn same_secret(a: &str, b: &str) -> bool {
+    Sha256::digest(a.as_bytes()) == Sha256::digest(b.as_bytes())
+}
+
+/// `Hello` → `Challenge` → `Auth`. Renvoie le pseudo et l'identifiant prouvé.
+async fn handshake<R, W>(rd: &mut R, wr: &mut W, password: &str) -> anyhow::Result<Result<(String, String), Refusal>>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let Some(ClientMsg::Hello { protocol, name }) = read_msg::<ClientMsg, _>(rd, MAX_CLIENT_FRAME_LEN).await? else {
+        anyhow::bail!("premier message attendu : hello");
+    };
+    if protocol != PROTOCOL_VERSION {
+        return Ok(Err(Refusal::new(format!(
+            "version du protocole incompatible (serveur {PROTOCOL_VERSION}, client {protocol}) : mettez LEONX à jour"
+        ))));
+    }
+
+    let nonce: [u8; 32] = auth::random_bytes();
+    let password_required = !password.is_empty();
+    write_msg(wr, &ServerMsg::Challenge { nonce, password: password_required }).await?;
+
+    let Some(ClientMsg::Auth { public_key, signature, password: given }) =
+        read_msg::<ClientMsg, _>(rd, MAX_CLIENT_FRAME_LEN).await?
+    else {
+        anyhow::bail!("réponse au défi attendue");
+    };
+    let license = match auth::verify(&public_key, &nonce, &signature) {
+        Ok(l) => l,
+        Err(e) => return Ok(Err(Refusal::new(format!("authentification refusée : {e}")))),
+    };
+    if password_required && !same_secret(given.as_deref().unwrap_or(""), password) {
+        return Ok(Err(Refusal { reason: "mot de passe incorrect".into(), slow_down: true }));
+    }
+    Ok(Ok((name, license)))
+}
+
 async fn handle_connection(
     stream: TcpStream,
     addr: SocketAddr,
@@ -167,14 +223,25 @@ async fn handle_connection(
     stream.set_nodelay(true)?;
     let (mut rd, mut wr) = stream.into_split();
 
-    let hello = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_msg::<ClientMsg, _>(&mut rd, MAX_CLIENT_FRAME_LEN)).await??;
-    let Some(ClientMsg::Hello { protocol, name }) = hello else {
-        anyhow::bail!("premier message attendu : hello");
+    let (name, license) = match tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake(&mut rd, &mut wr, &config.password)).await
+    {
+        Err(_) => anyhow::bail!("délai de connexion dépassé"),
+        Ok(Err(e)) => return Err(e),
+        Ok(Ok(Ok(v))) => v,
+        Ok(Ok(Err(Refusal { reason, slow_down }))) => {
+            tracing::info!("{addr} refusé : {reason}");
+            if slow_down {
+                // Ralentit les essais de mots de passe.
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            write_msg(&mut wr, &ServerMsg::Rejected { reason }).await?;
+            return Ok(());
+        }
     };
 
     let (tx, mut out_rx) = mpsc::channel::<ServerMsg>(config.send_queue);
     let (reply_tx, reply_rx) = oneshot::channel();
-    events.send(GameEvent::Join { name, protocol, addr, tx, reply: reply_tx })?;
+    events.send(GameEvent::Join { name, license, addr, tx, reply: reply_tx })?;
     let id = match reply_rx.await? {
         Ok(id) => id,
         Err(reason) => {
@@ -243,6 +310,7 @@ async fn info(State(world): State<Arc<Mutex<World>>>) -> Json<ServerInfo> {
         resources: w.resources.clone(),
         protocol: PROTOCOL_VERSION,
         version: env!("CARGO_PKG_VERSION").to_string(),
+        password: !w.config.password.is_empty(),
     })
 }
 
@@ -301,5 +369,78 @@ mod tests {
         let lo: IpAddr = "127.0.0.1".parse().unwrap();
         let guards: Vec<_> = (0..10).map(|_| c.acquire(lo, 2)).collect();
         assert!(guards.iter().all(Option::is_some));
+    }
+}
+
+#[cfg(test)]
+mod handshake_tests {
+    use super::*;
+    use leonx_protocol::auth::Identity;
+    use leonx_protocol::MAX_FRAME_LEN;
+
+    /// Joue le rôle du client et renvoie le résultat de la poignée de main.
+    async fn run(
+        password: &str,
+        protocol: u32,
+        answer: impl FnOnce([u8; 32]) -> ClientMsg,
+    ) -> Result<(String, String), Refusal> {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (mut srd, mut swr) = tokio::io::split(server);
+        let (mut crd, mut cwr) = tokio::io::split(client);
+        let pw = password.to_string();
+        let srv = tokio::spawn(async move { handshake(&mut srd, &mut swr, &pw).await.unwrap() });
+
+        write_msg(&mut cwr, &ClientMsg::Hello { protocol, name: "Alice".into() }).await.unwrap();
+        if protocol == PROTOCOL_VERSION {
+            let Some(ServerMsg::Challenge { nonce, password: required }) =
+                read_msg::<ServerMsg, _>(&mut crd, MAX_FRAME_LEN).await.unwrap()
+            else {
+                panic!("défi attendu")
+            };
+            assert_eq!(required, !password.is_empty());
+            write_msg(&mut cwr, &answer(nonce)).await.unwrap();
+        }
+        srv.await.unwrap()
+    }
+
+    fn signed<'a>(id: &'a Identity, password: Option<&str>) -> impl FnOnce([u8; 32]) -> ClientMsg + 'a {
+        let password = password.map(str::to_string);
+        move |nonce| ClientMsg::Auth { public_key: id.public_key(), signature: id.sign_challenge(&nonce), password }
+    }
+
+    #[tokio::test]
+    async fn valid_signature_gives_license() {
+        let id = Identity::generate();
+        let got = run("", PROTOCOL_VERSION, signed(&id, None)).await;
+        assert_eq!(got, Ok(("Alice".to_string(), id.license())));
+    }
+
+    #[tokio::test]
+    async fn stolen_public_key_is_refused() {
+        let victim = Identity::generate();
+        let attacker = Identity::generate();
+        let got = run("", PROTOCOL_VERSION, |nonce| ClientMsg::Auth {
+            public_key: victim.public_key(),
+            signature: attacker.sign_challenge(&nonce),
+            password: None,
+        })
+        .await;
+        assert!(got.unwrap_err().reason.contains("authentification refusée"));
+    }
+
+    #[tokio::test]
+    async fn password_is_checked() {
+        let id = Identity::generate();
+        let bad = run("secret", PROTOCOL_VERSION, signed(&id, Some("devine"))).await.unwrap_err();
+        assert!(bad.slow_down);
+        assert!(run("secret", PROTOCOL_VERSION, signed(&id, None)).await.is_err());
+        assert!(run("secret", PROTOCOL_VERSION, signed(&id, Some("secret"))).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn old_protocol_is_refused_before_challenge() {
+        let id = Identity::generate();
+        let got = run("", 3, signed(&id, None)).await;
+        assert!(got.unwrap_err().reason.contains("version du protocole"));
     }
 }

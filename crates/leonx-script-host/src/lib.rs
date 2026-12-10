@@ -23,6 +23,8 @@
 //! - `log(level, ptr, len)` : 0 = debug, 1 = info, 2 = warn, 3 = error
 //! - `subscribe(ptr, len)` : s'abonne à un événement
 //! - `register_command(ptr, len)` : déclare une commande de chat / console
+//! - `restrict_command(ptr, len)` : réserve une commande déjà déclarée aux joueurs
+//!   qui ont la permission `command.<nom>` (le serveur vérifie avant l'appel)
 //! - `register_export(ptr, len)` : déclare un export appelable par les autres resources
 //! - `emit(name_ptr, name_len, payload_ptr, payload_len)` : `TriggerEvent` local
 //! - `call(name_ptr, name_len, args_ptr, args_len) -> u64` : appelle une
@@ -164,6 +166,7 @@ pub struct HostCtx<N> {
     natives: N,
     subscriptions: HashSet<String>,
     commands: HashSet<String>,
+    restricted: HashSet<String>,
     exports: HashSet<String>,
     outbox: Vec<(String, Value)>,
     cancelled: bool,
@@ -401,6 +404,7 @@ impl<N: Natives> ScriptHost<N> {
             natives,
             subscriptions: HashSet::new(),
             commands: HashSet::new(),
+            restricted: HashSet::new(),
             exports: HashSet::new(),
             outbox: Vec::new(),
             cancelled: false,
@@ -549,6 +553,18 @@ impl<N: Natives> ScriptHost<N> {
             let r = r.lock();
             !r.faulted && r.store.data().commands.contains(name)
         })
+    }
+
+    /// La commande est réservée aux joueurs ayant la permission `command.<nom>`.
+    pub fn command_restricted(&self, name: &str) -> bool {
+        // Même resource que celle que choisira `run_command` (la première).
+        self.slots()
+            .iter()
+            .find(|r| {
+                let r = r.lock();
+                !r.faulted && r.store.data().commands.contains(name)
+            })
+            .is_some_and(|r| r.lock().store.data().restricted.contains(name))
     }
 
     /// Exécute une commande enregistrée. Renvoie `false` si aucune resource
@@ -712,6 +728,16 @@ fn define_imports<N: Natives>(linker: &mut Linker<HostCtx<N>>) -> Result<()> {
         |mut caller: Caller<'_, HostCtx<N>>, ptr: u32, len: u32| -> Result<()> {
             let name = read_guest_str(&mut caller, ptr, len)?;
             caller.data_mut().commands.insert(name);
+            Ok(())
+        },
+    )?;
+
+    linker.func_wrap(
+        "leonx",
+        "restrict_command",
+        |mut caller: Caller<'_, HostCtx<N>>, ptr: u32, len: u32| -> Result<()> {
+            let name = read_guest_str(&mut caller, ptr, len)?;
+            caller.data_mut().restricted.insert(name);
             Ok(())
         },
     )?;

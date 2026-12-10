@@ -10,7 +10,14 @@ cull_distance = 500.0 # mètres : au-delà, les joueurs ne sont pas synchronisé
 resources_dir = "dist/resources"
 # Équivalent de `ensure` dans FiveM. Les dépendances (par exemple le
 # framework leonx-core) sont démarrées automatiquement avant.
-resources = ["leonx-core", "leonx-shop", "basic-commands"]
+resources = ["leonx-core", "leonx-shop", "leonx-admin", "basic-commands"]
+
+# --- Accès ---
+# Chaque joueur a un identifiant `license:…` lié à une clé créée sur son PC
+# (il le voit à la connexion, ou avec `!id`). Il sert aux sauvegardes, aux
+# bannissements et aux permissions ; le pseudo, lui, peut changer.
+password = ""             # vide = serveur public
+whitelist = false         # true : seuls les joueurs ayant `leonx.join` entrent
 
 # --- Scripts (protections, voir docs/stabilite.md) ---
 script_timeout_ms = 500   # durée max d'un appel de script (anti boucle infinie)
@@ -38,3 +45,22 @@ violations_before_kick = 100
 
 [convars]
 motd = "Bienvenue sur LEONX !"
+
+# --- Permissions (dans l'esprit des ACE de FiveM) ---
+# Une permission accorde aussi tout ce qui la prolonge : `command` accorde
+# `command.kick`, `*` accorde tout. Un `deny` l'emporte sur un `allow`.
+# Les commandes réservées d'une resource demandent `command.<nom>`.
+# En jeu : `group add <id|license> <groupe>` dans la console (enregistré en base).
+
+[permissions.groups.everyone]   # tous les joueurs
+allow = ["leonx.join"]
+
+[permissions.groups.moderator]
+allow = ["command.kick", "command.goto", "command.bring", "command.tp", "command.annonce", "command.groupes"]
+
+[permissions.groups.admin]
+inherits = ["moderator"]
+allow = ["command", "leonx"]    # toutes les commandes, toutes les permissions leonx.*
+
+[permissions.players]
+# "license:0123456789abcdef0123456789abcdef01234567" = ["admin"]

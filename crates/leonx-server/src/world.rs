@@ -11,6 +11,8 @@ use tokio::sync::mpsc::Sender;
 pub struct Player {
     pub id: PlayerId,
     pub name: String,
+    /// Identifiant stable (`license:…`), prouvé par signature à la connexion.
+    pub license: String,
     pub addr: SocketAddr,
     pub pos: Vec3,
     pub heading: f32,
@@ -44,11 +46,13 @@ pub struct World {
     /// Joueurs à déconnecter, traités par la boucle de jeu (les scripts ne
     /// peuvent pas déclencher `playerDropped` pendant leur propre exécution).
     pub pending_drops: Vec<(PlayerId, String)>,
+    pub perms: crate::perms::Permissions,
     next_id: PlayerId,
 }
 
 impl World {
     pub fn new(config: Arc<Config>) -> Self {
+        let perms = crate::perms::Permissions::new(&config.permissions);
         Self {
             config,
             players: BTreeMap::new(),
@@ -56,6 +60,7 @@ impl World {
             client_files: BTreeMap::new(),
             started: Instant::now(),
             pending_drops: Vec::new(),
+            perms,
             next_id: 1,
         }
     }

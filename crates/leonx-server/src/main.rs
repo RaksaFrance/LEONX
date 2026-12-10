@@ -2,17 +2,19 @@
 //!
 //! `leonx-server [chemin/vers/server.toml]`
 
+mod access;
 mod config;
 mod db;
 mod grid;
 mod natives;
 mod net;
+mod perms;
 mod ratelimit;
 mod world;
 
 use config::Config;
 use db::Database;
-use leonx_protocol::{ClientMsg, PlayerId, PlayerState, ServerMsg, PROTOCOL_VERSION};
+use leonx_protocol::{auth, ClientMsg, PlayerId, PlayerState, ServerMsg};
 use leonx_script_host::{Manifest, ScriptHost};
 use natives::ServerNatives;
 use net::GameEvent;
@@ -48,6 +50,14 @@ async fn main() -> anyhow::Result<()> {
     let world = Arc::new(Mutex::new(World::new(config.clone())));
     let db = Database::open(&config.database, Duration::from_millis(config.db_timeout_ms.max(1)))
         .map_err(|e| anyhow::anyhow!("base de données {} : {e}", config.database.display()))?;
+    access::init(&db).map_err(|e| anyhow::anyhow!("base de données : {e}"))?;
+    world.lock().perms.set_stored(access::load_groups(&db).map_err(|e| anyhow::anyhow!("groupes : {e}"))?);
+    if !config.password.is_empty() {
+        tracing::info!("serveur protégé par mot de passe");
+    }
+    if config.whitelist {
+        tracing::info!("liste blanche active : permission `leonx.join` requise");
+    }
 
     let mut server = Server {
         scripts: ScriptHost::new(config.script_limits()).map_err(|e| anyhow::anyhow!("{e:?}"))?,
@@ -303,12 +313,23 @@ impl Server {
 
     fn on_event(&mut self, ev: GameEvent) {
         match ev {
-            GameEvent::Join { name, protocol, addr, tx, reply } => {
+            GameEvent::Join { name, license, addr, tx, reply } => {
                 let name = name.trim().to_string();
+                // Bannissement : identifiant ou IP. En cas d'erreur de la base,
+                // on refuse plutôt que de laisser entrer un joueur banni.
+                let ban = access::find(&self.db.lock(), &license, addr.ip());
                 let check = {
                     let w = self.world();
-                    if protocol != PROTOCOL_VERSION {
-                        Err(format!("version du protocole incompatible (serveur {PROTOCOL_VERSION}, client {protocol})"))
+                    if let Err(e) = &ban {
+                        tracing::error!("vérification des bannissements impossible : {e}");
+                        Err("erreur du serveur, réessayez plus tard".to_string())
+                    } else if let Ok(Some(b)) = &ban {
+                        tracing::info!("{name} ({license}) refusé : banni ({}, par {})", b.reason, b.banned_by);
+                        Err(b.message())
+                    } else if self.config.whitelist && !w.perms.is_allowed(&license, "leonx.join") {
+                        Err(format!("ce serveur est sur liste blanche. Votre identifiant : {license}"))
+                    } else if w.players.values().any(|p| p.license == license) {
+                        Err("cet identifiant est déjà connecté".to_string())
                     } else if name.is_empty()
                         || name.chars().count() > MAX_NAME_LEN
                         || name.chars().any(|c| c.is_control() || matches!(c, '<' | '>'))
@@ -337,6 +358,7 @@ impl Server {
                         Player {
                             id,
                             name: name.clone(),
+                            license: license.clone(),
                             addr,
                             pos: Default::default(),
                             heading: 0.0,
@@ -365,8 +387,8 @@ impl Server {
                     id
                 };
                 let _ = reply.send(Ok(id));
-                tracing::info!("{name} (#{id}) connecté depuis {addr}");
-                self.scripts.trigger("playerJoining", &json!({ "id": id, "name": name }));
+                tracing::info!("{name} (#{id}, {license}) connecté depuis {addr}");
+                self.scripts.trigger("playerJoining", &json!({ "id": id, "name": name, "license": license }));
             }
 
             GameEvent::Message { id, msg } => self.on_message(id, msg),
@@ -382,7 +404,7 @@ impl Server {
 
     fn on_message(&mut self, id: PlayerId, msg: ClientMsg) {
         match msg {
-            ClientMsg::Hello { .. } => {}
+            ClientMsg::Hello { .. } | ClientMsg::Auth { .. } => {} // seulement pendant la connexion
             ClientMsg::Ping { t } => self.world().send(id, ServerMsg::Pong { t }),
             ClientMsg::Position { pos, heading } => self.on_position(id, pos, heading),
             ClientMsg::Chat { text } => {
@@ -454,6 +476,16 @@ impl Server {
         let mut parts = line.split_whitespace();
         let Some(name) = parts.next() else { return false };
         let args: Vec<String> = parts.map(str::to_string).collect();
+        if source != 0 && self.scripts.command_restricted(name) {
+            let ace = format!("command.{name}");
+            let mut w = self.world();
+            let allowed = w.players.get(&source).is_some_and(|p| w.perms.is_allowed(&p.license, &ace));
+            if !allowed {
+                tracing::info!("#{source} : /{name} refusée (permission `{ace}` manquante)");
+                w.send(source, ServerMsg::Chat { from: None, text: format!("Permission refusée : /{name}") });
+                return true;
+            }
+        }
         let payload = json!({ "source": source, "args": args, "raw": line });
         let handled = self.scripts.run_command(name, &payload);
         if !handled && source != 0 {
@@ -478,7 +510,7 @@ impl Server {
             tracing::info!("{} (#{id}) déconnecté : {reason}", p.name);
             self.scripts.trigger(
                 "playerDropped",
-                &json!({ "id": id, "name": p.name, "reason": reason, "pos": p.pos }),
+                &json!({ "id": id, "name": p.name, "license": p.license, "reason": reason, "pos": p.pos }),
             );
         }
     }
@@ -523,6 +555,9 @@ impl Server {
             "help" => {
                 tracing::info!("console : status, say <texte>, kick <id> [raison], start/stop/restart <resource>,");
                 tracing::info!("          resources, perf [reset], quit");
+                tracing::info!("accès  : ban <id|license> [raison], tempban <id|license> <30m|2h|7d> [raison],");
+                tracing::info!("          unban <license>, bans, group add|remove <id|license> <groupe>, groups,");
+                tracing::info!("          perms <id|license> [permission]");
                 let mut extra: Vec<String> =
                     self.scripts.resources().into_iter().flat_map(|r| r.commands).collect();
                 extra.sort();
@@ -534,7 +569,16 @@ impl Server {
                 let w = self.world();
                 tracing::info!("{} joueur(s) sur {}", w.players.len(), self.config.max_players);
                 for p in w.players.values() {
-                    tracing::info!("  #{} {} {} ({:.1}, {:.1}, {:.1})", p.id, p.name, p.addr, p.pos.x, p.pos.y, p.pos.z);
+                    tracing::info!(
+                        "  #{} {} {} {} ({:.1}, {:.1}, {:.1})",
+                        p.id,
+                        p.name,
+                        p.license,
+                        p.addr,
+                        p.pos.x,
+                        p.pos.y,
+                        p.pos.z
+                    );
                 }
             }
             "resources" => {
@@ -566,6 +610,17 @@ impl Server {
                     Err(_) => tracing::warn!("usage : kick <id> [raison]"),
                 }
             }
+            "ban" => self.console_ban(rest, false),
+            "tempban" => self.console_ban(rest, true),
+            "unban" => match access::remove(&self.db.lock(), rest) {
+                Ok(true) => tracing::info!("{rest} n'est plus banni"),
+                Ok(false) => tracing::warn!("{rest} n'est pas banni (usage : unban <license:…>)"),
+                Err(e) => tracing::error!("unban : {e}"),
+            },
+            "bans" => self.console_bans(),
+            "group" => self.console_group(rest),
+            "groups" => self.console_groups(),
+            "perms" => self.console_perms(rest),
             "start" | "ensure" => {
                 self.start_resource(rest);
             }
@@ -593,6 +648,151 @@ impl Server {
         true
     }
 
+    /// `#id` d'un joueur connecté ou identifiant `license:…` (connecté ou non).
+    fn find_target(&self, s: &str) -> Option<Target> {
+        let w = self.world();
+        if let Ok(id) = s.parse::<PlayerId>() {
+            return w.players.get(&id).map(|p| Target {
+                license: p.license.clone(),
+                name: p.name.clone(),
+                id: Some(id),
+                ip: Some(p.addr.ip()),
+            });
+        }
+        if !auth::is_license(s) {
+            return None;
+        }
+        let online = w.players.values().find(|p| p.license == s);
+        Some(Target {
+            license: s.to_string(),
+            name: online.map(|p| p.name.clone()).unwrap_or_default(),
+            id: online.map(|p| p.id),
+            ip: online.map(|p| p.addr.ip()),
+        })
+    }
+
+    fn console_ban(&mut self, rest: &str, temporary: bool) {
+        let usage = if temporary {
+            "usage : tempban <id|license> <durée : 30m, 2h, 7d…> [raison]"
+        } else {
+            "usage : ban <id|license> [raison]"
+        };
+        let mut parts = rest.splitn(if temporary { 3 } else { 2 }, ' ');
+        let Some(target) = parts.next().and_then(|t| self.find_target(t)) else {
+            return tracing::warn!("{usage} (joueur introuvable)");
+        };
+        let duration = if temporary {
+            match parts.next().and_then(access::parse_duration) {
+                Some(d) => Some(d),
+                None => return tracing::warn!("{usage}"),
+            }
+        } else {
+            None
+        };
+        let reason = parts.next().map(str::trim).filter(|r| !r.is_empty()).unwrap_or("banni par un administrateur");
+        let ban = access::NewBan {
+            license: &target.license,
+            name: &target.name,
+            ip: target.ip,
+            reason,
+            by: "console",
+            duration_secs: duration,
+        };
+        if let Err(e) = access::add(&self.db.lock(), ban) {
+            return tracing::error!("ban : {e}");
+        }
+        let how_long = duration.map(access::format_duration).unwrap_or_else(|| "définitivement".into());
+        tracing::info!("{} {} banni {how_long} : {reason}", target.name, target.license);
+        if let Some(id) = target.id {
+            let msg = match duration {
+                Some(d) => format!("banni pour {} : {reason}", access::format_duration(d)),
+                None => format!("banni : {reason}"),
+            };
+            self.world().pending_drops.push((id, msg));
+        }
+    }
+
+    fn console_bans(&self) {
+        match access::list(&self.db.lock()) {
+            Ok(bans) if bans.is_empty() => tracing::info!("aucun bannissement en cours"),
+            Ok(bans) => {
+                for b in bans {
+                    let left = match b.expires {
+                        Some(t) => format!("encore {}", access::format_duration((t - access::now()).max(0) as u64)),
+                        None => "définitif".into(),
+                    };
+                    tracing::info!("  {} {} [{left}] par {} : {}", b.license, b.name, b.banned_by, b.reason);
+                }
+            }
+            Err(e) => tracing::error!("bans : {e}"),
+        }
+    }
+
+    fn console_group(&mut self, rest: &str) {
+        let parts: Vec<&str> = rest.split_whitespace().collect();
+        let [action @ ("add" | "remove"), who, group] = parts[..] else {
+            return tracing::warn!("usage : group add|remove <id|license> <groupe>");
+        };
+        let Some(target) = self.find_target(who) else {
+            return tracing::warn!("joueur `{who}` introuvable (id d'un joueur connecté ou license:…)");
+        };
+        if !self.world().perms.group_exists(group) {
+            let known: Vec<String> = self.world().perms.group_names().cloned().collect();
+            return tracing::warn!("groupe `{group}` inconnu (groupes : {})", known.join(", "));
+        }
+        let db = self.db.lock();
+        let mut w = self.world.lock();
+        if action == "add" {
+            if let Err(e) = access::add_group(&db, &target.license, group) {
+                return tracing::error!("group : {e}");
+            }
+            w.perms.add_stored(&target.license, group);
+            tracing::info!("{} {} ajouté au groupe `{group}`", target.name, target.license);
+        } else {
+            if w.perms.in_config(&target.license, group) {
+                tracing::warn!("{} est dans `{group}` par server.toml : retirez-le du fichier", target.license);
+            }
+            if let Err(e) = access::remove_group(&db, &target.license, group) {
+                return tracing::error!("group : {e}");
+            }
+            w.perms.remove_stored(&target.license, group);
+            tracing::info!("{} {} retiré du groupe `{group}`", target.name, target.license);
+        }
+    }
+
+    fn console_groups(&self) {
+        let w = self.world();
+        let members = w.perms.members();
+        for group in w.perms.group_names() {
+            let list: Vec<String> = members
+                .iter()
+                .filter(|(_, g)| g.contains(group))
+                .map(|(license, _)| {
+                    match w.players.values().find(|p| &p.license == license) {
+                        Some(p) => format!("{license} ({}, #{})", p.name, p.id),
+                        None => license.clone(),
+                    }
+                })
+                .collect();
+            let shown = if group == perms::EVERYONE { "tous les joueurs".to_string() } else { list.join(", ") };
+            tracing::info!("  {group} : {shown}");
+        }
+    }
+
+    fn console_perms(&self, rest: &str) {
+        let (who, ace) = rest.split_once(' ').map(|(a, b)| (a, Some(b.trim()))).unwrap_or((rest, None));
+        let Some(target) = self.find_target(who) else {
+            return tracing::warn!("usage : perms <id|license> [permission]");
+        };
+        let w = self.world();
+        let groups: Vec<String> = w.perms.groups_of(&target.license).into_iter().collect();
+        tracing::info!("{} {} : groupes {}", target.name, target.license, groups.join(", "));
+        if let Some(ace) = ace {
+            let verdict = if w.perms.is_allowed(&target.license, ace) { "autorisé" } else { "refusé" };
+            tracing::info!("  {ace} : {verdict}");
+        }
+    }
+
     fn shutdown(&mut self) {
         let ids: Vec<PlayerId> = self.world().players.keys().copied().collect();
         for id in ids {
@@ -603,6 +803,14 @@ impl Server {
             self.stop_resource(name);
         }
     }
+}
+
+/// Cible d'une commande d'administration.
+struct Target {
+    license: String,
+    name: String,
+    id: Option<PlayerId>,
+    ip: Option<std::net::IpAddr>,
 }
 
 /// Lit la console dans un thread dédié (stdin est bloquant).

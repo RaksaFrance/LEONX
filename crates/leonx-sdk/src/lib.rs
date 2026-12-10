@@ -29,7 +29,7 @@ pub use serde_json::{self, json, Value};
 pub mod prelude {
     pub use crate::events::*;
     pub use crate::{
-        call, cancel_event, client, command, convar, db, debug, emit, error, every, export, exports, info, on, on_net,
+        call, cancel_event, client, command, command_restricted, convar, db, debug, emit, error, every, export, exports, info, on, on_net,
         resource_name, server, warn, CommandCtx, Player, Vec3,
     };
     pub use serde::{Deserialize, Serialize};
@@ -47,6 +47,7 @@ mod ffi {
         pub fn log(level: u32, ptr: *const u8, len: usize);
         pub fn subscribe(ptr: *const u8, len: usize);
         pub fn register_command(ptr: *const u8, len: usize);
+        pub fn restrict_command(ptr: *const u8, len: usize);
         pub fn register_export(ptr: *const u8, len: usize);
         pub fn call_export(
             res_ptr: *const u8,
@@ -71,6 +72,7 @@ mod ffi {
     }
     pub unsafe fn subscribe(_: *const u8, _: usize) {}
     pub unsafe fn register_command(_: *const u8, _: usize) {}
+    pub unsafe fn restrict_command(_: *const u8, _: usize) {}
     pub unsafe fn register_export(_: *const u8, _: usize) {}
     pub unsafe fn call_export(_: *const u8, _: usize, _: *const u8, _: usize, _: *const u8, _: usize) -> u64 {
         0
@@ -403,6 +405,14 @@ impl CommandCtx {
         (!self.local && self.source != 0).then_some(Player(self.source))
     }
 
+    /// La source a la permission `ace` (la console a toutes les permissions).
+    pub fn is_allowed(&self, ace: &str) -> bool {
+        match self.player() {
+            Some(p) => p.is_allowed(ace),
+            None => !self.local,
+        }
+    }
+
     /// Répond dans le chat du joueur, ou dans la console.
     pub fn reply(&self, text: &str) {
         if self.local {
@@ -427,6 +437,14 @@ pub fn command(name: &str, mut f: impl FnMut(CommandCtx) + 'static) {
             }
         }))
     });
+}
+
+/// Déclare une commande réservée (`RegisterCommand(nom, f, true)` sur FiveM) :
+/// seuls les joueurs ayant la permission `command.<nom>` peuvent l'utiliser,
+/// le serveur vérifie avant d'appeler `f`. La console peut toujours.
+pub fn command_restricted(name: &str, f: impl FnMut(CommandCtx) + 'static) {
+    command(name, f);
+    unsafe { ffi::restrict_command(name.as_ptr(), name.len()) };
 }
 
 // --- Minuteries ----------------------------------------------------------------
@@ -526,6 +544,29 @@ impl Player {
     pub fn kick(self, reason: &str) {
         report(call::<Value>("DropPlayer", json!({ "id": self.0, "reason": reason })));
     }
+
+    /// Identifiant stable du joueur (`license:…`), lié à sa clé et non à son
+    /// pseudo : à utiliser pour sauvegarder ses données.
+    pub fn license(self) -> String {
+        call("GetPlayerLicense", json!({ "id": self.0 })).unwrap_or_default()
+    }
+
+    /// Le joueur a la permission `ace` (`IsPlayerAceAllowed`).
+    pub fn is_allowed(self, ace: &str) -> bool {
+        call("IsPlayerAceAllowed", json!({ "id": self.0, "ace": ace })).unwrap_or(false)
+    }
+
+    /// Groupes de permissions du joueur (`everyone` compris).
+    pub fn groups(self) -> Vec<String> {
+        call("GetPlayerGroups", json!({ "id": self.0 })).unwrap_or_default()
+    }
+
+    /// Bannit le joueur (identifiant et IP) puis l'expulse. `duration_secs` :
+    /// `None` = définitif. `by` : auteur, pour l'historique.
+    pub fn ban(self, reason: &str, duration_secs: Option<u64>, by: &str) -> Result<(), String> {
+        call::<Value>("BanPlayer", json!({ "id": self.0, "reason": reason, "duration_secs": duration_secs, "by": by }))
+            .map(|_| ())
+    }
 }
 
 fn report(r: Result<Value, String>) {
@@ -551,6 +592,11 @@ pub mod server {
     pub fn trigger_all(event: &str, payload: impl Serialize) {
         let payload = serde_json::to_value(payload).unwrap_or(Value::Null);
         report(call::<Value>("TriggerClientEvent", json!({ "target": null, "name": event, "payload": payload })));
+    }
+
+    /// Lève le bannissement d'un identifiant `license:…`. `Ok(false)` : il n'était pas banni.
+    pub fn unban(license: &str) -> Result<bool, String> {
+        call("UnbanPlayer", json!({ "license": license }))
     }
 
     /// Millisecondes écoulées depuis le démarrage du serveur.
@@ -640,12 +686,17 @@ pub mod events {
     pub struct PlayerJoining {
         pub id: u32,
         pub name: String,
+        /// Identifiant stable (`license:…`).
+        #[serde(default)]
+        pub license: String,
     }
 
     #[derive(Deserialize, Debug, Clone)]
     pub struct PlayerDropped {
         pub id: u32,
         pub name: String,
+        #[serde(default)]
+        pub license: String,
         pub reason: String,
         /// Dernière position connue.
         #[serde(default)]

@@ -32,7 +32,8 @@ pub fn start() {
         None => c.reply("Commande réservée aux joueurs."),
     });
 
-    command("tp", |c| {
+    // Réservée : un joueur ordinaire ne doit pas pouvoir se téléporter (permission `command.tp`).
+    command_restricted("tp", |c| {
         let coords: Vec<f32> = c.args.iter().filter_map(|a| a.parse().ok()).collect();
         match (c.player(), coords.as_slice()) {
             (Some(p), [x, y, z]) => {

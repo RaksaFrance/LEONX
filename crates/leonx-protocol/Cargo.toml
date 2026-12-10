@@ -9,6 +9,9 @@ license.workspace = true
 serde.workspace = true
 postcard = { version = "1", features = ["use-std"] }
 tokio = { workspace = true, features = ["io-util"] }
+ed25519-dalek.workspace = true
+getrandom.workspace = true
+sha2.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

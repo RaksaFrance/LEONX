@@ -54,7 +54,7 @@ fn require(w: &World, id: PlayerId) -> Result<(), String> {
 }
 
 impl Natives for ServerNatives {
-    fn call(&mut self, _resource: &str, name: &str, a: Value) -> Result<Value, String> {
+    fn call(&mut self, resource: &str, name: &str, a: Value) -> Result<Value, String> {
         // La base de données a son propre verrou : elle ne bloque pas le monde.
         match name {
             "DbExecute" => {
@@ -64,6 +64,15 @@ impl Natives for ServerNatives {
             "DbQuery" => {
                 let Sql { sql, params } = args(a)?;
                 return self.db.lock().query(&sql, &params);
+            }
+            "BanPlayer" => return self.ban_player(resource, a),
+            "UnbanPlayer" => {
+                #[derive(Deserialize)]
+                struct A {
+                    license: String,
+                }
+                let A { license } = args(a)?;
+                return crate::access::remove(&self.db.lock(), &license).map(|removed| json!(removed));
             }
             _ => {}
         }
@@ -75,6 +84,26 @@ impl Natives for ServerNatives {
                 let Id { id } = args(a)?;
                 require(&w, id)?;
                 Ok(json!(w.players[&id].name))
+            }
+            "GetPlayerLicense" => {
+                let Id { id } = args(a)?;
+                require(&w, id)?;
+                Ok(json!(w.players[&id].license))
+            }
+            "IsPlayerAceAllowed" => {
+                #[derive(Deserialize)]
+                struct A {
+                    id: PlayerId,
+                    ace: String,
+                }
+                let A { id, ace } = args(a)?;
+                require(&w, id)?;
+                Ok(json!(w.perms.is_allowed(&w.players[&id].license, &ace)))
+            }
+            "GetPlayerGroups" => {
+                let Id { id } = args(a)?;
+                require(&w, id)?;
+                Ok(json!(w.perms.groups_of(&w.players[&id].license)))
             }
             "GetPlayerPosition" => {
                 let Id { id } = args(a)?;
@@ -166,5 +195,38 @@ impl Natives for ServerNatives {
             "GetMaxPlayers" => Ok(json!(w.config.max_players)),
             other => Err(format!("native inconnue `{other}`")),
         }
+    }
+}
+
+impl ServerNatives {
+    /// Bannit un joueur connecté (identifiant + IP) puis l'expulse.
+    fn ban_player(&mut self, resource: &str, a: Value) -> Result<Value, String> {
+        #[derive(Deserialize)]
+        struct A {
+            id: PlayerId,
+            reason: String,
+            duration_secs: Option<u64>,
+            #[serde(default)]
+            by: String,
+        }
+        let A { id, reason, duration_secs, by } = args(a)?;
+        let (license, name, ip) = {
+            let w = self.world.lock();
+            require(&w, id)?;
+            let p = &w.players[&id];
+            (p.license.clone(), p.name.clone(), p.addr.ip())
+        };
+        let by = if by.is_empty() { resource.to_string() } else { format!("{by} via {resource}") };
+        crate::access::add(
+            &self.db.lock(),
+            crate::access::NewBan { license: &license, name: &name, ip: Some(ip), reason: &reason, by: &by, duration_secs },
+        )?;
+        tracing::warn!("{name} ({license}) banni par {by} : {reason}");
+        let msg = match duration_secs {
+            Some(d) => format!("banni pour {} : {reason}", crate::access::format_duration(d)),
+            None => format!("banni : {reason}"),
+        };
+        self.world.lock().pending_drops.push((id, msg));
+        Ok(Value::Null)
     }
 }

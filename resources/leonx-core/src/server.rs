@@ -36,8 +36,12 @@ const MAX_ITEM_COUNT: u32 = 1_000;
 const SAVE_INTERVAL_MS: u64 = 60_000;
 const PAY_INTERVAL_MS: u64 = 10 * 60_000;
 
-const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS leonx_characters (
-    name TEXT PRIMARY KEY,
+/// Les personnages sont liés à l'identifiant du joueur (`license:…`), pas à
+/// son pseudo : changer de pseudo garde le personnage, et prendre le pseudo
+/// de quelqu'un ne donne pas accès au sien.
+const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS leonx_players (
+    license TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
     cash INTEGER NOT NULL,
     bank INTEGER NOT NULL,
     job TEXT NOT NULL,
@@ -57,10 +61,10 @@ pub fn start() {
     }
     // Resource (re)démarrée avec des joueurs déjà connectés.
     for p in server::players() {
-        load(p.id(), &p.name(), false);
+        load(p.id(), &p.license(), &p.name(), false);
     }
 
-    on("playerJoining", |e: PlayerJoining| load(e.id, &e.name, true));
+    on("playerJoining", |e: PlayerJoining| load(e.id, &e.license, &e.name, true));
     on("playerDropped", |e: PlayerDropped| {
         if let Some(data) = PLAYERS.with(|p| p.borrow_mut().remove(&e.id)) {
             persist(&data, e.pos);
@@ -95,10 +99,15 @@ struct Row {
 
 /// `restore_pos` : seulement à la connexion, pas au redémarrage de la resource
 /// (sinon les joueurs en ligne seraient téléportés à leur dernière sauvegarde).
-fn load(id: u32, name: &str, restore_pos: bool) {
+fn load(id: u32, license: &str, name: &str, restore_pos: bool) {
+    if license.is_empty() {
+        error(&format!("{name} (#{id}) sans identifiant : personnage non chargé"));
+        Player(id).kick("Identifiant manquant.");
+        return;
+    }
     let row = db::query_one::<Row>(
-        "SELECT cash, bank, job, grade, inventory, x, y, z FROM leonx_characters WHERE name = ?1",
-        [name],
+        "SELECT cash, bank, job, grade, inventory, x, y, z FROM leonx_players WHERE license = ?1",
+        [license],
     );
     let data = match row {
         Ok(Some(r)) => {
@@ -112,6 +121,7 @@ fn load(id: u32, name: &str, restore_pos: bool) {
             PlayerData {
                 id,
                 name: name.to_string(),
+                license: license.to_string(),
                 cash: r.cash,
                 bank: r.bank,
                 job,
@@ -123,6 +133,7 @@ fn load(id: u32, name: &str, restore_pos: bool) {
             let data = PlayerData {
                 id,
                 name: name.to_string(),
+                license: license.to_string(),
                 cash: START_CASH,
                 bank: START_BANK,
                 job: "unemployed".into(),
@@ -130,7 +141,7 @@ fn load(id: u32, name: &str, restore_pos: bool) {
                 inventory: Default::default(),
             };
             persist(&data, None);
-            info!("nouveau personnage : {name}");
+            info!("nouveau personnage : {name} ({license})");
             data
         }
         Err(e) => {
@@ -154,13 +165,13 @@ fn persist(d: &PlayerData, pos: Option<Vec3>) {
         None => (None, None, None),
     };
     let result = db::execute(
-        "INSERT INTO leonx_characters (name, cash, bank, job, grade, inventory, x, y, z)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-         ON CONFLICT(name) DO UPDATE SET
-            cash = excluded.cash, bank = excluded.bank, job = excluded.job,
+        "INSERT INTO leonx_players (license, name, cash, bank, job, grade, inventory, x, y, z)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+         ON CONFLICT(license) DO UPDATE SET
+            name = excluded.name, cash = excluded.cash, bank = excluded.bank, job = excluded.job,
             grade = excluded.grade, inventory = excluded.inventory,
             x = COALESCE(excluded.x, x), y = COALESCE(excluded.y, y), z = COALESCE(excluded.z, z)",
-        json!([d.name, d.cash, d.bank, d.job, d.grade, inventory, x, y, z]),
+        json!([d.license, d.name, d.cash, d.bank, d.job, d.grade, inventory, x, y, z]),
     );
     if let Err(e) = result {
         error(&format!("sauvegarde de {} impossible : {e}", d.name));
@@ -382,11 +393,9 @@ fn register_commands() {
         Player(to).send_chat(&format!("{} vous a donné {amount} $.", from.name()));
     });
 
-    // Administration : console du serveur uniquement (pas encore d'ACL).
-    command("donnerargent", |c| {
-        if !console_only(&c) {
-            return;
-        }
+    // Administration : console du serveur, ou joueurs ayant la permission
+    // `command.<nom>` (voir [permissions] dans server.toml).
+    command_restricted("donnerargent", |c| {
         let parsed = (|| {
             let id = c.args.first()?.parse().ok()?;
             let account = match c.args.get(1)?.as_str() {
@@ -395,7 +404,7 @@ fn register_commands() {
                 _ => return None,
             };
             let amount = c.args.get(2)?.parse().ok()?;
-            Some(MoneyArgs { id, account, amount, reason: "console".into() })
+            Some(MoneyArgs { id, account, amount, reason: admin_name(&c) })
         })();
         match parsed {
             Some(a) => match add_money(a) {
@@ -406,10 +415,7 @@ fn register_commands() {
         }
     });
 
-    command("setjob", |c| {
-        if !console_only(&c) {
-            return;
-        }
+    command_restricted("setjob", |c| {
         let (Some(id), Some(job)) = (c.args.first().and_then(|a| a.parse().ok()), c.args.get(1)) else {
             return c.reply("Usage : setjob <id> <métier> [grade]");
         };
@@ -420,10 +426,7 @@ fn register_commands() {
         }
     });
 
-    command("donneritem", |c| {
-        if !console_only(&c) {
-            return;
-        }
+    command_restricted("donneritem", |c| {
         let (Some(id), Some(item)) = (c.args.first().and_then(|a| a.parse().ok()), c.args.get(1)) else {
             return c.reply("Usage : donneritem <id> <objet> [quantité]");
         };
@@ -435,10 +438,10 @@ fn register_commands() {
     });
 }
 
-fn console_only(c: &CommandCtx) -> bool {
-    if c.source != 0 {
-        c.reply("Commande réservée à la console du serveur.");
-        return false;
+/// Auteur d'une commande d'administration, pour les journaux.
+fn admin_name(c: &CommandCtx) -> String {
+    match c.player() {
+        Some(p) => format!("admin {}", p.name()),
+        None => "console".into(),
     }
-    true
 }

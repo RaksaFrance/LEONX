@@ -97,6 +97,9 @@ impl Account {
 pub struct PlayerData {
     pub id: u32,
     pub name: String,
+    /// Identifiant stable du joueur (`license:…`).
+    #[serde(default)]
+    pub license: String,
     pub cash: i64,
     pub bank: i64,
     pub job: String,

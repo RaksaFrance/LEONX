@@ -9,12 +9,14 @@
 //! et `Welcome` / `Rejected` les deux premières de [`ServerMsg`], pour que
 //! deux versions différentes puissent au moins se dire qu'elles le sont.
 
+pub mod auth;
+
 use serde::{Deserialize, Serialize};
 use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Incrémenté à chaque changement incompatible du protocole.
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 /// Port de jeu par défaut. Le port HTTP (infos du serveur) est `port + 1`.
 pub const DEFAULT_PORT: u16 = 30120;
 /// Taille maximale d'une trame envoyée par le serveur.
@@ -56,6 +58,8 @@ pub enum ClientMsg {
     /// Équivalent de `TriggerServerEvent`.
     ServerEvent { name: String, payload: String },
     Ping { t: u64 },
+    /// Réponse au défi `ServerMsg::Challenge` (voir [`auth`]).
+    Auth { public_key: [u8; 32], signature: Vec<u8>, password: Option<String> },
 }
 
 /// Messages envoyés par le serveur au client.
@@ -76,6 +80,9 @@ pub enum ServerMsg {
     /// start/stop/restart de resource. Les fichiers se téléchargent sur
     /// `http://hôte:http_port/client/<nom>.wasm`.
     Resources { http_port: u16, resources: Vec<ClientResource> },
+    /// Envoyé après `Hello` si la version est bonne : le client doit signer
+    /// `nonce` (voir [`auth`]). `password` : le serveur demande un mot de passe.
+    Challenge { nonce: [u8; 32], password: bool },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -103,6 +110,9 @@ pub struct ServerInfo {
     pub resources: Vec<String>,
     pub protocol: u32,
     pub version: String,
+    /// Le serveur demande un mot de passe.
+    #[serde(default)]
+    pub password: bool,
 }
 
 /// Élément de `GET /players.json`.
@@ -173,6 +183,7 @@ mod tests {
             ClientMsg::Hello { protocol: PROTOCOL_VERSION, name: "Alice".into() },
             ClientMsg::Position { pos: Vec3::new(1.0, 2.0, 3.0), heading: 90.0 },
             ClientMsg::ServerEvent { name: "x".into(), payload: r#"{"a":1}"#.into() },
+            ClientMsg::Auth { public_key: [3; 32], signature: vec![1; 64], password: Some("pw".into()) },
         ];
         let mut buf = Vec::new();
         for m in &msgs {

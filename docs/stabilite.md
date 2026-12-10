@@ -21,6 +21,8 @@ de leur forum et de guides d'hébergeurs (sources en fin de page). Les protectio
 | Événement réseau appelable par n'importe qui (failles d'argent, etc.) | Triche, états incohérents | Seuls les événements déclarés avec `on_net` sont acceptés depuis le réseau | fait |
 | Données de position falsifiées (NaN, téléportation) | Calculs faussés, crash de scripts | Rejet des valeurs non finies, vitesse maximale vérifiée par le serveur | fait |
 | Connexions en masse / handshake jamais terminé | Épuisement des slots et des sockets | Délai de handshake, limite de connexions par IP | fait |
+| Usurpation d'identité (pseudo ou identifiant d'un autre joueur) | Vol de personnage, de droits admin | Identifiant dérivé d'une clé Ed25519, prouvé par signature d'un défi aléatoire à chaque connexion ; données liées à l'identifiant, pas au pseudo | fait |
+| Commande d'administration lancée par un joueur | Triche, sanctions abusives | Commandes réservées vérifiées par le serveur avant l'appel du script (permission `command.<nom>`) | fait |
 | Panique du code Rust du serveur (bug) | Crash complet | Les natives ne paniquent pas sur une entrée de script (arguments validés) ; le verrou de l'état ne peut pas être « empoisonné » | fait |
 | Spam d'entités (objets, véhicules) par des tricheurs | Limites d'entités atteintes, crash | Quotas d'entités par joueur, création validée par le serveur | avec les entités |
 | Modèles invalides ou modifiés (ex. un véhicule déguisé en hélicoptère) | Crash des autres joueurs | Liste blanche des modèles côté serveur, vérification du type | avec les entités |

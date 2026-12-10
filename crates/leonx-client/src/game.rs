@@ -2,6 +2,7 @@
 
 use crate::natives::{ClientNatives, ClientState, RemotePlayer, TokenBucket};
 use crate::{connect, resources, Session};
+use leonx_protocol::auth::Identity;
 use leonx_protocol::{read_msg, ClientMsg, ClientResource, ServerMsg, Vec3, MAX_FRAME_LEN};
 use leonx_script_host::{CompiledModule, Limits, Manifest, ScriptHost};
 use serde_json::json;
@@ -43,11 +44,13 @@ struct Game {
     deferred: Vec<(String, String)>,
     http_host: String,
     start: Instant,
+    license: String,
 }
 
-pub async fn run(server: &str, name: &str) -> anyhow::Result<()> {
-    let Session { mut reader, out, player_id, server_name } = connect(server, name).await?;
+pub async fn run(server: &str, name: &str, identity: &Identity, password: Option<&str>) -> anyhow::Result<()> {
+    let Session { mut reader, out, player_id, server_name } = connect(server, name, identity, password).await?;
     println!("Connecté à « {server_name} » ({server}) en tant que {name} (#{player_id}). Tapez !help.");
+    println!("Votre identifiant : {} (!id pour le revoir)", identity.license());
 
     let state = Arc::new(Mutex::new(ClientState {
         local_id: player_id,
@@ -72,6 +75,7 @@ pub async fn run(server: &str, name: &str) -> anyhow::Result<()> {
         deferred: Vec::new(),
         http_host: server.rsplit_once(':').map(|(h, _)| h).unwrap_or(server).to_string(),
         start: Instant::now(),
+        license: identity.license(),
     };
 
     let (srv_tx, mut srv_rx) = mpsc::unbounded_channel::<ServerMsg>();
@@ -192,7 +196,7 @@ impl Game {
                 println!("Expulsé : {reason}");
                 return false;
             }
-            ServerMsg::Welcome { .. } | ServerMsg::Rejected { .. } => {}
+            ServerMsg::Welcome { .. } | ServerMsg::Rejected { .. } | ServerMsg::Challenge { .. } => {}
         }
         true
     }
@@ -300,7 +304,11 @@ impl Game {
         let msg = match text {
             "!quit" => return false,
             "!help" => {
-                println!("texte → chat | /cmd → commande | !event nom {{json}} → événement serveur | !scripts | !ping | !quit");
+                println!("texte → chat | /cmd → commande | !event nom {{json}} → événement serveur | !scripts | !ping | !id | !quit");
+                return true;
+            }
+            "!id" => {
+                println!("Votre identifiant : {}", self.license);
                 return true;
             }
             "!scripts" => {

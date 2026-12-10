@@ -52,7 +52,7 @@ cargo run -p leonx-client -- --bots 50      # test de charge
 cargo test --workspace
 ```
 
-Dans le client de test : un texte part dans le chat, `/tp 100 200 30` lance une commande,
+Dans le client de test : un texte part dans le chat, `/pos` lance une commande (`/tp` demande la permission `command.tp`),
 `!event hello {"msg":"salut"}` envoie un événement au serveur, `!scripts` liste les
 scripts client chargés, `!quit` quitte. Les commandes des scripts client (`/coords`, `/hello`)
 passent avant celles du serveur.
@@ -178,8 +178,70 @@ dans LEONX. `leonx-core` en reprend les concepts en Rust :
 | `QBCore:Player:SetPlayerData` / `esx:setAccountMoney` | événement `leonx:playerUpdated` |
 
 Commandes joueur : `/argent`, `/inventaire`, `/job`, `/payer <id> <montant>`, `/hud`.
-Commandes console : `donnerargent`, `setjob`, `donneritem`. Les métiers et objets se
+Commandes d'administration (console, ou joueurs ayant la permission `command.<nom>`) :
+`donnerargent`, `setjob`, `donneritem`. Les personnages sont liés à l'identifiant
+`license:…` du joueur, pas à son pseudo. Les métiers et objets se
 définissent dans [resources/leonx-core/src/shared.rs](resources/leonx-core/src/shared.rs).
+
+### Identité, permissions et bannissements
+
+**Identité.** Au premier lancement, le client crée une clé Ed25519 dans
+`%APPDATA%\LEONX\identity.key`. L'identifiant du joueur est
+`license:` + l'empreinte de sa clé publique (comme le `license:` de FiveM). À chaque
+connexion, le serveur envoie un défi aléatoire que le client signe : personne ne
+peut prendre l'identifiant d'un autre sans voler son fichier de clé, et une
+signature interceptée ne resservira pas. Le pseudo n'est qu'un affichage.
+
+Le joueur voit son identifiant à la connexion et avec `!id`. Pour tester
+plusieurs comptes sur un même PC : `leonx-client --profile bob`.
+
+**Permissions** (équivalent des ACE de FiveM), dans `server.toml` :
+
+```toml
+[permissions.groups.moderator]
+allow = ["command.kick", "command.tp"]
+
+[permissions.groups.admin]
+inherits = ["moderator"]
+allow = ["command", "leonx"]   # `command` accorde command.kick, command.ban…
+deny = []                      # un deny l'emporte toujours
+
+[permissions.players]
+"license:0123456789abcdef0123456789abcdef01234567" = ["admin"]
+```
+
+Ou en jeu, depuis la console : `group add <id|license> admin` (enregistré en base).
+
+Dans un script :
+
+```rust
+// Réservée aux joueurs ayant `command.heal` (vérifié par le serveur) :
+command_restricted("heal", |c| c.reply("Soigné."));
+
+if player.is_allowed("leonx.vip") { … }   // IsPlayerAceAllowed
+let id = player.license();                 // à utiliser pour sauvegarder
+player.ban("triche", Some(3600), "anticheat")?;
+```
+
+**Console.**
+
+| Commande | Rôle |
+|---|---|
+| `ban <id\|license> [raison]` | bannissement définitif |
+| `tempban <id\|license> <30m\|2h\|7d> [raison]` | bannissement temporaire |
+| `unban <license>`, `bans` | lever un bannissement, liste |
+| `group add\|remove <id\|license> <groupe>`, `groups` | gérer les groupes |
+| `perms <id\|license> [permission]` | groupes d'un joueur, tester une permission |
+
+La resource `leonx-admin` donne les mêmes outils en jeu aux joueurs autorisés :
+`/kick`, `/ban <id> [30m|perm] [raison]`, `/unban`, `/goto`, `/bring`, `/annonce`,
+`/groupes`. Un joueur ayant `leonx.immune` ne peut être sanctionné que depuis la console.
+
+**Limites actuelles.**
+- L'identité est une clé par PC, sans compte central : un joueur banni peut
+  créer une nouvelle clé. Le bannissement vise donc aussi son IP (sauf 127.0.0.1).
+- La connexion est authentifiée mais pas chiffrée. Le mot de passe du serveur
+  circule en clair : ce n'est pas une protection forte.
 
 ### Scripts client
 
@@ -217,6 +279,7 @@ resources/
   basic-commands      resource d'exemple
   leonx-core          framework de jeu (argent, métiers, inventaire)
   leonx-shop          exemple de resource dépendant de leonx-core
+  leonx-admin         modération en jeu : kick, ban, goto, bring, annonce
 docs/
   stabilite.md        causes de crash FiveM et protections LEONX
 ```
@@ -232,7 +295,10 @@ docs/
 | `max_speed` | 150 | vitesse max en m/s (anti-téléportation) |
 | `max_connections_per_ip` | 8 | connexions simultanées par IP (sauf locale) |
 | `send_queue` | 512 | messages en attente par joueur avant déconnexion |
+| `password` | vide | mot de passe du serveur |
+| `whitelist` | false | seuls les joueurs ayant `leonx.join` entrent |
 | `[rate_limit]` | voir fichier | débit des messages, événements et chat ; taille max d'un événement |
+| `[permissions]` | voir fichier | groupes, héritage, membres (voir plus haut) |
 
 Le moteur de scripts est générique : le serveur lui fournit ses *natives*
 (`GetPlayers`, `SetPlayerPosition`, `TriggerClientEvent`…) via le trait `Natives`.
@@ -246,8 +312,10 @@ Le futur client dans le jeu réutilisera le même moteur avec les natives de GTA
 - [x] Framework de jeu (`leonx-core`), dépendances et exports entre resources
 - [x] Protections contre les causes de crash connues de FiveM
 - [ ] Transport UDP
-- [ ] Authentification des joueurs (aujourd'hui : identifiés par leur pseudo)
-- [ ] ACL et permissions (aujourd'hui : commandes admin réservées à la console)
+- [x] Authentification des joueurs (clé Ed25519, identifiant `license:…`), mot de passe, liste blanche
+- [x] Permissions par groupes, commandes réservées, bannissements
+- [ ] Chiffrement de la connexion (aujourd'hui : authentifiée mais en clair)
+- [ ] Comptes LEONX centralisés (aujourd'hui : une clé par PC, voir limites)
 - [ ] Entités et véhicules, propriété réseau, state bags
 - [ ] Client dans le jeu, quand une version PC de GTA VI existera
 

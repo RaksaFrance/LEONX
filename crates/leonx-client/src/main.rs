@@ -10,11 +10,13 @@
 //! (SHA-256), mis en cache et exécutés dans le moteur WebAssembly isolé.
 
 mod game;
+mod identity;
 mod natives;
 mod resources;
 
 use anyhow::{bail, Context};
 use clap::Parser;
+use leonx_protocol::auth::Identity;
 use leonx_protocol::{read_msg, write_msg, ClientMsg, ServerMsg, Vec3, MAX_FRAME_LEN, PROTOCOL_VERSION};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -34,6 +36,12 @@ pub struct Args {
     /// Nombre de bots à connecter (0 = mode interactif)
     #[arg(long, default_value_t = 0)]
     bots: u32,
+    /// Profil d'identité (plusieurs comptes sur un même PC : alice, bob…)
+    #[arg(long, default_value = "default")]
+    profile: String,
+    /// Mot de passe du serveur, s'il en a un
+    #[arg(long)]
+    password: Option<String>,
 }
 
 pub struct Session {
@@ -43,11 +51,27 @@ pub struct Session {
     pub server_name: String,
 }
 
-pub async fn connect(server: &str, name: &str) -> anyhow::Result<Session> {
+pub async fn connect(server: &str, name: &str, identity: &Identity, password: Option<&str>) -> anyhow::Result<Session> {
     let stream = TcpStream::connect(server).await.with_context(|| format!("connexion à {server}"))?;
     stream.set_nodelay(true)?;
     let (mut reader, mut writer) = stream.into_split();
     write_msg(&mut writer, &ClientMsg::Hello { protocol: PROTOCOL_VERSION, name: name.to_string() }).await?;
+    // Le serveur envoie un défi : on le signe avec notre clé (voir leonx_protocol::auth).
+    match read_msg::<ServerMsg, _>(&mut reader, MAX_FRAME_LEN).await?.context("connexion fermée")? {
+        ServerMsg::Challenge { nonce, password: required } => {
+            if required && password.is_none() {
+                bail!("ce serveur demande un mot de passe (--password)");
+            }
+            let auth = ClientMsg::Auth {
+                public_key: identity.public_key(),
+                signature: identity.sign_challenge(&nonce),
+                password: password.map(str::to_string),
+            };
+            write_msg(&mut writer, &auth).await?;
+        }
+        ServerMsg::Rejected { reason } => bail!("refusé : {reason}"),
+        other => bail!("réponse inattendue : {other:?}"),
+    }
     let (player_id, server_name) = match read_msg::<ServerMsg, _>(&mut reader, MAX_FRAME_LEN).await?.context("connexion fermée")? {
         ServerMsg::Welcome { player_id, server_name, .. } => (player_id, server_name),
         ServerMsg::Rejected { reason } => bail!("refusé : {reason}"),
@@ -78,7 +102,8 @@ async fn main() -> anyhow::Result<()> {
             .without_time()
             .with_target(false)
             .init();
-        game::run(&args.server, &args.name).await
+        let identity = identity::load_or_create(&args.profile)?;
+        game::run(&args.server, &args.name, &identity, args.password.as_deref()).await
     }
 }
 
@@ -105,8 +130,11 @@ async fn run_bots(args: &Args) -> anyhow::Result<()> {
     for i in 0..args.bots {
         let server = args.server.clone();
         let name = format!("{}{}", args.name, i + 1);
+        let password = args.password.clone();
         tasks.push(tokio::spawn(async move {
-            let Session { mut reader, out, .. } = match connect(&server, &name).await {
+            // Chaque bot a sa propre identité, jetable.
+            let identity = Identity::generate();
+            let Session { mut reader, out, .. } = match connect(&server, &name, &identity, password.as_deref()).await {
                 Ok(s) => s,
                 Err(e) => {
                     eprintln!("{name} : {e:#}");

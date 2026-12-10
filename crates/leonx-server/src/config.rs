@@ -35,6 +35,12 @@ pub struct Config {
     pub database: PathBuf,
     /// Durée maximale d'une requête SQL, en millisecondes.
     pub db_timeout_ms: u64,
+
+    /// Mot de passe du serveur (vide = aucun).
+    pub password: String,
+    /// Liste blanche : seuls les joueurs ayant la permission `leonx.join` entrent.
+    pub whitelist: bool,
+    pub permissions: crate::perms::PermissionsConfig,
 }
 
 /// Limites de débit par joueur (protection contre le flood).
@@ -93,6 +99,9 @@ impl Default for Config {
             rate_limit: RateLimit::default(),
             database: "leonx.db".into(),
             db_timeout_ms: 250,
+            password: String::new(),
+            whitelist: false,
+            permissions: Default::default(),
         }
     }
 }

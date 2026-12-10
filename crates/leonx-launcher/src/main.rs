@@ -73,6 +73,8 @@ struct Launcher {
     statuses: HashMap<String, Status>,
     selected: Option<String>,
     new_address: String,
+    /// Mot de passe du serveur sélectionné (jamais enregistré sur le disque).
+    password: String,
     message: Option<(String, bool)>,
     tx: mpsc::Sender<(String, Status)>,
     rx: mpsc::Receiver<(String, Status)>,
@@ -87,6 +89,7 @@ impl Launcher {
             statuses: HashMap::new(),
             selected: None,
             new_address: String::new(),
+            password: String::new(),
             message: None,
             tx,
             rx,
@@ -114,6 +117,9 @@ impl Launcher {
         let client = std::env::current_exe().map(|p| p.with_file_name(exe)).unwrap_or_else(|_| exe.into());
         let mut cmd = std::process::Command::new(&client);
         cmd.args(["--server", addr, "--name", &self.settings.name]);
+        if !self.password.is_empty() {
+            cmd.args(["--password", &self.password]);
+        }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -219,6 +225,7 @@ impl eframe::App for Launcher {
                     let selected = self.selected.as_deref() == Some(addr.as_str());
                     if ui.selectable_label(selected, label).clicked() {
                         self.selected = Some(addr.clone());
+                        self.password.clear();
                     }
                 }
             });
@@ -246,6 +253,14 @@ impl eframe::App for Launcher {
                         );
                     } else {
                         can_connect = true;
+                    }
+                    if info.password {
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            ui.label("Mot de passe :");
+                            ui.add(egui::TextEdit::singleline(&mut self.password).password(true).desired_width(160.0));
+                        });
+                        can_connect &= !self.password.is_empty();
                     }
                 }
                 Some(Status::Loading) => {
