@@ -12,4 +12,6 @@ device = ["dep:cpal"]
 [dependencies]
 leonx-protocol.workspace = true
 opus-pure = "0.2"
+# Traitement audio de WebRTC (AEC3, bruit, gain) en Rust pur.
+sonora = "0.3"
 cpal = { version = "0.18", optional = true }

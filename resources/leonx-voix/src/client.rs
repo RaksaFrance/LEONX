@@ -114,6 +114,37 @@ pub fn start() {
         c.reply("Réglage enregistré.");
     });
 
+    // Nettoyage du micro : `/traitement echo on|off`, `/traitement bruit
+    // off|faible|moyen|fort|max`, `/traitement gain on|off`.
+    command("traitement", |c| {
+        let what = c.args.first().map(String::as_str);
+        let value = c.args.get(1).map(String::as_str);
+        let on = match value {
+            Some("on") => Some(true),
+            Some("off") => Some(false),
+            _ => None,
+        };
+        let r = match (what, value, on) {
+            (Some("echo"), _, Some(on)) => voice::set_processing(Some(on), None, None),
+            (Some("gain"), _, Some(on)) => voice::set_processing(None, None, Some(on)),
+            (Some("bruit"), Some(level), _) => voice::set_processing(None, Some(level), None),
+            _ => {
+                let a = voice::audio();
+                return c.reply(&format!(
+                    "Écho : {}, bruit : {}, gain auto : {}{}. Usage : /traitement echo|gain on|off, /traitement bruit off|faible|moyen|fort|max",
+                    if a.echo_cancel { "supprimé" } else { "non" },
+                    a.noise_suppression,
+                    if a.auto_gain { "oui" } else { "non" },
+                    if !a.processing_active && (a.echo_cancel || a.auto_gain || a.noise_suppression != "off") { " (en panne : son brut)" } else { "" }
+                ));
+            }
+        };
+        match r {
+            Ok(()) => c.reply("Réglage enregistré."),
+            Err(e) => c.reply(&e),
+        }
+    });
+
     on("voiceConfig", |_: LocalVoice| refresh());
 
     on("voiceTalking", |e: VoiceTalking| {

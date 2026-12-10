@@ -75,6 +75,9 @@ de leur forum et de guides d'hébergeurs (sources en fin de page). Les protectio
 | Micro ouvert sans le vouloir | Conversations privées diffusées | Touche « parler » par défaut ; la détection de voix est un choix du joueur ou du script | fait |
 | Plusieurs joueurs qui crient en même temps | Son saturé, douloureux au casque | Écrêtage doux du mixage ; volume par joueur réglable par chacun (`/sourdine`) | fait |
 | Voix 3D qui « saute » ou grésille quand le joueur tourne la tête | Clics dans le casque | Volumes et filtres qui glissent sur toute la trame au lieu de changer d'un coup ; positions invalides ignorées | fait |
+| Joueur sans casque dont le micro renvoie le son des haut-parleurs | Les autres s'entendent en écho ; la détection de voix reste ouverte en permanence | Suppression d'écho (AEC3 de WebRTC, en Rust pur), active par défaut ; le retard est trouvé seul. Testé de 20 à 150 ms et sur une plage de 16 dB de volume : écho atténué de plus de 20 dB. De bout en bout : écho entendu à −36 dBFS sans nettoyage, inaudible avec | fait |
+| Bruit de fond (ventilateur, clavier) envoyé en continu, ou amplifié par le gain automatique | Voix noyée ; fatigue des autres joueurs | Suppression du bruit (−14 dB au niveau moyen, voix gardée) ; gain automatique qui part de 0 dB et ne monte que sur la parole | fait |
+| Traitement du micro qui plante (bug, valeur absurde) | Plus de voix, voire crash du jeu | Entrées bornées (NaN, valeurs démesurées) ; panique rattrapée : traitement coupé, son brut, échec compté | fait |
 | Effets audio de script (radio, filtres) qui saturent le processeur ou se cumulent | Saccades, son haché | Effets intégrés au moteur, un jeu de filtres par orateur, coût fixe et faible ; pas de valeurs dénormales dans les filtres (très lentes) | fait |
 
 ## Sources

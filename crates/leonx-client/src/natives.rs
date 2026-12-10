@@ -357,6 +357,10 @@ impl Natives for ClientNatives {
                     "spatial": io.engine.effects.spatial,
                     "radio_effects": io.engine.effects.radio,
                     "radio_volume": io.engine.radio_volume,
+                    "echo_cancel": io.engine.processing().echo,
+                    "noise_suppression": io.engine.processing().noise.name(),
+                    "auto_gain": io.engine.processing().gain,
+                    "processing_active": io.engine.processing_active(),
                 }))
             }
             "SetVoiceInputMode" => {
@@ -403,6 +407,28 @@ impl Natives for ClientNatives {
                 if let Some(v) = radio {
                     io.engine.effects.radio = v;
                 }
+                Ok(Value::Null)
+            }
+            "SetVoiceProcessing" => {
+                #[derive(Deserialize)]
+                struct A {
+                    echo: Option<bool>,
+                    noise: Option<String>,
+                    gain: Option<bool>,
+                }
+                let A { echo, noise, gain } = args(a)?;
+                let noise = match noise {
+                    Some(n) => Some(
+                        leonx_voice::NoiseLevel::parse(&n).ok_or("niveau de bruit inconnu (off, low, moderate, high, very_high)")?,
+                    ),
+                    None => None,
+                };
+                let mut io = s.audio.lock().unwrap();
+                let mut p = io.engine.processing();
+                p.echo = echo.unwrap_or(p.echo);
+                p.noise = noise.unwrap_or(p.noise);
+                p.gain = gain.unwrap_or(p.gain);
+                io.engine.set_processing(p);
                 Ok(Value::Null)
             }
             "SetRadioVolume" => {

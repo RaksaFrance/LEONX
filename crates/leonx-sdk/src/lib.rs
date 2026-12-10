@@ -1581,6 +1581,19 @@ pub mod voice {
         /// Volume de la radio et du téléphone, en %.
         #[serde(default)]
         pub radio_volume: u8,
+        /// Suppression d'écho (joueur sans casque).
+        #[serde(default)]
+        pub echo_cancel: bool,
+        /// Suppression du bruit : `off`, `faible`, `moyen`, `fort` ou `max`.
+        #[serde(default)]
+        pub noise_suppression: String,
+        /// Gain automatique du micro.
+        #[serde(default)]
+        pub auto_gain: bool,
+        /// Le nettoyage tourne (faux s'il est coupé, ou tombé en panne : le
+        /// son passe alors brut).
+        #[serde(default)]
+        pub processing_active: bool,
     }
 
     /// Client.
@@ -1604,6 +1617,13 @@ pub mod voice {
     /// None : inchangé. Réglages du joueur, activés par défaut.
     pub fn set_effects(spatial: Option<bool>, radio: Option<bool>) {
         report(call::<Value>("SetVoiceEffects", json!({ "spatial": spatial, "radio": radio })));
+    }
+
+    /// Client : nettoyage du micro (activé par défaut) ; None : inchangé.
+    /// `noise` : `off`, `low`, `moderate`, `high` ou `very_high` (ou en
+    /// français : `faible`, `moyen`, `fort`, `max`).
+    pub fn set_processing(echo: Option<bool>, noise: Option<&str>, gain: Option<bool>) -> Result<(), String> {
+        call::<Value>("SetVoiceProcessing", json!({ "echo": echo, "noise": noise, "gain": gain })).map(|_| ())
     }
 
     /// Client : volume de la radio et du téléphone, en % (0 à 200), à part

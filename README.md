@@ -44,7 +44,7 @@ serveur, launcher, client et scripts.
   main, et les panneaux d'une resource plantée disparaissent.
 - **Chat vocal** relayé par le serveur, qui choisit seul les auditeurs : proximité (3 portées),
   radio et appels attribués par les scripts serveur. Débit limité à part. Côté client : Opus en Rust pur,
-  micro et haut-parleur, touche ou détection de voix, tampon de gigue et FEC, voix 3D, effets radio et téléphone. `leonx-voix` en donne un exemple.
+  micro et haut-parleur, touche ou détection de voix, suppression d'écho et de bruit, tampon de gigue et FEC, voix 3D, effets radio et téléphone. `leonx-voix` en donne un exemple.
 - **Streaming d'assets** : dossier `stream/` des resources, vérifié par le serveur,
   téléchargé en arrière-plan par les joueurs avec reprise et cache vérifié.
 - **Base de données** SQLite intégrée (`db::execute`, `db::query`), avec délai maximal par requête.
@@ -577,6 +577,22 @@ on("voiceTalking", |e: voice::VoiceTalking| { /* e.player, e.talking, e.target *
 - **Quand le micro émet** : par défaut **touche enfoncée seulement** (`ptt`) ;
   rien ne part sans un geste du joueur. Détection de voix au choix (`vad`) :
   bruit de fond suivi en continu, 300 ms gardées après la dernière syllabe.
+- **Nettoyage du micro**, activé par défaut, avant la détection de voix et
+  l'encodage. Il repose sur [sonora](https://crates.io/crates/sonora), un
+  portage en Rust pur du traitement audio de WebRTC, celui des navigateurs.
+  - **Suppression d'écho** (AEC3) : sans casque, le son des haut-parleurs
+    repart dans le micro et les autres s'entendent eux-mêmes en retard. Le
+    client donne au traitement ce qu'il joue, et celui-ci l'enlève du micro. Il
+    trouve lui-même le retard, jusqu'à 500 ms ; le client lui en donne une
+    estimation.
+  - **Suppression du bruit** (ventilateur, clavier, rue), réglable de `faible`
+    (~6 dB) à `max` (~21 dB) ; `moyen` (~12 dB) par défaut.
+  - **Gain automatique** : un micro trop faible est remonté (+30 dB au plus),
+    un trop fort limité. Il part de 0 dB et ne monte que pendant la parole :
+    un joueur qui se tait n'envoie pas son bruit amplifié.
+  - Un filtre passe-haut enlève le souffle grave et le ronflement du secteur.
+  - Si le traitement venait à planter (panique), il est coupé, le son passe
+    brut et l'échec est compté : la voix ne s'arrête pas.
 - **Tampon de gigue** par orateur : 60 ms de réserve au début de chaque
   prise de parole, remise dans l'ordre, trame perdue reconstruite par la FEC
   ou masquée par le codec, latence bornée à 300 ms (au-delà, les plus vieilles
@@ -592,7 +608,8 @@ on("voiceTalking", |e: voice::VoiceTalking| { /* e.player, e.talking, e.target *
 - **Effet radio** : bande étroite (350 - 2800 Hz), légère saturation, souffle
   de fond, clic au début de l'émission et « kshh » à la fin. Voix au centre.
 - **Effet téléphone** (appels) : bande 300 - 3400 Hz, voix au centre.
-- **Réglages du joueur** : voix 3D et effets activables séparément, volume de
+- **Réglages du joueur** : écho, bruit et gain automatique réglables à part ;
+  voix 3D et effets activables séparément, volume de
   la radio et du téléphone à part de la proximité. Rien de tout cela ne passe
   par le réseau : c'est le client qui calcule, avec ce qu'il sait déjà.
 - **Paquets forgés** : un client modifié peut envoyer n'importe quels octets.
@@ -607,19 +624,26 @@ voice::push_to_talk(true, "radio");         // touche radio enfoncée
 voice::set_player_volume(12, 0);            // je n'entends plus le joueur 12
 voice::set_effects(Some(true), Some(false)); // voix 3D oui, effet radio non
 voice::set_radio_volume(60);                // radio moins forte que la proximité
-let a = voice::audio();                     // a.transmitting, a.input_level (vu-mètre)…
+voice::set_processing(Some(false), Some("high"), None)?; // casque : pas d'écho ; bruit fort
+let a = voice::audio();                     // a.transmitting, a.input_level, a.echo_cancel…
 ```
 
 Exemple : `leonx-voix`.
 - `/radio <canal>|off` ; les canaux 900 à 999 demandent `leonx.radio.services`.
 - `/appel <joueur>`, `/decrocher`, `/raccrocher`.
 - `/muet <joueur>` (permission `command.muet`).
-- Côté client : `/portee`, `/micro vad|ptt|off`, `/sourdine <joueur> [%]`, `/volradio <%>`, `/effets 3d|radio on|off`, et un panneau qui montre qui parle.
+- Côté client : `/portee`, `/micro vad|ptt|off`, `/sourdine <joueur> [%]`, `/volradio <%>`, `/effets 3d|radio on|off`, `/traitement echo|gain on|off`, `/traitement bruit off|faible|moyen|fort|max`, et un panneau qui montre qui parle.
 
 Dans le client de test (`--audio` ouvre le micro et le haut-parleur) :
 - `!micro on|off|liste|ptt|vad`, `!ptt [canal]` (touche parler) ;
-- `!parler <s> [canal] [Hz]` parle avec un son de synthèse, `!parler-wav <fichier>` avec un fichier WAV, encodés en Opus ;
+- `!parler <s> [canal] [Hz|voix]` parle avec un son ou une voix de synthèse, `!parler-wav <fichier>` avec un fichier WAV, encodés en Opus ;
 - `!enregistrer <fichier.wav> <s>` enregistre ce qu'on entend (niveau et fréquence affichés) ;
+- `!micro-simule <s> [voix|rien] [bruit %] [écho %]` simule le micro d'un
+  joueur sans casque dans une pièce bruyante : sa voix (ou rien), du bruit, et
+  l'écho de ce qu'il entend 80 ms plus tard. Ce son passe par le nettoyage,
+  comme un vrai micro ;
+- `!traitement [on|off]`, `!echo on|off`, `!bruit off|faible|moyen|fort|max`,
+  `!gain on|off` ; `!voix` donne l'atténuation de l'écho et le retard estimé ;
 - `!perte <%>` simule des pertes réseau, `!volume <joueur> <%>` ;
 - `!placer <x> <y> [cap]` place le joueur, `!effets 3d|radio on|off`, `!volradio <%>` ;
 - les enregistrements sont en stéréo et donnent le niveau de chaque oreille ;
@@ -713,7 +737,7 @@ crates/
   leonx-script-host   moteur de scripts : wasmtime, ABI, watchdog, mémoire, exports
   leonx-sdk           bibliothèque des scripts (on, emit, command, Player, server…)
   leonx-ui            interface (NUI) : panneaux, validation, focus, limites
-  leonx-voice         audio du chat vocal : Opus (Rust pur), gigue, détection de voix, voix 3D, radio, micro, haut-parleur
+  leonx-voice         audio du chat vocal : Opus (Rust pur), gigue, détection de voix, écho et bruit, voix 3D, radio, micro, haut-parleur
   leonx-server        serveur dédié : boucle de jeu, natives, réseau, HTTP, console
   leonx-client        client de test : scripts client, mode interactif et bots
   leonx-launcher      launcher LEONX (binaire `leonx`)
@@ -777,7 +801,8 @@ Le futur client dans le jeu réutilisera le même moteur avec les natives de GTA
 - [x] Chat vocal relayé par le serveur (proximité, radio, appels)
 - [x] Capture micro et codec Opus (Rust pur), tampon de gigue, FEC, détection de voix
 - [x] Voix 3D (panoramique, écran de la tête, voix de dos), effets radio et téléphone
-- [ ] Suppression d'écho et de bruit ; occlusion par les murs (demande la géométrie du jeu)
+- [x] Suppression d'écho et de bruit, gain automatique du micro
+- [ ] Occlusion de la voix par les murs (demande la géométrie du jeu)
 - [ ] Rendu graphique de l'interface dans le jeu (aujourd'hui : rendu texte du client de test)
 - [ ] Client dans le jeu, quand une version PC de GTA VI existera
 

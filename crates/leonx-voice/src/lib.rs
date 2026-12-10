@@ -5,6 +5,7 @@
 //! - [`jitter`] : tampon de gigue par orateur (ordre, pertes, latence bornée).
 //! - [`vad`] : détection de voix (n'émettre que quand on parle).
 //! - [`fx`] : voix 3D (proximité), effets radio et téléphone.
+//! - [`apm`] : nettoyage du micro (écho, bruit, gain automatique).
 //! - [`Engine`] : le tout assemblé, sans thread ni périphérique : micro →
 //!   paquets, paquets → son mixé. Le client l'alimente toutes les 20 ms.
 //! - `device` (fonctionnalité `device`) : micro et haut-parleurs (cpal).
@@ -12,6 +13,7 @@
 //! Le serveur ne décode jamais rien : il relaie des paquets, et choisit qui
 //! les reçoit (voir `voice.rs` du serveur).
 
+pub mod apm;
 pub mod codec;
 #[cfg(feature = "device")]
 pub mod device;
@@ -21,6 +23,7 @@ pub mod resample;
 pub mod vad;
 pub mod wav;
 
+pub use apm::{NoiseLevel, Settings as Processing};
 use codec::{Decoder, Encoder};
 pub use fx::Listener;
 use leonx_protocol::VoiceTarget;
@@ -115,6 +118,8 @@ pub struct Stats {
     pub dropped: u64,
     /// Paquets refusés par le décodeur (forgés ou abîmés).
     pub invalid: u64,
+    /// Pannes du nettoyage du micro (le son est alors passé brut).
+    pub processing_failures: u64,
 }
 
 pub struct Engine {
@@ -142,6 +147,9 @@ pub struct Engine {
     pub effects: Effects,
     /// Volume de la radio et du téléphone, en % (0 à 200).
     pub radio_volume: u8,
+    /// Nettoyage du micro (écho, bruit, gain).
+    apm: apm::Processor,
+    mono: Vec<f32>,
 }
 
 impl Default for Engine {
@@ -170,12 +178,23 @@ impl Engine {
             positions: BTreeMap::new(),
             effects: Effects::default(),
             radio_volume: 100,
+            apm: apm::Processor::default(),
+            mono: vec![0.0; FRAME],
         }
     }
 
-    /// Son du micro (mono, 48 kHz, de -1 à 1). Renvoie les paquets à
-    /// envoyer : (numéro, données).
+    /// Son du micro (mono, 48 kHz, de -1 à 1), nettoyé (écho, bruit, gain)
+    /// avant d'être encodé. Renvoie les paquets à envoyer : (numéro, données).
     pub fn capture(&mut self, samples: &[f32]) -> Vec<(u32, Vec<u8>)> {
+        self.capture_with(samples, true)
+    }
+
+    /// Son déjà propre (fichier, sinusoïde de test) : envoyé sans nettoyage.
+    pub fn capture_clean(&mut self, samples: &[f32]) -> Vec<(u32, Vec<u8>)> {
+        self.capture_with(samples, false)
+    }
+
+    fn capture_with(&mut self, samples: &[f32], process: bool) -> Vec<(u32, Vec<u8>)> {
         self.pending.extend(samples.iter().map(|s| if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 }));
         if self.pending.len() > MAX_PENDING {
             let excess = self.pending.len() - MAX_PENDING;
@@ -183,7 +202,11 @@ impl Engine {
         }
         let mut out = Vec::new();
         while self.pending.len() >= FRAME {
-            let frame: Vec<f32> = self.pending.drain(..FRAME).collect();
+            let mut frame: Vec<f32> = self.pending.drain(..FRAME).collect();
+            if process {
+                // Avant la détection de voix : l'écho et le bruit ne la déclenchent plus.
+                self.apm.capture(&mut frame);
+            }
             let voice = self.vad.process(&frame);
             let on = self.forced
                 || match self.mode {
@@ -288,6 +311,11 @@ impl Engine {
         for m in &mut mix {
             *m = soft_clip(*m);
         }
+        // Ce qui va sortir des haut-parleurs : la référence de l'écho.
+        for (m, lr) in self.mono.iter_mut().zip(mix.chunks_exact(2)) {
+            *m = (lr[0] + lr[1]) / 2.0;
+        }
+        self.apm.render(&self.mono);
         mix
     }
 
@@ -323,6 +351,30 @@ impl Engine {
         self.vad.level
     }
 
+    /// Réglages du nettoyage du micro.
+    pub fn set_processing(&mut self, s: Processing) {
+        self.apm.set(s);
+    }
+
+    pub fn processing(&self) -> Processing {
+        self.apm.settings()
+    }
+
+    /// Le nettoyage tourne (réglé, et pas en panne).
+    pub fn processing_active(&self) -> bool {
+        self.apm.is_active()
+    }
+
+    /// Retard estimé haut-parleur → micro, en ms (files d'attente des
+    /// périphériques) : aide la suppression d'écho à converger.
+    pub fn set_echo_delay(&mut self, ms: i32) {
+        self.apm.set_delay(ms);
+    }
+
+    pub fn echo_stats(&self) -> apm::EchoStats {
+        self.apm.echo_stats()
+    }
+
     pub fn set_bitrate(&mut self, bitrate: i32) {
         self.encoder.set_bitrate(bitrate);
     }
@@ -331,6 +383,7 @@ impl Engine {
         let mut st = self.gone;
         st.frames_sent = self.sent.0;
         st.bytes_sent = self.sent.1;
+        st.processing_failures = self.apm.failures;
         for s in self.speakers.values() {
             add(&mut st, s);
         }
@@ -370,6 +423,59 @@ pub fn tone(phase: &mut f32, hz: f32, amp: f32, n: usize) -> Vec<f32> {
             s
         })
         .collect()
+}
+
+/// « Voix » synthétique pour les tests : toutes les 50 ms, force et hauteur
+/// tirées au hasard (reproductible), avec glissements, harmoniques, souffle,
+/// et des silences (un tiers du temps). Assez peu régulière pour ressembler
+/// à une vraie voix : un signal trop périodique trompe l'estimation du
+/// retard de la suppression d'écho, ce que la parole ne fait pas.
+#[derive(Debug, Clone)]
+pub struct Speech {
+    n: usize,
+    rng: u32,
+    phase: f32,
+    env: (f32, f32),
+    f0: (f32, f32),
+}
+
+const SPEECH_SLOT: usize = SAMPLE_RATE as usize / 20;
+
+impl Speech {
+    pub fn new(seed: u32) -> Self {
+        Self { n: 0, rng: seed | 1, phase: 0.0, env: (0.0, 0.0), f0: (180.0, 180.0) }
+    }
+
+    fn rand(&mut self) -> f32 {
+        self.rng ^= self.rng << 13;
+        self.rng ^= self.rng >> 17;
+        self.rng ^= self.rng << 5;
+        self.rng as f32 / u32::MAX as f32
+    }
+
+    /// Échantillon suivant, et l'enveloppe (0 : silence complet).
+    pub fn next_sample(&mut self) -> (f32, f32) {
+        let pos = self.n % SPEECH_SLOT;
+        if pos == 0 {
+            self.env.0 = self.env.1;
+            self.env.1 = if self.rand() < 0.35 { 0.0 } else { 0.4 + 0.6 * self.rand() };
+            self.f0.0 = self.f0.1;
+            self.f0.1 = if self.env.0 == 0.0 { 110.0 + 150.0 * self.rand() } else { self.f0.0 * (0.85 + 0.3 * self.rand()) };
+        }
+        self.n += 1;
+        let t = pos as f32 / SPEECH_SLOT as f32;
+        let env = self.env.0 + (self.env.1 - self.env.0) * t;
+        let f0 = (self.f0.0 + (self.f0.1 - self.f0.0) * t).clamp(80.0, 400.0);
+        self.phase = (self.phase + std::f32::consts::TAU * f0 / SAMPLE_RATE as f32) % std::f32::consts::TAU;
+        let p = self.phase;
+        let voiced = p.sin() + 0.5 * (2.0 * p).sin() + 0.3 * (3.0 * p).sin() + 0.2 * (4.0 * p).sin();
+        let breath = self.rand() * 2.0 - 1.0;
+        (env * (0.11 * voiced + 0.07 * breath), env)
+    }
+
+    pub fn take(&mut self, n: usize) -> Vec<f32> {
+        (0..n).map(|_| self.next_sample().0).collect()
+    }
 }
 
 /// Analyse d'un enregistrement stéréo : niveaux gauche et droit, et
@@ -422,7 +528,7 @@ mod tests {
         for i in 0..150 {
             // 2 s de voix puis 1 s de silence.
             let input = if i < 100 { tone(&mut phase, 440.0, 0.3, FRAME) } else { vec![0.0; FRAME] };
-            for (seq, p) in alice.capture(&input) {
+            for (seq, p) in alice.capture_clean(&input) {
                 match seq % 10 {
                     3 => continue, // perdu
                     5 => held = Some((seq, p)), // arrivera après le suivant
@@ -453,9 +559,9 @@ mod tests {
         let mut a = Engine::new();
         let mut phase = 0.0;
         // Mode par défaut : touche relâchée, rien ne part.
-        assert!(a.capture(&tone(&mut phase, 300.0, 0.5, FRAME * 3)).is_empty());
+        assert!(a.capture_clean(&tone(&mut phase, 300.0, 0.5, FRAME * 3)).is_empty());
         a.ptt = true;
-        let packets = a.capture(&tone(&mut phase, 300.0, 0.5, FRAME * 20));
+        let packets = a.capture_clean(&tone(&mut phase, 300.0, 0.5, FRAME * 20));
         assert_eq!(packets.len(), 20);
         // Même son reçu de deux joueurs : l'un loin (gain 64), l'autre coupé par moi.
         let mut b = Engine::new();
@@ -476,7 +582,7 @@ mod tests {
         let mut a = Engine::new();
         a.forced = true;
         let mut phase = 0.0;
-        a.capture(&tone(&mut phase, hz, 0.3, FRAME * frames))
+        a.capture_clean(&tone(&mut phase, hz, 0.3, FRAME * frames))
     }
 
     /// Voix 3D : un joueur à l'est s'entend à droite face au nord, à gauche
@@ -541,5 +647,68 @@ mod tests {
         let audible = frames.iter().filter(|f| vad::rms(f) > 1e-6).count();
         assert!(audible >= 30 + 5, "voix + souffle : {audible} trames");
         assert!(tail > 0, "puis silence");
+    }
+
+    /// Alice joue Bob sur ses haut-parleurs, sans casque : son micro le
+    /// capte 60 ms plus tard. Sans nettoyage, Bob s'entend en écho ; avec,
+    /// l'écho disparaît, et la voix d'Alice passe toujours.
+    #[test]
+    fn echo_does_not_go_back_to_the_speaker() {
+        let run = |processing: Processing, alice_talks: bool, beside: bool| {
+            let (mut alice, mut bob) = (Engine::new(), Engine::new());
+            if beside {
+                // Bob juste à droite d'Alice, en 3D, à mi-distance : le cas le
+                // plus déséquilibré (et le moins fort) pour la référence.
+                alice.listener = Some(Listener { pos: [0.0; 3], heading: 0.0 });
+                alice.set_position(2, [4.0, 0.0, 0.0]);
+            }
+            let gain = if beside { 160 } else { 255 };
+            bob.set_processing(Processing::OFF);
+            alice.set_processing(processing);
+            alice.set_echo_delay(60);
+            alice.forced = true;
+            bob.forced = true;
+            let mut room = vec![0.0f32; SAMPLE_RATE as usize * 6 / 100];
+            let mut heard = Vec::new();
+            let (mut bob_voice, mut alice_voice) = (Speech::new(1), Speech::new(2));
+            for f in 0..400 {
+                let voice = bob_voice.take(FRAME);
+                for (seq, p) in bob.capture_clean(&voice) {
+                    alice.receive(2, seq, VoiceTarget::Proximity, gain, p);
+                }
+                let played = alice.render();
+                room.extend(played.chunks_exact(2).map(|lr| (lr[0] + lr[1]) / 2.0 * 0.7));
+                let mut mic: Vec<f32> = room.drain(..FRAME).collect();
+                if alice_talks {
+                    // Alice parle aussi, 1 s sur 2 (une autre voix).
+                    let own = alice_voice.take(FRAME);
+                    if (f / 50) % 2 == 1 {
+                        for (m, v) in mic.iter_mut().zip(own) {
+                            *m += 0.8 * v;
+                        }
+                    }
+                }
+                for (seq, p) in alice.capture(&mic) {
+                    bob.receive(1, seq, VoiceTarget::Proximity, 255, p);
+                }
+                let out = bob.render();
+                if f >= 250 {
+                    heard.extend(out);
+                }
+            }
+            let (l, r, _) = analyze_stereo(&heard);
+            (l + r) / 2.0
+        };
+        for beside in [false, true] {
+            let raw = run(Processing::OFF, false, beside);
+            let clean = run(Processing::default(), false, beside);
+            let db = 20.0 * (clean.max(1e-6) / raw).log10();
+            assert!(raw > 0.01, "écho brut entendu : {raw}");
+            assert!(db < -20.0, "écho ({}) : {db:.1} dB", if beside { "3D, à côté" } else { "au centre" });
+        }
+        let raw = run(Processing::OFF, false, false);
+        // Alice parle par-dessus : sa voix arrive quand même.
+        let both = run(Processing::default(), true, false);
+        assert!(both > raw * 0.5, "voix d'Alice gardée : {both} (écho brut {raw})");
     }
 }

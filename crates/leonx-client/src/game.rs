@@ -923,7 +923,7 @@ impl Game {
         let msg = match text {
             "!quit" => return false,
             "!help" => {
-                println!("texte → chat | /cmd → commande | !event nom {{json}} → événement serveur | !scripts | !assets | !ping | !entities | !armes | !arme <nom> | !tirer … | !rafale … | !recharger | !foncer <m/s> | !stop | !cercle | !ui | !clic <bouton> | !saisir <champ> <texte> | !echap | !parler <s> [radio|appel] [Hz] | !parler-wav <f> | !enregistrer <f> <s> | !micro on|off|liste|ptt|vad | !ptt [canal] | !perte <%> | !volume <id> <%> | !placer <x> <y> [cap] | !effets 3d|radio on|off | !volradio <%> | !portee <n> | !voix | !id | !quit");
+                println!("texte → chat | /cmd → commande | !event nom {{json}} → événement serveur | !scripts | !assets | !ping | !entities | !armes | !arme <nom> | !tirer … | !rafale … | !recharger | !foncer <m/s> | !stop | !cercle | !ui | !clic <bouton> | !saisir <champ> <texte> | !echap | !parler <s> [radio|appel] [Hz|voix] | !parler-wav <f> | !micro-simule <s> [voix|rien] [bruit] [écho] | !traitement [on|off] | !echo on|off | !bruit <niveau> | !gain on|off | !enregistrer <f> <s> | !micro on|off|liste|ptt|vad | !ptt [canal] | !perte <%> | !volume <id> <%> | !placer <x> <y> [cap] | !effets 3d|radio on|off | !volradio <%> | !portee <n> | !voix | !id | !quit");
                 return true;
             }
             // Outil de test : envoie une fausse position, comme un tricheur. Le
@@ -1008,14 +1008,102 @@ impl Game {
                 let mut parts = text.split_whitespace().skip(1);
                 let secs = parts.next().and_then(|s| s.parse::<f32>().ok()).filter(|s| s.is_finite() && *s > 0.0);
                 let target = parse_target(parts.next());
-                let hz = parts.next().map_or(Some(440.0), |h| h.parse::<f32>().ok().filter(|h| (50.0..=8000.0).contains(h)));
+                let sound = parts.next();
+                if sound == Some("voix") {
+                    match (secs, target) {
+                        (Some(secs), Some(target)) => {
+                            self.state.lock().unwrap().audio.lock().unwrap().speak_speech(secs, target);
+                            println!("[voix] je parle pendant {secs} s ({}, voix synthétique encodée en Opus)", target_name(target));
+                        }
+                        _ => println!("usage : !parler <secondes> [proximite|radio|appel] [Hz|voix]"),
+                    }
+                    return true;
+                }
+                let hz = sound.map_or(Some(440.0), |h| h.parse::<f32>().ok().filter(|h| (50.0..=8000.0).contains(h)));
                 match (secs, target, hz) {
                     (Some(secs), Some(target), Some(hz)) => {
                         self.state.lock().unwrap().audio.lock().unwrap().speak_tone(secs, hz, target);
                         println!("[voix] je parle pendant {secs} s ({}, son de {hz} Hz encodé en Opus)", target_name(target));
                     }
-                    _ => println!("usage : !parler <secondes> [proximite|radio|appel] [Hz]"),
+                    _ => println!("usage : !parler <secondes> [proximite|radio|appel] [Hz|voix]"),
                 }
+                return true;
+            }
+            // Outil de test : micro d'un joueur sans casque, dans une pièce
+            // bruyante. `voix` : il parle ; `rien` : on n'entend que l'écho et
+            // le bruit. Le son passe par le nettoyage, comme un vrai micro.
+            _ if text.starts_with("!micro-simule ") => {
+                let p: Vec<&str> = text.split_whitespace().skip(1).collect();
+                let secs = p.first().and_then(|s| s.parse::<f32>().ok()).filter(|s| s.is_finite() && *s > 0.0);
+                let voice = match p.get(1).copied() {
+                    None | Some("voix") => Some(true),
+                    Some("rien") => Some(false),
+                    _ => None,
+                };
+                let pct = |i: usize, d: u8| p.get(i).map_or(Some(d), |s| s.parse::<u8>().ok().filter(|v| *v <= 100));
+                match (secs, voice, pct(2, 20), pct(3, 50)) {
+                    (Some(secs), Some(voice), Some(noise), Some(echo)) => {
+                        self.state.lock().unwrap().audio.lock().unwrap().simulate_microphone(
+                            secs,
+                            voice,
+                            noise as f32 / 100.0 * 0.2,
+                            echo as f32 / 100.0,
+                            VoiceTarget::Proximity,
+                        );
+                        println!(
+                            "[test] micro simulé pendant {secs} s : {}, bruit {noise} %, écho {echo} % (80 ms)",
+                            if voice { "je parle" } else { "je me tais" }
+                        );
+                    }
+                    _ => println!("usage : !micro-simule <secondes> [voix|rien] [bruit 0-100] [écho 0-100]"),
+                }
+                return true;
+            }
+            // Nettoyage du micro.
+            _ if text == "!traitement" || text.starts_with("!traitement ") || text.starts_with("!echo ") || text.starts_with("!bruit ") || text.starts_with("!gain ") => {
+                let p: Vec<&str> = text.split_whitespace().collect();
+                let io = self.state.lock().unwrap().audio.clone();
+                let mut io = io.lock().unwrap();
+                let mut s = io.engine.processing();
+                let ok = match (p[0], p.get(1).copied()) {
+                    ("!traitement", None) => true,
+                    ("!traitement", Some("on")) => {
+                        s = leonx_voice::Processing::default();
+                        true
+                    }
+                    ("!traitement", Some("off")) => {
+                        s = leonx_voice::Processing::OFF;
+                        true
+                    }
+                    ("!echo", Some(v @ ("on" | "off"))) => {
+                        s.echo = v == "on";
+                        true
+                    }
+                    ("!gain", Some(v @ ("on" | "off"))) => {
+                        s.gain = v == "on";
+                        true
+                    }
+                    ("!bruit", Some(v)) => match leonx_voice::NoiseLevel::parse(v) {
+                        Some(n) => {
+                            s.noise = n;
+                            true
+                        }
+                        None => false,
+                    },
+                    _ => false,
+                };
+                if !ok {
+                    println!("usage : !traitement [on|off] | !echo on|off | !bruit off|faible|moyen|fort|max | !gain on|off");
+                    return true;
+                }
+                io.engine.set_processing(s);
+                println!(
+                    "[voix] nettoyage du micro : écho {}, bruit {}, gain auto {}{}",
+                    on_off(s.echo),
+                    s.noise.name(),
+                    on_off(s.gain),
+                    if s.any() && !io.engine.processing_active() { " (EN PANNE : son brut)" } else { "" }
+                );
                 return true;
             }
             _ if text.starts_with("!parler-wav ") => {
@@ -1178,6 +1266,20 @@ impl Game {
                     on_off(io.engine.effects.spatial),
                     on_off(io.engine.effects.radio),
                     io.engine.radio_volume
+                );
+                let p = io.engine.processing();
+                let e = io.engine.echo_stats();
+                println!(
+                    "  nettoyage : écho {}{}, bruit {}, gain auto {}, pannes {}",
+                    on_off(p.echo),
+                    match (e.erle_db, e.delay_ms) {
+                        (Some(erle), Some(d)) => format!(" (atténué de {erle:.0} dB, retard estimé {d} ms)"),
+                        (Some(erle), None) => format!(" (atténué de {erle:.0} dB)"),
+                        _ => String::new(),
+                    },
+                    p.noise.name(),
+                    on_off(p.gain),
+                    st.processing_failures
                 );
                 println!("  envoyé : {} trames Opus, {} octets ({kbps:.1} kb/s)", st.frames_sent, st.bytes_sent);
                 println!(
