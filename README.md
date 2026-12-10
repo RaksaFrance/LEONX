@@ -640,6 +640,33 @@ on("voiceTalking", |e: voice::VoiceTalking| { /* e.player, e.talking, e.target *
     qui se ferme ne fait pas de clic.
   - **Hors réseau.** Rien ne passe par le réseau, et la radio et le téléphone
     ne sont jamais étouffés.
+- **Réverbération des pièces** (proximité) : une voix dans un garage, une
+  salle de bain ou un tunnel traîne comme là-bas. Les resources décrivent les
+  **pièces** (boîtes, comme les murs) avec une acoustique ; la plus petite
+  pièce qui contient un joueur l'emporte (une salle de bain dans une maison).
+  Une pièce ne bloque pas le son : pour une pièce fermée, on pose aussi un mur
+  de même forme.
+
+  | Acoustique | RT60 | Niveau | Pré-retard |
+  |---|---|---|---|
+  | `piece` | 0,4 s | −14 dB | 4 ms |
+  | `salle_de_bain` | 0,9 s | −9 dB | 3 ms |
+  | `couloir` | 0,8 s | −12 dB | 8 ms |
+  | `garage` | 1,6 s | −10 dB | 15 ms |
+  | `entrepot` | 2,8 s | −9 dB | 30 ms |
+  | `tunnel` | 2,2 s | −8 dB | 20 ms |
+  | `eglise` | 3,5 s | −8 dB | 40 ms |
+  | sur mesure | 0,1 à 8 s | −40 à 0 dB | 0 à 100 ms |
+
+  - **Quelles pièces sonnent.** La voix fait sonner la pièce de l'orateur.
+    Si l'auditeur est ailleurs, cette traîne lui arrive étouffée par les murs.
+    La voix fait aussi sonner la pièce de l'auditeur, telle qu'elle y arrive :
+    quelqu'un qui parle dehors résonne dans le garage où l'on est.
+  - **Algorithme.** C'est un réseau de 8 lignes à retard bouclées (FDN). Les
+    aigus s'éteignent plus vite que les graves, et la sortie stéréo est
+    diffuse. Le RT60 est mesuré sous 1 kHz : à moins de 7 % du réglage.
+  - **Coût.** Au plus 4 pièces sonnent à la fois. Une pièce est libérée quand
+    sa traîne est éteinte.
 - **Réglages du joueur** : écho, bruit et gain automatique réglables à part ;
   voix 3D et effets activables séparément, volume de
   la radio et du téléphone à part de la proximité. Rien de tout cela ne passe
@@ -662,6 +689,11 @@ voice::add_wall(&voice::VoiceWall {          // un garage : volume fermé en bé
 })?;
 voice::set_player_occlusion(12, Some(json!({ "db": -15, "cutoff": 900 })))?; // intérieur connu du script
 let o = voice::occlusion(12);               // Some(Occlusion { db, cutoff, walls })
+voice::add_room(&voice::VoiceRoom {          // le même garage résonne
+    center: Vec3::new(15.0, 0.0, 1.0), size: Vec3::new(8.0, 8.0, 4.0),
+    heading: 0.0, acoustics: json!("garage"),
+})?;
+let ici = voice::current_room();            // Some(CurrentRoom { name: "garage", rt60, .. })
 voice::set_processing(Some(false), Some("high"), None)?; // casque : pas d'écho ; bruit fort
 let a = voice::audio();                     // a.transmitting, a.input_level, a.echo_cancel…
 ```
@@ -670,7 +702,7 @@ Exemple : `leonx-voix`.
 - `/radio <canal>|off` ; les canaux 900 à 999 demandent `leonx.radio.services`.
 - `/appel <joueur>`, `/decrocher`, `/raccrocher`.
 - `/muet <joueur>` (permission `command.muet`).
-- Côté client : `/portee`, `/micro vad|ptt|off`, `/sourdine <joueur> [%]`, `/volradio <%>`, `/effets 3d|radio on|off`, `/traitement echo|gain on|off`, `/traitement bruit off|faible|moyen|fort|max`, `/murs [on|off]`, et un panneau qui montre qui parle.
+- Côté client : `/portee`, `/micro vad|ptt|off`, `/sourdine <joueur> [%]`, `/volradio <%>`, `/effets 3d|radio on|off`, `/traitement echo|gain on|off`, `/traitement bruit off|faible|moyen|fort|max`, `/murs [on|off]`, `/murs reverb on|off`, et un panneau qui montre qui parle.
 
 Dans le client de test (`--audio` ouvre le micro et le haut-parleur) :
 - `!micro on|off|liste|ptt|vad`, `!ptt [canal]` (touche parler) ;
@@ -684,7 +716,8 @@ Dans le client de test (`--audio` ouvre le micro et le haut-parleur) :
   `!gain on|off` ; `!voix` donne l'atténuation de l'écho et le retard estimé ;
 - `!perte <%>` simule des pertes réseau, `!volume <joueur> <%>` ;
 - `!placer <x> <y> [cap]` place le joueur, `!effets 3d|radio|murs on|off`, `!volradio <%>` ;
-- `!mur <x1> <y1> <x2> <y2> [matière]` pose un mur de 4 m de haut, `!murs` les liste, `!murs effacer` ;
+- `!mur <x1> <y1> <x2> <y2> [matière]` pose un mur de 4 m de haut, `!piece <x1> <y1> <x2> <y2> <acoustique>` une pièce,
+  `!murs` les liste, `!murs effacer`, `!effets reverb on|off` ; les enregistrements donnent la durée audible (traîne comprise) ;
   `!voix` dit combien chaque orateur est étouffé et par combien de parois ;
 - les enregistrements sont en stéréo et donnent le niveau de chaque oreille ;
 - `!portee <n>` change la portée ;
@@ -777,7 +810,7 @@ crates/
   leonx-script-host   moteur de scripts : wasmtime, ABI, watchdog, mémoire, exports
   leonx-sdk           bibliothèque des scripts (on, emit, command, Player, server…)
   leonx-ui            interface (NUI) : panneaux, validation, focus, limites
-  leonx-voice         audio du chat vocal : Opus (Rust pur), gigue, détection de voix, écho et bruit, voix 3D, murs, radio, micro, haut-parleur
+  leonx-voice         audio du chat vocal : Opus (Rust pur), gigue, détection de voix, écho et bruit, voix 3D, murs, réverbération, radio, micro, haut-parleur
   leonx-server        serveur dédié : boucle de jeu, natives, réseau, HTTP, console
   leonx-client        client de test : scripts client, mode interactif et bots
   leonx-launcher      launcher LEONX (binaire `leonx`)
@@ -843,7 +876,8 @@ Le futur client dans le jeu réutilisera le même moteur avec les natives de GTA
 - [x] Voix 3D (panoramique, écran de la tête, voix de dos), effets radio et téléphone
 - [x] Suppression d'écho et de bruit, gain automatique du micro
 - [x] Occlusion de la voix par les murs (géométrie décrite par les resources, habitacles de véhicules)
-- [ ] Occlusion par les collisions du jeu lui-même (demande le client GTA VI)
+- [x] Réverbération des pièces (acoustiques décrites par les resources)
+- [ ] Occlusion et pièces tirées des collisions du jeu lui-même (demande le client GTA VI)
 - [ ] Rendu graphique de l'interface dans le jeu (aujourd'hui : rendu texte du client de test)
 - [ ] Client dans le jeu, quand une version PC de GTA VI existera
 

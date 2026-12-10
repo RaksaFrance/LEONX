@@ -209,11 +209,13 @@ impl VoiceIo {
             if r.frames_left == 0 {
                 let r = self.recorder.take().expect("présent");
                 let (left, right, freq) = leonx_voice::analyze_stereo(&r.samples);
+                // Durée audible (au-dessus de -60 dBFS) : la traîne d'une pièce l'allonge.
+                let audible = r.samples.chunks(FRAME * 2).filter(|c| leonx_voice::vad::rms(c) > 0.001).count() as f32 * 0.02;
                 let db = |x: f32| 20.0 * x.max(1e-6).log10();
                 let (dl, dr) = (db(left), db(right));
                 match leonx_voice::wav::write(&r.path, &r.samples, 2) {
                     Ok(()) => println!(
-                        "[voix] enregistrement écrit : {} ({:.1} s, gauche {dl:.1} dBFS, droite {dr:.1} dBFS, fréquence dominante {})",
+                        "[voix] enregistrement écrit : {} ({:.1} s, gauche {dl:.1} dBFS, droite {dr:.1} dBFS, fréquence dominante {}, audible {audible:.2} s)",
                         r.path.display(),
                         r.samples.len() as f32 / 2.0 / SAMPLE_RATE as f32,
                         freq.map_or("aucune (silence)".into(), |f| format!("{f:.0} Hz"))

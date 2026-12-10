@@ -20,10 +20,13 @@
 //! murs proches de sa ligne, quel que soit le nombre de murs de la carte.
 
 use crate::fx::{Biquad, OPEN};
+use crate::reverb::Acoustics;
 use std::collections::{BTreeMap, HashMap};
 
 /// Murs au plus (toutes resources confondues).
 pub const MAX_WALLS: usize = 20_000;
+/// Pièces (zones de réverbération) au plus.
+pub const MAX_ROOMS: usize = 4_000;
 /// Demi-taille maximale d'une boîte, en mètres.
 pub const MAX_HALF: f32 = 500.0;
 /// Atténuation maximale cumulée, en dB : au-delà, inutile de calculer.
@@ -175,6 +178,11 @@ impl Wall {
         (0..3).all(|i| p[i].abs() <= self.half[i])
     }
 
+    /// Le point est-il dans la boîte ?
+    pub fn contains(&self, p: [f32; 3]) -> bool {
+        self.contains_local(self.to_local(p))
+    }
+
     /// La ligne de `a` à `b` passe-t-elle la paroi ? Vrai si elle traverse la
     /// boîte, ou si un seul des deux bouts est dedans.
     pub fn blocks(&self, a: [f32; 3], b: [f32; 3]) -> bool {
@@ -220,10 +228,30 @@ fn cells(r: [f32; 4]) -> (i64, i64, i64, i64) {
     (f(r[0]), f(r[1]), f(r[2]), f(r[3]))
 }
 
+/// Une pièce : une zone (boîte) et son acoustique. Ne bloque pas le son :
+/// pour une pièce fermée, on pose aussi un mur de même forme.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Room {
+    /// La zone (sa matière ne sert pas).
+    pub area: Wall,
+    pub acoustics: Acoustics,
+}
+
+impl Room {
+    pub fn new(center: [f32; 3], size: [f32; 3], heading: f32, acoustics: Acoustics) -> Result<Self, String> {
+        Ok(Room { area: Wall::new(center, size, heading, Material::Glass)?, acoustics })
+    }
+
+    fn volume(&self) -> f32 {
+        self.area.half.iter().product()
+    }
+}
+
 /// La géométrie connue du client.
 #[derive(Default)]
 pub struct World {
     walls: BTreeMap<u32, (String, Wall)>,
+    rooms: BTreeMap<u32, (String, Room)>,
     grid: HashMap<(i64, i64), Vec<u32>>,
     /// Boîtes trop grandes pour la grille.
     large: Vec<u32>,
@@ -233,16 +261,57 @@ pub struct World {
 }
 
 impl World {
+    fn next_id(&mut self) -> u32 {
+        self.next = self.next.wrapping_add(1).max(1);
+        while self.walls.contains_key(&self.next) || self.rooms.contains_key(&self.next) {
+            self.next = self.next.wrapping_add(1).max(1);
+        }
+        self.next
+    }
+
+    /// Ajoute une pièce (zone de réverbération). Renvoie son numéro (pris
+    /// parmi ceux des murs : `remove` retire l'un ou l'autre).
+    pub fn add_room(&mut self, owner: &str, room: Room) -> Result<u32, String> {
+        if self.rooms.len() >= MAX_ROOMS {
+            return Err(format!("trop de pièces ({MAX_ROOMS} au plus)"));
+        }
+        let id = self.next_id();
+        self.rooms.insert(id, (owner.to_string(), room));
+        self.generation += 1;
+        Ok(id)
+    }
+
+    /// Pièce où se trouve un point : la plus petite qui le contient (une
+    /// salle de bain dans une maison, une maison dans un domaine).
+    pub fn room_at(&self, p: [f32; 3]) -> Option<u32> {
+        if !p.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        self.rooms
+            .iter()
+            .filter(|(_, (_, r))| r.area.contains(p))
+            .min_by(|a, b| a.1 .1.volume().total_cmp(&b.1 .1.volume()))
+            .map(|(id, _)| *id)
+    }
+
+    pub fn room(&self, id: u32) -> Option<&Room> {
+        self.rooms.get(&id).map(|(_, r)| r)
+    }
+
+    pub fn rooms(&self) -> impl Iterator<Item = (u32, &str, &Room)> {
+        self.rooms.iter().map(|(id, (o, r))| (*id, o.as_str(), r))
+    }
+
+    pub fn room_count(&self) -> usize {
+        self.rooms.len()
+    }
+
     /// Ajoute une boîte au nom d'une resource. Renvoie son numéro.
     pub fn add(&mut self, owner: &str, wall: Wall) -> Result<u32, String> {
         if self.walls.len() >= MAX_WALLS {
             return Err(format!("trop de murs ({MAX_WALLS} au plus)"));
         }
-        self.next = self.next.wrapping_add(1).max(1);
-        while self.walls.contains_key(&self.next) {
-            self.next = self.next.wrapping_add(1).max(1);
-        }
-        let id = self.next;
+        let id = self.next_id();
         let (x0, y0, x1, y1) = cells(wall.footprint());
         if (x1 - x0 + 1) * (y1 - y0 + 1) > MAX_CELLS {
             self.large.push(id);
@@ -258,8 +327,16 @@ impl World {
         Ok(id)
     }
 
-    /// Retire une boîte, si elle appartient à `owner`.
+    /// Retire un mur ou une pièce, s'il appartient à `owner`.
     pub fn remove(&mut self, owner: &str, id: u32) -> bool {
+        if let Some((o, _)) = self.rooms.get(&id) {
+            if o != owner {
+                return false;
+            }
+            self.rooms.remove(&id);
+            self.generation += 1;
+            return true;
+        }
         match self.walls.get(&id) {
             Some((o, _)) if o == owner => {}
             _ => return false,
@@ -285,7 +362,14 @@ impl World {
 
     /// Retire toutes les boîtes d'une resource. Renvoie leur nombre.
     pub fn remove_owner(&mut self, owner: &str) -> usize {
-        let ids: Vec<u32> = self.walls.iter().filter(|(_, (o, _))| o == owner).map(|(id, _)| *id).collect();
+        let ids: Vec<u32> = self
+            .walls
+            .iter()
+            .map(|(id, (o, _))| (id, o))
+            .chain(self.rooms.iter().map(|(id, (o, _))| (id, o)))
+            .filter(|(_, o)| *o == owner)
+            .map(|(id, _)| *id)
+            .collect();
         for id in &ids {
             self.remove(owner, *id);
         }
@@ -294,7 +378,7 @@ impl World {
 
     /// Resources qui ont posé des boîtes.
     pub fn owners(&self) -> Vec<String> {
-        let mut o: Vec<String> = self.walls.values().map(|(o, _)| o.clone()).collect();
+        let mut o: Vec<String> = self.walls.values().map(|(o, _)| o.clone()).chain(self.rooms.values().map(|(o, _)| o.clone())).collect();
         o.dedup();
         o.sort();
         o.dedup();
@@ -306,7 +390,7 @@ impl World {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.walls.is_empty()
+        self.walls.is_empty() && self.rooms.is_empty()
     }
 
     pub fn walls(&self) -> impl Iterator<Item = (u32, &str, &Wall)> {
@@ -447,6 +531,23 @@ mod tests {
         r.add("r", Wall::new([0.0, 0.0, 0.0], [10.0, 0.2, 4.0], 45.0, Material::Concrete).unwrap()).unwrap();
         assert_eq!(r.between([2.0, -2.0, 0.0], [-2.0, 2.0, 0.0]).1, 1, "traverse la diagonale");
         assert_eq!(r.between([1.0, 2.0, 0.0], [2.0, 3.0, 0.0]).1, 0, "parallèle, à côté");
+    }
+
+    #[test]
+    fn rooms_smallest_wins() {
+        let mut w = World::default();
+        let house = w.add_room("r", Room::new([0.0, 0.0, 1.0], [20.0, 20.0, 6.0], 0.0, Acoustics::preset("piece").unwrap()).unwrap()).unwrap();
+        let bath = w.add_room("r", Room::new([5.0, 5.0, 1.0], [3.0, 3.0, 3.0], 45.0, Acoustics::preset("salle_de_bain").unwrap()).unwrap()).unwrap();
+        assert_eq!(w.room_at([5.0, 5.0, 0.0]), Some(bath));
+        assert_eq!(w.room_at([-5.0, 0.0, 0.0]), Some(house));
+        assert_eq!(w.room_at([50.0, 0.0, 0.0]), None);
+        // Une pièce ne bloque pas le son.
+        assert_eq!(w.between([-5.0, 0.0, 0.0], [50.0, 0.0, 0.0]).1, 0);
+        assert!(!w.remove("autre", bath));
+        assert!(w.remove("r", bath));
+        assert_eq!(w.room_at([5.0, 5.0, 0.0]), Some(house));
+        assert_eq!(w.remove_owner("r"), 1);
+        assert!(w.is_empty());
     }
 
     #[test]

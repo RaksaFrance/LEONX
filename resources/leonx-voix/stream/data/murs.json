@@ -1,5 +1,10 @@
 {
   "_doc": "Géométrie qui étouffe la voix, streamée aux clients. Une boîte = un mur fin, ou un volume fermé (pièce, bâtiment). center et size en mètres, heading en degrés (comme GTA), material : verre, vehicule, bois, placo, beton, ou { \"db\": -15, \"cutoff\": 900 }.",
+  "_rooms": "Pièces qui résonnent : center, size, heading comme les murs ; acoustics : piece, salle_de_bain, couloir, garage, entrepot, tunnel, eglise, ou { \"rt60\": 1.2, \"wet\": -10, \"damping\": 5000, \"predelay\": 10, \"size\": 1 }. Une pièce ne bloque pas le son : pour une pièce fermée, ajoutez un mur de même forme.",
+  "rooms": [
+    { "name": "garage de test", "center": [15, 0, 1], "size": [8, 8, 4], "heading": 0, "acoustics": "garage" },
+    { "name": "tunnel de test", "center": [0, 30, 1], "size": [6, 40, 5], "heading": 90, "acoustics": "tunnel" }
+  ],
   "walls": [
     { "name": "garage de test (volume fermé)", "center": [15, 0, 1], "size": [8, 8, 4], "heading": 0, "material": "beton" },
     { "name": "vitrine", "center": [0, -12, 1], "size": [10, 0.2, 3], "heading": 0, "material": "verre" },

@@ -81,6 +81,8 @@ de leur forum et de guides d'hébergeurs (sources en fin de page). Les protectio
 | Joueur entendu à travers les murs comme s'ils n'existaient pas | Conversations « secrètes » entendues depuis la pièce voisine ; immersion cassée | Occlusion côté client : murs et volumes fermés décrits par les resources, habitacles de véhicules ; effet glissant (pas de clic) | fait |
 | Carte avec des milliers de murs qui ralentit l'audio | Voix hachée | Grille de 16 m (seuls les murs proches de la ligne sont testés ; 10 000 requêtes parmi 5000 murs en moins de 0,5 s en debug) ; calcul refait seulement si quelqu'un bouge ou si les murs changent ; 20 000 murs au plus | fait |
 | Murs laissés par une resource arrêtée ou plantée | Voix étouffée pour toujours au même endroit | Murs et occlusions imposées retirés avec la resource (même nettoyage que les panneaux d'interface) ; une resource ne retire que ses propres murs | fait |
+| Réverbération qui s'emballe ou ne s'arrête jamais (larsen numérique) | Sifflement, son qui enfle jusqu'à saturer | Gains de boucle calculés depuis le RT60 (toujours < 1), RT60 borné à 8 s, entrées invalides remplacées ; testé 10 s de bruit fort ; traîne éteinte puis pièce libérée | fait |
+| Dizaines de pièces qui résonnent en même temps | Processeur saturé, voix hachée | Au plus 4 pièces actives, libérées dès que leur traîne est éteinte ; pièce de chaque joueur recalculée seulement s'il bouge | fait |
 | Effets audio de script (radio, filtres) qui saturent le processeur ou se cumulent | Saccades, son haché | Effets intégrés au moteur, un jeu de filtres par orateur, coût fixe et faible ; pas de valeurs dénormales dans les filtres (très lentes) | fait |
 
 ## Sources

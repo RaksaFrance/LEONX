@@ -22,12 +22,25 @@ fn load_walls() -> Option<usize> {
     let data: Value = leonx_sdk::serde_json::from_str(&text).ok()?;
     voice::clear_walls();
     let mut n = 0;
-    for w in data.get("walls")?.as_array()? {
-        let v3 = |k: &str| -> Option<Vec3> {
-            let a = w.get(k)?.as_array()?;
-            let f = |i: usize| a.get(i).and_then(Value::as_f64).map(|v| v as f32);
-            Some(Vec3::new(f(0)?, f(1)?, f(2)?))
+    let v3 = |w: &Value, k: &str| -> Option<Vec3> {
+        let a = w.get(k)?.as_array()?;
+        let f = |i: usize| a.get(i).and_then(Value::as_f64).map(|v| v as f32);
+        Some(Vec3::new(f(0)?, f(1)?, f(2)?))
+    };
+    // Pièces qui résonnent.
+    for r in data.get("rooms").and_then(Value::as_array).into_iter().flatten() {
+        let (Some(center), Some(size), Some(acoustics)) = (v3(r, "center"), v3(r, "size"), r.get("acoustics")) else {
+            warn("murs.json : pièce incomplète ignorée");
+            continue;
         };
+        let heading = r.get("heading").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+        match voice::add_room(&voice::VoiceRoom { center, size, heading, acoustics: acoustics.clone() }) {
+            Ok(_) => n += 1,
+            Err(e) => warn(&format!("murs.json : {e}")),
+        }
+    }
+    for w in data.get("walls")?.as_array()? {
+        let v3 = |k: &str| v3(w, k);
         let (Some(center), Some(size), Some(material)) = (v3("center"), v3("size"), w.get("material")) else {
             warn("murs.json : mur incomplet ignoré");
             continue;
@@ -174,20 +187,30 @@ pub fn start() {
     // La géométrie qui étouffe la voix arrive avec les fichiers streamés.
     on("assetsReady", |_: AssetsReady| {
         if let Some(n) = load_walls() {
-            info!("{n} murs chargés pour la voix");
+            info!("{n} murs et pièces chargés pour la voix");
         }
     });
     load_walls();
 
-    // `/murs` : murs connus et effet sur ceux qui parlent ; `/murs on|off`.
+    // `/murs` : murs et pièces connus, effet sur ceux qui parlent ;
+    // `/murs on|off` (occlusion), `/murs reverb on|off` (réverbération).
     command("murs", |c| {
-        match c.args.first().map(String::as_str) {
-            Some("on") => voice::set_occlusion_enabled(true),
-            Some("off") => voice::set_occlusion_enabled(false),
+        match (c.args.first().map(String::as_str), c.args.get(1).map(String::as_str)) {
+            (Some("on"), _) => voice::set_occlusion_enabled(true),
+            (Some("off"), _) => voice::set_occlusion_enabled(false),
+            (Some("reverb"), Some("on")) => voice::set_reverb_enabled(true),
+            (Some("reverb"), Some("off")) => voice::set_reverb_enabled(false),
             _ => {}
         }
         let a = voice::audio();
-        let mut msg = format!("Murs : {} ; voix étouffée par les murs : {}.", a.walls, if a.occlusion { "oui" } else { "non" });
+        let mut msg = format!(
+            "Murs : {}, pièces : {} ; voix étouffée par les murs : {}, réverbération : {}. Vous êtes {}.",
+            a.walls,
+            a.rooms,
+            if a.occlusion { "oui" } else { "non" },
+            if a.reverb { "oui" } else { "non" },
+            voice::current_room().map_or("dehors".to_string(), |r| format!("dans : {} (RT60 {:.1} s)", r.name, r.rt60))
+        );
         for (id, _) in TALKING.with(|t| t.borrow().clone()) {
             if let Some(o) = voice::occlusion(id).filter(|o| o.db < 0.0) {
                 msg.push_str(&format!(" #{id} : {:.0} dB ({} paroi(s)).", o.db, o.walls));

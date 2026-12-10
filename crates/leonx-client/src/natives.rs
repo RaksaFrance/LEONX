@@ -195,6 +195,20 @@ fn args<T: DeserializeOwned>(v: Value) -> Result<T, String> {
     serde_json::from_value(v).map_err(|e| format!("arguments invalides : {e}"))
 }
 
+/// Acoustique d'une pièce : un préréglage (`piece`, `salle_de_bain`,
+/// `couloir`, `garage`, `entrepot`, `tunnel`, `eglise`) ou
+/// `{ "rt60": 1.2, "wet": -10, "damping": 5000, "predelay": 10, "size": 1 }`.
+fn parse_acoustics(v: &Value) -> Result<leonx_voice::Acoustics, String> {
+    match v {
+        Value::String(s) => leonx_voice::Acoustics::preset(s).ok_or_else(|| format!("acoustique inconnue : {s}")),
+        Value::Object(o) => {
+            let get = |k: &str, d: f32| o.get(k).map_or(Some(d), |v| v.as_f64().map(|v| v as f32)).ok_or(format!("`{k}` invalide"));
+            leonx_voice::Acoustics::custom(get("rt60", 1.0)?, get("wet", -10.0)?, get("damping", 5000.0)?, get("predelay", 10.0)?, get("size", 1.0)?)
+        }
+        _ => Err("acoustique : un nom ou { rt60, wet, damping, predelay, size }".into()),
+    }
+}
+
 /// Matière d'un mur : un nom (`verre`, `vehicule`, `bois`, `placo`, `beton`,
 /// ou en anglais) ou `{ "db": -15, "cutoff": 900 }`.
 fn parse_material(v: &Value) -> Result<leonx_voice::Material, String> {
@@ -376,6 +390,8 @@ impl Natives for ClientNatives {
                     "processing_active": io.engine.processing_active(),
                     "occlusion": io.engine.effects.occlusion,
                     "walls": io.engine.world.len(),
+                    "reverb": io.engine.effects.reverb,
+                    "rooms": io.engine.world.room_count(),
                 }))
             }
             "SetVoiceInputMode" => {
@@ -414,8 +430,9 @@ impl Natives for ClientNatives {
                     spatial: Option<bool>,
                     radio: Option<bool>,
                     occlusion: Option<bool>,
+                    reverb: Option<bool>,
                 }
-                let A { spatial, radio, occlusion } = args(a)?;
+                let A { spatial, radio, occlusion, reverb } = args(a)?;
                 let mut io = s.audio.lock().unwrap();
                 if let Some(v) = spatial {
                     io.engine.effects.spatial = v;
@@ -425,6 +442,9 @@ impl Natives for ClientNatives {
                 }
                 if let Some(v) = occlusion {
                     io.engine.effects.occlusion = v;
+                }
+                if let Some(v) = reverb {
+                    io.engine.effects.reverb = v;
                 }
                 Ok(Value::Null)
             }
@@ -449,7 +469,34 @@ impl Natives for ClientNatives {
                 let id = s.audio.lock().unwrap().engine.world.add(resource, wall)?;
                 Ok(json!(id))
             }
-            "RemoveVoiceWall" => {
+            // Pièces : zones de réverbération (ne bloquent pas le son).
+            "AddVoiceRoom" => {
+                #[derive(Deserialize)]
+                struct A {
+                    center: Vec3,
+                    size: Vec3,
+                    #[serde(default)]
+                    heading: f32,
+                    acoustics: Value,
+                }
+                let A { center, size, heading, acoustics } = args(a)?;
+                let room = leonx_voice::Room::new(
+                    [center.x, center.y, center.z],
+                    [size.x, size.y, size.z],
+                    heading,
+                    parse_acoustics(&acoustics)?,
+                )?;
+                let id = s.audio.lock().unwrap().engine.world.add_room(resource, room)?;
+                Ok(json!(id))
+            }
+            "GetVoiceRoom" => {
+                let io = s.audio.lock().unwrap();
+                Ok(match io.engine.listener_room().and_then(|id| io.engine.world.room(id).map(|r| (id, r))) {
+                    Some((id, r)) => json!({ "id": id, "name": r.acoustics.name, "rt60": r.acoustics.rt60 }),
+                    None => Value::Null,
+                })
+            }
+            "RemoveVoiceRoom" | "RemoveVoiceWall" => {
                 #[derive(Deserialize)]
                 struct A {
                     id: u32,

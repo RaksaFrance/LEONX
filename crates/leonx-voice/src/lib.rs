@@ -6,6 +6,7 @@
 //! - [`vad`] : détection de voix (n'émettre que quand on parle).
 //! - [`fx`] : voix 3D (proximité), effets radio et téléphone.
 //! - [`occlusion`] : murs et volumes fermés qui étouffent la voix.
+//! - [`reverb`] : réverbération des pièces (garage, salle de bain, tunnel…).
 //! - [`apm`] : nettoyage du micro (écho, bruit, gain automatique).
 //! - [`Engine`] : le tout assemblé, sans thread ni périphérique : micro →
 //!   paquets, paquets → son mixé. Le client l'alimente toutes les 20 ms.
@@ -22,13 +23,15 @@ pub mod fx;
 pub mod jitter;
 pub mod occlusion;
 pub mod resample;
+pub mod reverb;
 pub mod vad;
 pub mod wav;
 
 pub use apm::{NoiseLevel, Settings as Processing};
 use codec::{Decoder, Encoder};
 pub use fx::Listener;
-pub use occlusion::{Material, Muffle, Wall};
+pub use occlusion::{Material, Muffle, Room, Wall};
+pub use reverb::Acoustics;
 use leonx_protocol::VoiceTarget;
 use jitter::{JitterBuffer, Pull};
 use std::collections::BTreeMap;
@@ -92,6 +95,8 @@ struct Speaker {
     occluder: occlusion::Occluder,
     /// Dernier calcul d'occlusion : (auditeur, orateur, génération du monde, résultat, parois).
     occlusion: Option<([f32; 3], [f32; 3], u64, Muffle, usize)>,
+    /// Pièce où il se trouve : (position, génération du monde, pièce).
+    room: Option<([f32; 3], u64, Option<u32>)>,
 }
 
 /// Effets activés (réglage du joueur).
@@ -103,11 +108,13 @@ pub struct Effects {
     pub radio: bool,
     /// Voix étouffée par les murs.
     pub occlusion: bool,
+    /// Réverbération des pièces.
+    pub reverb: bool,
 }
 
 impl Default for Effects {
     fn default() -> Self {
-        Self { spatial: true, radio: true, occlusion: true }
+        Self { spatial: true, radio: true, occlusion: true, reverb: true }
     }
 }
 
@@ -164,6 +171,9 @@ pub struct Engine {
     auto_muffle: BTreeMap<u32, Muffle>,
     /// Occlusion imposée par un script, pour un joueur : (resource, effet).
     script_muffle: BTreeMap<u32, (String, Muffle)>,
+    /// Réverbérations en cours, par pièce.
+    rooms_fx: BTreeMap<u32, RoomFx>,
+    listener_room: Option<([f32; 3], u64, Option<u32>)>,
 }
 
 impl Default for Engine {
@@ -197,6 +207,8 @@ impl Engine {
             world: occlusion::World::default(),
             auto_muffle: BTreeMap::new(),
             script_muffle: BTreeMap::new(),
+            rooms_fx: BTreeMap::new(),
+            listener_room: None,
         }
     }
 
@@ -262,6 +274,7 @@ impl Engine {
             phone: fx::Phone::default(),
             occluder: occlusion::Occluder::default(),
             occlusion: None,
+            room: None,
         });
         s.gain = gain;
         s.jitter.push(seq, (data, target));
@@ -282,6 +295,14 @@ impl Engine {
         let radio_k = self.radio_volume as f32 / 100.0;
         let world = &self.world;
         let listener = self.listener;
+        let lroom = listener.and_then(|l| room_cached(world, &mut self.listener_room, l.pos));
+        if !fx.reverb {
+            self.rooms_fx.clear();
+        }
+        for r in self.rooms_fx.values_mut() {
+            r.input.fill(0.0);
+            r.sent = false;
+        }
         for (id, s) in &mut self.speakers {
             let volume = self.volumes.get(id).copied().unwrap_or(100) as f32 / 100.0;
             let (ok, target) = match s.jitter.pull() {
@@ -321,6 +342,11 @@ impl Engine {
                 }
                 VoiceTarget::Radio | VoiceTarget::Call => fx::center(&self.frame, k * radio_k, &mut mix),
                 VoiceTarget::Proximity => {
+                    // Réverbération : la voix fait sonner la pièce de l'orateur…
+                    let sroom = self.positions.get(id).and_then(|p| room_cached(world, &mut s.room, *p));
+                    if let (true, Some(r)) = (fx.reverb, sroom) {
+                        send(&mut self.rooms_fx, world, r, &self.frame, k);
+                    }
                     if fx.occlusion {
                         let mut m = match (&listener, self.positions.get(id)) {
                             (Some(l), Some(pos)) => occlusion_cached(world, &mut s.occlusion, l.pos, *pos).0,
@@ -334,6 +360,12 @@ impl Engine {
                         }
                         s.occluder.process(&mut self.frame, m);
                     }
+                    // … et celle de l'auditeur, telle qu'elle y arrive (étouffée).
+                    if let (true, Some(r)) = (fx.reverb, lroom) {
+                        if sroom != Some(r) {
+                            send(&mut self.rooms_fx, world, r, &self.frame, k);
+                        }
+                    }
                     match (fx.spatial, &listener, self.positions.get(id)) {
                     (true, Some(l), Some(pos)) => {
                         let (pan, front) = fx::direction(l, *pos);
@@ -344,6 +376,29 @@ impl Engine {
                 }
             }
         }
+        // Traînes des pièces : pleines dans la mienne, étouffées par les murs
+        // ailleurs. Une pièce oubliée quand sa traîne est éteinte.
+        let mut wet = vec![0.0f32; FRAME * 2];
+        let mut side = vec![0.0f32; FRAME];
+        for (rid, r) in &mut self.rooms_fx {
+            wet.fill(0.0);
+            r.reverb.process(&r.input, &mut wet);
+            r.idle = if r.sent { 0 } else { r.idle + 1 };
+            let muffle = match (world.room(*rid), &listener) {
+                (Some(room), Some(l)) if Some(*rid) != lroom && fx.occlusion => world.between(l.pos, room.area.center).0,
+                _ => Muffle::CLEAR,
+            };
+            for (ch, occl) in r.occluders.iter_mut().enumerate() {
+                for (i, v) in side.iter_mut().enumerate() {
+                    *v = wet[2 * i + ch];
+                }
+                occl.process(&mut side, muffle);
+                for (i, v) in side.iter().enumerate() {
+                    mix[2 * i + ch] += v;
+                }
+            }
+        }
+        self.rooms_fx.retain(|rid, r| world.room(*rid).is_some() && (r.idle < 50 || !r.reverb.is_silent()));
         for m in &mut mix {
             *m = soft_clip(*m);
         }
@@ -389,6 +444,16 @@ impl Engine {
         o.sort();
         o.dedup();
         o
+    }
+
+    /// Pièce où se trouve le joueur local (réverbération).
+    pub fn listener_room(&self) -> Option<u32> {
+        self.listener.and_then(|l| self.world.room_at(l.pos))
+    }
+
+    /// Réverbérations en cours (pièces qui sonnent).
+    pub fn active_rooms(&self) -> usize {
+        self.rooms_fx.len()
     }
 
     /// Ce que subit la voix d'un joueur en ce moment : murs (et parois
@@ -478,6 +543,57 @@ impl Engine {
         }
         st
     }
+}
+
+/// Réverbérations en cours au plus : au-delà, les pièces de plus sont
+/// ignorées (coût borné).
+pub const MAX_ACTIVE_ROOMS: usize = 4;
+
+struct RoomFx {
+    reverb: reverb::Reverb,
+    input: Vec<f32>,
+    sent: bool,
+    /// Trames sans voix envoyée.
+    idle: u32,
+    occluders: [occlusion::Occluder; 2],
+}
+
+/// Envoie une voix dans la réverbération d'une pièce.
+fn send(rooms: &mut BTreeMap<u32, RoomFx>, world: &occlusion::World, room: u32, frame: &[f32], k: f32) {
+    if !rooms.contains_key(&room) {
+        let Some(r) = world.room(room) else { return };
+        if rooms.len() >= MAX_ACTIVE_ROOMS {
+            return;
+        }
+        rooms.insert(
+            room,
+            RoomFx {
+                reverb: reverb::Reverb::new(&r.acoustics),
+                input: vec![0.0; FRAME],
+                sent: false,
+                idle: 0,
+                occluders: Default::default(),
+            },
+        );
+    }
+    let r = rooms.get_mut(&room).expect("présent");
+    for (i, x) in r.input.iter_mut().zip(frame) {
+        *i += x * k;
+    }
+    r.sent = true;
+}
+
+/// Pièce d'un point, recalculée s'il a bougé de plus de 10 cm ou si le
+/// monde a changé.
+fn room_cached(world: &occlusion::World, cache: &mut Option<([f32; 3], u64, Option<u32>)>, p: [f32; 3]) -> Option<u32> {
+    if let Some((cp, g, r)) = *cache {
+        if g == world.generation && (0..3).map(|i| (cp[i] - p[i]).powi(2)).sum::<f32>() < 0.01 {
+            return r;
+        }
+    }
+    let r = world.room_at(p);
+    *cache = Some((p, world.generation, r));
+    r
 }
 
 /// Occlusion entre l'auditeur et un orateur, recalculée seulement si l'un
@@ -802,6 +918,52 @@ mod tests {
         assert!(db(removed, free).abs() < 0.5);
         let scripted = hear(&|e: &mut Engine| e.set_script_muffle("s", 5, Some(Material::Vehicle.muffle())));
         assert!(db(scripted, free) < -5.0, "habitacle : {:.1} dB", db(scripted, free));
+    }
+
+    /// Réverbération : une phrase dans un garage laisse une traîne après la
+    /// dernière syllabe ; dehors, non. Depuis l'extérieur du garage (murs de
+    /// béton), la traîne arrive étouffée. Effet coupé : pas de traîne.
+    #[test]
+    fn rooms_reverberate() {
+        let mut voice = Speech::new(8);
+        let mut packets: Vec<(u32, Vec<u8>)> = {
+            let mut a = Engine::new();
+            a.forced = true;
+            a.capture_clean(&voice.take(FRAME * 50))
+        };
+        packets.truncate(50);
+        let garage = [15.0f32, 0.0, 1.0];
+        let tail = |listener: [f32; 3], speaker: [f32; 3], setup: &dyn Fn(&mut Engine)| {
+            let mut b = Engine::new();
+            b.listener = Some(Listener { pos: listener, heading: 0.0 });
+            b.set_position(5, speaker);
+            b.world.add_room("r", Room::new(garage, [8.0, 8.0, 4.0], 0.0, Acoustics::preset("garage").unwrap()).unwrap()).unwrap();
+            b.world.add("r", Wall::new(garage, [8.0, 8.0, 4.0], 0.0, Material::Concrete).unwrap()).unwrap();
+            setup(&mut b);
+            let mut frames = Vec::new();
+            for i in 0..110 {
+                if let Some((seq, p)) = packets.get(i) {
+                    b.receive(5, *seq, VoiceTarget::Proximity, 255, p.clone());
+                }
+                frames.push(b.render());
+            }
+            // Voix : trames 10 à 50 ; traîne : 20 à 50 trames après la fin
+            // (le tampon de gigue et le masquage sont passés).
+            (vad::rms(&frames[10..50].concat()), vad::rms(&frames[75..105].concat()), b.active_rooms())
+        };
+        let none = |_: &mut Engine| {};
+        let (out_voice, out_tail, _) = tail([0.0, 0.0, 0.0], [3.0, 0.0, 0.0], &none);
+        let (in_voice, in_tail, active) = tail([13.0, 0.0, 0.0], [17.0, 0.0, 0.0], &none);
+        let (_, through_tail, _) = tail([7.0, 0.0, 0.0], [12.0, 0.0, 0.0], &none);
+        let (_, off_tail, _) = tail([13.0, 0.0, 0.0], [17.0, 0.0, 0.0], &|e: &mut Engine| e.effects.reverb = false);
+        let db = |x: f32, r: f32| 20.0 * (x.max(1e-7) / r).log10();
+        assert!(out_tail < 1e-4, "dehors : traîne {out_tail}");
+        assert!(off_tail < 1e-4, "effet coupé : traîne {off_tail}");
+        assert!(db(in_tail, in_voice) > -40.0, "garage : traîne à {:.1} dB de la voix", db(in_tail, in_voice));
+        assert!(db(through_tail, in_tail) < -15.0, "derrière le mur : {:.1} dB", db(through_tail, in_tail));
+        assert!(through_tail > 1e-6, "derrière le mur : traîne entendue quand même");
+        assert_eq!(active, 1);
+        assert!((db(in_voice, out_voice)).abs() < 6.0);
     }
 
     /// Alice joue Bob sur ses haut-parleurs, sans casque : son micro le

@@ -1600,6 +1600,54 @@ pub mod voice {
         /// Murs et volumes connus du client (toutes resources).
         #[serde(default)]
         pub walls: usize,
+        /// Réverbération des pièces (réglage du joueur).
+        #[serde(default)]
+        pub reverb: bool,
+        /// Pièces connues du client (toutes resources).
+        #[serde(default)]
+        pub rooms: usize,
+    }
+
+    /// Client : une pièce qui résonne (zone de réverbération). Elle ne
+    /// bloque pas le son : pour une pièce fermée, ajoutez aussi un mur de
+    /// même forme ([`add_wall`]).
+    #[derive(Serialize, Debug, Clone)]
+    pub struct VoiceRoom {
+        pub center: Vec3,
+        pub size: Vec3,
+        pub heading: f32,
+        /// `piece`, `salle_de_bain`, `couloir`, `garage`, `entrepot`,
+        /// `tunnel`, `eglise`, ou `{ "rt60": 1.2, "wet": -10, "damping":
+        /// 5000, "predelay": 10, "size": 1 }`.
+        pub acoustics: Value,
+    }
+
+    /// Pièce où se trouve le joueur local.
+    #[derive(Deserialize, Debug, Clone)]
+    pub struct CurrentRoom {
+        pub id: u32,
+        pub name: String,
+        pub rt60: f32,
+    }
+
+    /// Client : ajoute une pièce (retirée avec la resource). Renvoie son numéro.
+    pub fn add_room(room: &VoiceRoom) -> Result<u32, String> {
+        call("AddVoiceRoom", json!(room))
+    }
+
+    /// Client : retire une pièce de cette resource.
+    pub fn remove_room(id: u32) -> bool {
+        call("RemoveVoiceRoom", json!({ "id": id })).unwrap_or(false)
+    }
+
+    /// Client : pièce où se trouve le joueur local (None : dehors).
+    pub fn current_room() -> Option<CurrentRoom> {
+        call::<Option<CurrentRoom>>("GetVoiceRoom", Value::Null).ok().flatten()
+    }
+
+    /// Client : réverbération des pièces (réglage du joueur, activée par défaut).
+    pub fn set_reverb_enabled(on: bool) {
+        report(call::<Value>("SetVoiceEffects", json!({ "reverb": on })));
     }
 
     /// Client : une boîte qui étouffe la voix. Mur fin, ou volume fermé
@@ -1639,7 +1687,7 @@ pub mod voice {
         call("RemoveVoiceWall", json!({ "id": id })).unwrap_or(false)
     }
 
-    /// Client : retire tous les murs de cette resource ; renvoie leur nombre.
+    /// Client : retire tous les murs et pièces de cette resource ; renvoie leur nombre.
     pub fn clear_walls() -> usize {
         call("ClearVoiceWalls", Value::Null).unwrap_or(0)
     }

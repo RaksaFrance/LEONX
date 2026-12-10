@@ -954,7 +954,7 @@ impl Game {
         let msg = match text {
             "!quit" => return false,
             "!help" => {
-                println!("texte → chat | /cmd → commande | !event nom {{json}} → événement serveur | !scripts | !assets | !ping | !entities | !armes | !arme <nom> | !tirer … | !rafale … | !recharger | !foncer <m/s> | !stop | !cercle | !ui | !clic <bouton> | !saisir <champ> <texte> | !echap | !parler <s> [radio|appel] [Hz|voix] | !parler-wav <f> | !micro-simule <s> [voix|rien] [bruit] [écho] | !traitement [on|off] | !echo on|off | !bruit <niveau> | !gain on|off | !enregistrer <f> <s> | !micro on|off|liste|ptt|vad | !ptt [canal] | !perte <%> | !volume <id> <%> | !placer <x> <y> [cap] | !effets 3d|radio|murs on|off | !mur <x1> <y1> <x2> <y2> [matière] | !murs [effacer] | !volradio <%> | !portee <n> | !voix | !id | !quit");
+                println!("texte → chat | /cmd → commande | !event nom {{json}} → événement serveur | !scripts | !assets | !ping | !entities | !armes | !arme <nom> | !tirer … | !rafale … | !recharger | !foncer <m/s> | !stop | !cercle | !ui | !clic <bouton> | !saisir <champ> <texte> | !echap | !parler <s> [radio|appel] [Hz|voix] | !parler-wav <f> | !micro-simule <s> [voix|rien] [bruit] [écho] | !traitement [on|off] | !echo on|off | !bruit <niveau> | !gain on|off | !enregistrer <f> <s> | !micro on|off|liste|ptt|vad | !ptt [canal] | !perte <%> | !volume <id> <%> | !placer <x> <y> [cap] | !effets 3d|radio|murs|reverb on|off | !mur <x1> <y1> <x2> <y2> [matière] | !piece <x1> <y1> <x2> <y2> <acoustique> | !murs [effacer] | !volradio <%> | !portee <n> | !voix | !id | !quit");
                 return true;
             }
             // Outil de test : envoie une fausse position, comme un tricheur. Le
@@ -1235,6 +1235,28 @@ impl Game {
                 }
                 return true;
             }
+            // Outil de test : pièce rectangulaire de (x1, y1) à (x2, y2), 4 m de
+            // haut sous les pieds du joueur local, avec une acoustique.
+            _ if text.starts_with("!piece ") => {
+                let p: Vec<&str> = text.split_whitespace().skip(1).collect();
+                let n: Vec<f32> = p.iter().take(4).filter_map(|a| a.parse().ok()).collect();
+                let acoustics = p.get(4).and_then(|a| leonx_voice::Acoustics::preset(a));
+                let (4, Some(acoustics)) = (n.len(), acoustics) else {
+                    println!("usage : !piece <x1> <y1> <x2> <y2> <piece|salle_de_bain|couloir|garage|entrepot|tunnel|eglise>");
+                    return true;
+                };
+                let s = self.state.lock().unwrap();
+                let center = [(n[0] + n[2]) / 2.0, (n[1] + n[3]) / 2.0, s.pos.z + 0.5];
+                let size = [(n[2] - n[0]).abs(), (n[3] - n[1]).abs(), 4.0];
+                let name = acoustics.name.clone();
+                let r = leonx_voice::Room::new(center, size, 0.0, acoustics)
+                    .and_then(|room| s.audio.lock().unwrap().engine.world.add_room(CONSOLE, room));
+                match r {
+                    Ok(id) => println!("[voix] pièce #{id} ({name}) de ({}, {}) à ({}, {})", n[0], n[1], n[2], n[3]),
+                    Err(e) => println!("[voix] {e}"),
+                }
+                return true;
+            }
             _ if text == "!murs" || text == "!murs effacer" => {
                 let s = self.state.lock().unwrap();
                 let mut io = s.audio.lock().unwrap();
@@ -1244,6 +1266,14 @@ impl Game {
                     return true;
                 }
                 println!("[voix] {} mur(s) ou volume(s) :", io.engine.world.len());
+                println!("[voix] {} pièce(s) :", io.engine.world.room_count());
+                for (id, owner, r) in io.engine.world.rooms().take(30) {
+                    let w = &r.area;
+                    println!(
+                        "  #{id} ({owner}) centre ({:.1}, {:.1}, {:.1}), taille {:.1} × {:.1} × {:.1}, cap {:.0}, {} (RT60 {:.1} s)",
+                        w.center[0], w.center[1], w.center[2], w.half[0] * 2.0, w.half[1] * 2.0, w.half[2] * 2.0, w.heading, r.acoustics.name, r.acoustics.rt60
+                    );
+                }
                 for (id, owner, w) in io.engine.world.walls().take(30) {
                     println!(
                         "  #{id} ({owner}) centre ({:.1}, {:.1}, {:.1}), taille {:.1} × {:.1} × {:.1}, cap {:.0}, {}",
@@ -1260,16 +1290,18 @@ impl Game {
                     ["3d", v] if v == "on" || v == "off" => io.engine.effects.spatial = v == "on",
                     ["radio", v] if v == "on" || v == "off" => io.engine.effects.radio = v == "on",
                     ["murs", v] if v == "on" || v == "off" => io.engine.effects.occlusion = v == "on",
+                    ["reverb", v] if v == "on" || v == "off" => io.engine.effects.reverb = v == "on",
                     _ => {
-                        println!("usage : !effets 3d|radio|murs on|off");
+                        println!("usage : !effets 3d|radio|murs|reverb on|off");
                         return true;
                     }
                 }
                 println!(
-                    "[voix] voix 3D : {}, effets radio et téléphone : {}, murs : {}",
+                    "[voix] voix 3D : {}, effets radio et téléphone : {}, murs : {}, réverbération : {}",
                     on_off(io.engine.effects.spatial),
                     on_off(io.engine.effects.radio),
-                    on_off(io.engine.effects.occlusion)
+                    on_off(io.engine.effects.occlusion),
+                    on_off(io.engine.effects.reverb)
                 );
                 return true;
             }
@@ -1369,6 +1401,14 @@ impl Game {
                     println!("  haut-parleur : {} ms en attente, {underruns} trous, {errors} erreurs", d.queued_ms());
                 }
                 println!("  murs : {} ({})", io.engine.world.len(), on_off(io.engine.effects.occlusion));
+                let room = io.engine.listener_room().and_then(|id| io.engine.world.room(id)).map(|r| r.acoustics.name.clone());
+                println!(
+                    "  réverbération : {} ; pièces : {}, je suis {}, {} pièce(s) qui sonnent",
+                    on_off(io.engine.effects.reverb),
+                    io.engine.world.room_count(),
+                    room.map_or("dehors".to_string(), |n| format!("dans : {n}")),
+                    io.engine.active_rooms()
+                );
                 for (id, t) in &s.talking {
                     let occl = match io.engine.occlusion(*id) {
                         Some((m, n)) if !m.is_clear() => format!(", étouffé : {:.0} dB, aigus coupés à {:.0} Hz, {n} paroi(s)", m.db, m.cutoff),
