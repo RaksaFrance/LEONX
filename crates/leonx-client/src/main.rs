@@ -15,7 +15,7 @@ mod resources;
 
 use anyhow::{bail, Context};
 use clap::Parser;
-use leonx_protocol::{read_msg, write_msg, ClientMsg, ServerMsg, Vec3, PROTOCOL_VERSION};
+use leonx_protocol::{read_msg, write_msg, ClientMsg, ServerMsg, Vec3, MAX_FRAME_LEN, PROTOCOL_VERSION};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::tcp::OwnedReadHalf;
@@ -48,7 +48,7 @@ pub async fn connect(server: &str, name: &str) -> anyhow::Result<Session> {
     stream.set_nodelay(true)?;
     let (mut reader, mut writer) = stream.into_split();
     write_msg(&mut writer, &ClientMsg::Hello { protocol: PROTOCOL_VERSION, name: name.to_string() }).await?;
-    let (player_id, server_name) = match read_msg::<ServerMsg, _>(&mut reader).await?.context("connexion fermée")? {
+    let (player_id, server_name) = match read_msg::<ServerMsg, _>(&mut reader, MAX_FRAME_LEN).await?.context("connexion fermée")? {
         ServerMsg::Welcome { player_id, server_name, .. } => (player_id, server_name),
         ServerMsg::Rejected { reason } => bail!("refusé : {reason}"),
         other => bail!("réponse inattendue : {other:?}"),
@@ -115,7 +115,7 @@ async fn run_bots(args: &Args) -> anyhow::Result<()> {
             };
             let center = Arc::new(Mutex::new(Vec3::new((i % 10) as f32 * 30.0, (i / 10) as f32 * 30.0, 0.0)));
             spawn_walker(out, center.clone(), i as f32);
-            while let Ok(Some(msg)) = read_msg::<ServerMsg, _>(&mut reader).await {
+            while let Ok(Some(msg)) = read_msg::<ServerMsg, _>(&mut reader, MAX_FRAME_LEN).await {
                 match msg {
                     ServerMsg::Teleport { pos } => *center.lock().unwrap() = pos,
                     ServerMsg::Kicked { .. } => break,

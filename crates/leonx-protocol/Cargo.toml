@@ -7,8 +7,9 @@ license.workspace = true
 
 [dependencies]
 serde.workspace = true
-serde_json.workspace = true
+postcard = { version = "1", features = ["use-std"] }
 tokio = { workspace = true, features = ["io-util"] }
 
 [dev-dependencies]
+serde_json.workspace = true
 tokio.workspace = true

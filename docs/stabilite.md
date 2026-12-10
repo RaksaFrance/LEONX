@@ -1,0 +1,55 @@
+# Stabilité : les crashs de FiveM et comment LEONX les évite
+
+Ce document recense les causes de crash et de gel les plus courantes sur FiveM, et la
+protection correspondante dans LEONX. Les causes viennent de la documentation de Cfx.re,
+de leur forum et de guides d'hébergeurs (sources en fin de page). Les protections notées
+**fait** sont dans le code et testées ; les autres sont prévues avec la fonctionnalité concernée.
+
+## Côté serveur
+
+| Cause sur FiveM | Effet | Protection LEONX | État |
+|---|---|---|---|
+| Script avec une boucle lourde ou infinie | « server thread hitch warning », serveur figé | Délai maximal par appel (watchdog par interruption d'époque wasmtime, `script_timeout_ms`) : le script est coupé et mis en défaut, le serveur continue | fait |
+| Script lent mais pas infini | Hitch, tous les joueurs saccadent | Mesure du temps de chaque appel de script, alerte au-delà d'un seuil et rapport `perf` par resource (équivalent du profiler) | fait |
+| Script qui fuit la mémoire | RAM qui grimpe pendant des heures puis crash ou OOM | Plafond de mémoire par resource : au-delà, l'allocation échoue et la resource est mise en défaut, sans toucher aux autres | fait |
+| Erreur dans un script | Resource cassée, parfois effets en cascade | Chaque resource est isolée (WASM) ; une erreur la met en défaut, `restart` la relance | fait |
+| Requête de base de données synchrone et lente | Hitch | Requêtes SQLite locales avec un délai maximal : une requête trop longue est interrompue au lieu de geler le tick | fait |
+| Événements qui se renvoient à l'infini | Gel | Limite de cascade (1024 événements par déclenchement) | fait |
+| Client qui inonde le serveur d'événements (`TriggerServerEvent` dans une boucle) | « network event overflow », gel ou crash du serveur | Limiteur de débit par joueur (messages par seconde) : au-delà, les messages sont ignorés, puis le joueur est expulsé | fait |
+| Données énormes envoyées par un client | Mémoire, gel | Taille maximale par message (trame et payload d'événement) | fait |
+| Données énormes ou trop fréquentes envoyées aux clients | Saturation, joueurs en timeout | File d'envoi bornée par joueur : un joueur qui ne suit pas est déconnecté proprement au lieu de faire gonfler la mémoire du serveur | fait |
+| Événement réseau appelable par n'importe qui (failles d'argent, etc.) | Triche, états incohérents | Seuls les événements déclarés avec `on_net` sont acceptés depuis le réseau | fait |
+| Données de position falsifiées (NaN, téléportation) | Calculs faussés, crash de scripts | Rejet des valeurs non finies, vitesse maximale vérifiée par le serveur | fait |
+| Connexions en masse / handshake jamais terminé | Épuisement des slots et des sockets | Délai de handshake, limite de connexions par IP | fait |
+| Panique du code Rust du serveur (bug) | Crash complet | Les natives ne paniquent pas sur une entrée de script (arguments validés) ; le verrou de l'état ne peut pas être « empoisonné » | fait |
+| Spam d'entités (objets, véhicules) par des tricheurs | Limites d'entités atteintes, crash | Quotas d'entités par joueur, création validée par le serveur | avec les entités |
+| Modèles invalides ou modifiés (ex. un véhicule déguisé en hélicoptère) | Crash des autres joueurs | Liste blanche des modèles côté serveur, vérification du type | avec les entités |
+
+## Côté client
+
+| Cause sur FiveM | Effet | Protection LEONX | État |
+|---|---|---|---|
+| Script client qui boucle | Jeu figé | Même watchdog que le serveur (200 ms par appel) | fait |
+| Script client qui fuit la mémoire | Crash après un long moment de jeu | Plafond de mémoire par script client | fait |
+| Script client malveillant | Vol de données, actions sur le PC | Isolation WASM : aucun accès aux fichiers ni au réseau, seulement les natives client | fait |
+| Cache corrompu (« vide ton cache ») | Crash au chargement | Cache adressé par empreinte SHA-256, vérifiée à chaque lecture : un fichier abîmé est retéléchargé | fait |
+| Téléchargement gelant le jeu | Saccade ou gel au chargement | Téléchargement et compilation dans un thread à part, la boucle de jeu continue | fait |
+| Version client/serveur différente | Comportements imprévisibles | Version du protocole vérifiée à la connexion | fait |
+| Assets streamés trop nombreux ou trop gros (« Pool Full », textures énormes) | Crash du jeu | Limites de taille et de nombre d'assets vérifiées par le serveur avant publication | avec le streaming |
+| Interface web (NUI/CEF) qui fuit | Crash « out of memory » | Plafond mémoire et limite de messages par seconde pour l'interface | avec l'interface |
+
+## Sources
+
+- [Résoudre les « server thread hitch warning » (Freak Hosting)](https://help.freakhosting.com/games/fivem/fixing-server-thread-hitch-warnings-in-fivem)
+- [FiveM thread hitch warning fix (FiveMX)](https://fivemx.com/blog/fivem-thread-hitch-warning-fix)
+- [Utiliser le profiler (documentation FiveM)](https://docs.fivem.net/docs/scripting-manual/debugging/using-profiler/)
+- [Reliable network event overflow (forum Cfx.re)](https://forum.cfx.re/t/reliable-network-event-overflow/4912901)
+- [Triggering client events with large arguments (forum Cfx.re)](https://forum.cfx.re/t/triggering-client-events-with-large-arguments/5269960)
+- [Triggering events, événements latents (documentation FiveM)](https://docs.fivem.net/docs/scripting-manual/working-with-events/triggering-events/)
+- [Rate limit on unreliable network event can be used to crash FXServer (forum Cfx.re)](https://forum.cfx.re/t/rate-limit-on-unreliable-network-event-can-be-used-to-crash-fxserver/1954636)
+- [Secure your events (documentation FiveM)](https://docs.fivem.net/docs/developers/server-security/)
+- [Server crash exploit protection (Space-Node)](https://space-node.net/blog/fivem-server-crash-exploit-protection-2026)
+- [Pool Full, Size == 400 (forum Cfx.re)](https://forum.cfx.re/t/pool-full-size-400/753637)
+- [Streaming textures with AddReplaceTexture will crash a lot of players (forum Cfx.re)](https://forum.cfx.re/t/streaming-textures-with-addreplacetexture-will-crash-a-lot-of-players/4110044)
+- [Memory leaks and high RAM usage (Space-Node)](https://space-node.net/blog/fivem-memory-leak-diagnosis-fix-2026)
+- [Server memory leak (forum Cfx.re)](https://forum.cfx.re/t/server-memory-leak/666012)

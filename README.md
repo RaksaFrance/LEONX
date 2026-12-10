@@ -24,6 +24,12 @@ serveur, launcher, client et scripts.
 - **Scripts client** téléchargés depuis le serveur, vérifiés (SHA-256), mis en cache, isolés
   et rechargés à chaud chez les joueurs connectés.
 - **Client de test** : mode interactif (chat, commandes, événements, scripts client) et bots de charge.
+- **Framework de jeu `leonx-core`** (équivalent Rust de QBCore / ESX) : personnages persistants,
+  argent liquide et banque, métiers avec grades et salaires, inventaire au poids, exports pour
+  les autres resources. `leonx-shop` montre une resource qui s'appuie dessus.
+- **Base de données** SQLite intégrée (`db::execute`, `db::query`), avec délai maximal par requête.
+- **Stabilité** : les causes de crash connues de FiveM sont traitées une par une, voir
+  [docs/stabilite.md](docs/stabilite.md). Commande console `perf` pour le profilage.
 
 ## Démarrage rapide
 
@@ -123,6 +129,58 @@ Les joueurs connectés reçoivent le nouveau script client sans se reconnecter.
 
 Voir [resources/basic-commands](resources/basic-commands/src) pour un exemple complet.
 
+### Dépendances, exports et base de données
+
+Une resource déclare ses dépendances dans son `Cargo.toml`. Le serveur les démarre
+d'abord, refuse les cycles, et redémarre les resources dépendantes quand on
+redémarre une dépendance :
+
+```toml
+[package.metadata.leonx]
+dependencies = ["leonx-core"]
+```
+
+Les **exports** remplacent `exports['qb-core']:GetCoreObject()` / `ESX.GetPlayerFromId` :
+
+```rust
+// dans leonx-core
+export("AddMoney", add_money);   // fn add_money(a: MoneyArgs) -> Result<i64, String>
+
+// dans une autre resource : renvoie le nouveau solde
+let solde: i64 = exports::call(
+    "leonx-core",
+    "AddMoney",
+    json!({ "id": id, "account": "cash", "amount": 100, "reason": "vente" }),
+)?;
+```
+
+Base de données (SQLite, fichier `leonx.db`) : une seule instruction par appel,
+paramètres liés, `ATTACH` / `PRAGMA` / `VACUUM` interdits, délai maximal
+`db_timeout_ms`, alerte au-delà de 20 ms.
+
+```rust
+db::execute("UPDATE comptes SET solde = solde + ?1 WHERE nom = ?2", (100, "Alice"))?;
+let lignes: Vec<Compte> = db::query("SELECT nom, solde FROM comptes", ())?;
+```
+
+### leonx-core : le framework de jeu
+
+Les scripts QBCore et ESX sont écrits en Lua et ne peuvent pas tourner tels quels
+dans LEONX. `leonx-core` en reprend les concepts en Rust :
+
+| QBCore / ESX | leonx-core |
+|---|---|
+| `Player.Functions.AddMoney('cash', 100)` / `xPlayer.addMoney(100)` | export `AddMoney` |
+| `Player.Functions.SetJob('police', 2)` / `xPlayer.setJob` | export `SetJob` |
+| `Player.Functions.AddItem('bread', 1)` / `xPlayer.addInventoryItem` | export `AddItem`, `RemoveItem`, `HasItem` |
+| `QBCore.Functions.GetPlayer(src)` / `ESX.GetPlayerFromId` | export `GetPlayerData` |
+| `QBCore:Client:OnPlayerLoaded` / `esx:playerLoaded` | événement client `leonx:playerLoaded` |
+| `QBCore:Player:SetPlayerData` / `esx:setAccountMoney` | événement `leonx:playerUpdated` |
+
+Commandes joueur : `/argent`, `/inventaire`, `/job`, `/payer <id> <montant>`, `/hud`.
+Commandes console : `donnerargent`, `setjob`, `donneritem`. Les métiers et objets se
+définissent dans [resources/leonx-core/src/shared.rs](resources/leonx-core/src/shared.rs).
+
 ### Scripts client
 
 À la connexion, le serveur envoie la liste des scripts client avec leur empreinte
@@ -148,8 +206,8 @@ GTA VI les branchera sur le vrai personnage.
 
 ```
 crates/
-  leonx-protocol      messages réseau partagés (trames longueur + JSON)
-  leonx-script-host   moteur de scripts : wasmtime, ABI, watchdog, événements
+  leonx-protocol      messages réseau partagés (trames longueur + postcard binaire)
+  leonx-script-host   moteur de scripts : wasmtime, ABI, watchdog, mémoire, exports
   leonx-sdk           bibliothèque des scripts (on, emit, command, Player, server…)
   leonx-server        serveur dédié : boucle de jeu, natives, réseau, HTTP, console
   leonx-client        client de test : scripts client, mode interactif et bots
@@ -157,7 +215,24 @@ crates/
   xtask               cargo xtask build-resources
 resources/
   basic-commands      resource d'exemple
+  leonx-core          framework de jeu (argent, métiers, inventaire)
+  leonx-shop          exemple de resource dépendant de leonx-core
+docs/
+  stabilite.md        causes de crash FiveM et protections LEONX
 ```
+
+## Configuration (`server.toml`)
+
+| Clé | Défaut | Rôle |
+|---|---|---|
+| `script_timeout_ms` | 500 | durée max d'un appel de script avant arrêt |
+| `script_memory_mb` | 64 | mémoire max par resource |
+| `slow_call_ms` | 10 | alerte au-delà de cette durée |
+| `database`, `db_timeout_ms` | `leonx.db`, 250 | fichier SQLite et délai max d'une requête |
+| `max_speed` | 150 | vitesse max en m/s (anti-téléportation) |
+| `max_connections_per_ip` | 8 | connexions simultanées par IP (sauf locale) |
+| `send_queue` | 512 | messages en attente par joueur avant déconnexion |
+| `[rate_limit]` | voir fichier | débit des messages, événements et chat ; taille max d'un événement |
 
 Le moteur de scripts est générique : le serveur lui fournit ses *natives*
 (`GetPlayers`, `SetPlayerPosition`, `TriggerClientEvent`…) via le trait `Natives`.
@@ -166,10 +241,14 @@ Le futur client dans le jeu réutilisera le même moteur avec les natives de GTA
 ## Feuille de route
 
 - [x] Scripts côté client (téléchargés depuis le serveur, même moteur WASM)
-- [ ] Transport UDP et format binaire
+- [x] Format binaire (postcard), culling par grille spatiale
+- [x] Base de données pour les scripts
+- [x] Framework de jeu (`leonx-core`), dépendances et exports entre resources
+- [x] Protections contre les causes de crash connues de FiveM
+- [ ] Transport UDP
+- [ ] Authentification des joueurs (aujourd'hui : identifiés par leur pseudo)
+- [ ] ACL et permissions (aujourd'hui : commandes admin réservées à la console)
 - [ ] Entités et véhicules, propriété réseau, state bags
-- [ ] Validation côté serveur (anti-triche), ACL et permissions
-- [ ] Base de données pour les scripts
 - [ ] Client dans le jeu, quand une version PC de GTA VI existera
 
 ## Licence

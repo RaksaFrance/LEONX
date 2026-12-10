@@ -29,8 +29,8 @@ pub use serde_json::{self, json, Value};
 pub mod prelude {
     pub use crate::events::*;
     pub use crate::{
-        call, cancel_event, client, command, convar, debug, emit, error, every, info, on, on_net, resource_name,
-        server, warn, CommandCtx, Player, Vec3,
+        call, cancel_event, client, command, convar, db, debug, emit, error, every, export, exports, info, on, on_net,
+        resource_name, server, warn, CommandCtx, Player, Vec3,
     };
     pub use serde::{Deserialize, Serialize};
     pub use serde_json::{json, Value};
@@ -47,6 +47,15 @@ mod ffi {
         pub fn log(level: u32, ptr: *const u8, len: usize);
         pub fn subscribe(ptr: *const u8, len: usize);
         pub fn register_command(ptr: *const u8, len: usize);
+        pub fn register_export(ptr: *const u8, len: usize);
+        pub fn call_export(
+            res_ptr: *const u8,
+            res_len: usize,
+            name_ptr: *const u8,
+            name_len: usize,
+            args_ptr: *const u8,
+            args_len: usize,
+        ) -> u64;
         pub fn emit(name_ptr: *const u8, name_len: usize, payload_ptr: *const u8, payload_len: usize);
         pub fn call(name_ptr: *const u8, name_len: usize, args_ptr: *const u8, args_len: usize) -> u64;
     }
@@ -62,6 +71,10 @@ mod ffi {
     }
     pub unsafe fn subscribe(_: *const u8, _: usize) {}
     pub unsafe fn register_command(_: *const u8, _: usize) {}
+    pub unsafe fn register_export(_: *const u8, _: usize) {}
+    pub unsafe fn call_export(_: *const u8, _: usize, _: *const u8, _: usize, _: *const u8, _: usize) -> u64 {
+        0
+    }
     pub unsafe fn emit(_: *const u8, _: usize, _: *const u8, _: usize) {}
     pub unsafe fn call(_: *const u8, _: usize, _: *const u8, _: usize) -> u64 {
         0
@@ -73,9 +86,11 @@ mod ffi {
 // ---------------------------------------------------------------------------
 
 type Handler = Box<dyn FnMut(Value)>;
+type ExportFn = Box<dyn FnMut(Value) -> Result<Value, String>>;
 
 thread_local! {
     static HANDLERS: RefCell<HashMap<String, Vec<Handler>>> = RefCell::new(HashMap::new());
+    static EXPORTS: RefCell<HashMap<String, ExportFn>> = RefCell::new(HashMap::new());
 }
 
 #[doc(hidden)]
@@ -117,6 +132,42 @@ pub mod __rt {
             slot.extend(added);
         });
     }
+
+    /// Exécute un export et renvoie `(ptr << 32) | len` de la réponse JSON,
+    /// que l'hôte libère avec [`free`].
+    ///
+    /// # Safety
+    /// Les deux tampons doivent venir de `alloc`.
+    pub unsafe fn call_export(name_ptr: u32, name_len: u32, args_ptr: u32, args_len: u32) -> u64 {
+        let name = String::from_utf8_lossy(&take(name_ptr, name_len)).into_owned();
+        let args: Value = serde_json::from_slice(&take(args_ptr, args_len)).unwrap_or(Value::Null);
+        let result = match EXPORTS.with(|e| e.borrow_mut().remove(&name)) {
+            Some(mut f) => {
+                let r = f(args);
+                EXPORTS.with(|e| {
+                    e.borrow_mut().entry(name).or_insert(f);
+                });
+                r
+            }
+            None => Err(format!("export `{name}` inconnu")),
+        };
+        let reply = match result {
+            Ok(v) => json!({ "ok": v }),
+            Err(e) => json!({ "err": e }),
+        };
+        let bytes = serde_json::to_vec(&reply).unwrap_or_else(|_| br#"{"err":"serialisation"}"#.to_vec());
+        // Boîte de taille exacte : `free` peut reconstruire le Vec (capacité = longueur).
+        let boxed = bytes.into_boxed_slice();
+        let len = boxed.len() as u64;
+        let ptr = Box::into_raw(boxed) as *mut u8 as usize as u64;
+        (ptr << 32) | len
+    }
+
+    /// # Safety
+    /// `ptr`/`len` doivent venir de [`call_export`].
+    pub unsafe fn free(ptr: u32, len: u32) {
+        drop(take(ptr, len));
+    }
 }
 
 /// Déclare la fonction de démarrage de la resource et les points d'entrée
@@ -138,7 +189,110 @@ macro_rules! resource {
         pub unsafe extern "C" fn leonx_dispatch(name_ptr: u32, name_len: u32, payload_ptr: u32, payload_len: u32) {
             $crate::__rt::dispatch(name_ptr, name_len, payload_ptr, payload_len)
         }
+
+        #[no_mangle]
+        pub unsafe extern "C" fn leonx_call_export(name_ptr: u32, name_len: u32, args_ptr: u32, args_len: u32) -> u64 {
+            $crate::__rt::call_export(name_ptr, name_len, args_ptr, args_len)
+        }
+
+        #[no_mangle]
+        pub unsafe extern "C" fn leonx_free(ptr: u32, len: u32) {
+            $crate::__rt::free(ptr, len)
+        }
     };
+}
+
+// --- Exports entre resources ---------------------------------------------------
+
+/// Déclare un export, appelable par les autres resources
+/// (`exports('Nom', fn)` sur FiveM).
+///
+/// ```ignore
+/// export("GetMoney", |id: u32| -> Result<i64, String> { Ok(cash_of(id)) });
+/// ```
+pub fn export<A, R>(name: &str, mut f: impl FnMut(A) -> Result<R, String> + 'static)
+where
+    A: DeserializeOwned + 'static,
+    R: Serialize + 'static,
+{
+    unsafe { ffi::register_export(name.as_ptr(), name.len()) };
+    let export_name = name.to_string();
+    EXPORTS.with(|e| {
+        e.borrow_mut().insert(
+            name.to_string(),
+            Box::new(move |v| {
+                let args = serde_json::from_value::<A>(v)
+                    .map_err(|err| format!("export `{export_name}` : arguments invalides ({err})"))?;
+                let out = f(args)?;
+                serde_json::to_value(out).map_err(|err| err.to_string())
+            }),
+        )
+    });
+}
+
+/// Appel des exports des autres resources.
+pub mod exports {
+    use super::*;
+
+    /// Appelle l'export `name` de la resource `resource`
+    /// (`exports['resource']:name(args)` sur FiveM).
+    ///
+    /// Erreur si la resource n'est pas démarrée, n'a pas cet export, plante,
+    /// ou si l'appel revient vers une resource déjà en cours d'exécution.
+    pub fn call<R: DeserializeOwned>(resource: &str, name: &str, args: impl Serialize) -> Result<R, String> {
+        let args = serde_json::to_vec(&args).map_err(|e| e.to_string())?;
+        let packed = unsafe {
+            ffi::call_export(
+                resource.as_ptr(),
+                resource.len(),
+                name.as_ptr(),
+                name.len(),
+                args.as_ptr(),
+                args.len(),
+            )
+        };
+        if packed == 0 {
+            return Err("exports indisponibles hors de l'hôte LEONX".into());
+        }
+        let bytes = unsafe { __rt::take((packed >> 32) as u32, packed as u32) };
+        match serde_json::from_slice::<NativeResult>(&bytes).map_err(|e| e.to_string())? {
+            NativeResult::Ok(v) => serde_json::from_value(v).map_err(|e| format!("{resource}.{name} : {e}")),
+            NativeResult::Err(e) => Err(format!("{resource}.{name} : {e}")),
+        }
+    }
+}
+
+// --- Base de données (serveur) -------------------------------------------------
+
+/// Base de données SQLite du serveur, partagée entre les resources.
+///
+/// Les requêtes ont une durée maximale : une requête trop longue est
+/// interrompue au lieu de geler le serveur. Utilisez toujours des paramètres
+/// (`?1`, `?2`…) plutôt que de concaténer des valeurs dans le SQL.
+pub mod db {
+    use super::*;
+
+    #[derive(Deserialize, Debug, Clone, Copy)]
+    pub struct ExecResult {
+        /// Lignes modifiées.
+        pub changes: u64,
+        pub last_insert_id: i64,
+    }
+
+    /// Exécute une requête sans résultat (`CREATE`, `INSERT`, `UPDATE`…).
+    pub fn execute(sql: &str, params: impl Serialize) -> Result<ExecResult, String> {
+        call("DbExecute", json!({ "sql": sql, "params": serde_json::to_value(params).unwrap_or(Value::Null) }))
+    }
+
+    /// Exécute une requête et décode chaque ligne (objet `{colonne: valeur}`).
+    pub fn query<T: DeserializeOwned>(sql: &str, params: impl Serialize) -> Result<Vec<T>, String> {
+        call("DbQuery", json!({ "sql": sql, "params": serde_json::to_value(params).unwrap_or(Value::Null) }))
+    }
+
+    /// Première ligne du résultat, s'il y en a une.
+    pub fn query_one<T: DeserializeOwned>(sql: &str, params: impl Serialize) -> Result<Option<T>, String> {
+        Ok(query::<T>(sql, params)?.into_iter().next())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -493,6 +647,9 @@ pub mod events {
         pub id: u32,
         pub name: String,
         pub reason: String,
+        /// Dernière position connue.
+        #[serde(default)]
+        pub pos: Option<Vec3>,
     }
 
     #[derive(Deserialize, Debug, Clone)]

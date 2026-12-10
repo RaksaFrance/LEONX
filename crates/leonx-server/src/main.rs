@@ -3,24 +3,35 @@
 //! `leonx-server [chemin/vers/server.toml]`
 
 mod config;
+mod db;
+mod grid;
 mod natives;
 mod net;
+mod ratelimit;
 mod world;
 
 use config::Config;
-use natives::ServerNatives;
-use net::GameEvent;
-use serde_json::json;
+use db::Database;
 use leonx_protocol::{ClientMsg, PlayerId, PlayerState, ServerMsg, PROTOCOL_VERSION};
 use leonx_script_host::{Manifest, ScriptHost};
+use natives::ServerNatives;
+use net::GameEvent;
+use parking_lot::{Mutex, MutexGuard};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use world::{ClientFile, Player, World};
 
 const MAX_NAME_LEN: usize = 32;
 const MAX_CHAT_LEN: usize = 256;
+/// Délai sans contrôle de vitesse après l'apparition.
+const SPAWN_GRACE: Duration = Duration::from_secs(5);
+/// Tolérance de déplacement (mètres) pour la gigue réseau.
+const MOVE_TOLERANCE: f32 = 5.0;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -35,12 +46,17 @@ async fn main() -> anyhow::Result<()> {
     let config_path = std::env::args().nth(1).map(PathBuf::from).unwrap_or_else(|| "server.toml".into());
     let config = Arc::new(Config::load(&config_path)?);
     let world = Arc::new(Mutex::new(World::new(config.clone())));
+    let db = Database::open(&config.database, Duration::from_millis(config.db_timeout_ms.max(1)))
+        .map_err(|e| anyhow::anyhow!("base de données {} : {e}", config.database.display()))?;
 
     let mut server = Server {
-        scripts: ScriptHost::new(config.script_fuel).map_err(|e| anyhow::anyhow!("{e:?}"))?,
+        scripts: ScriptHost::new(config.script_limits()).map_err(|e| anyhow::anyhow!("{e:?}"))?,
         world: world.clone(),
+        db: Arc::new(Mutex::new(db)),
         config: config.clone(),
+        manifests: HashMap::new(),
         tick: 0,
+        last_hitch_warning: None,
     };
     for name in &config.resources {
         server.start_resource(name);
@@ -49,7 +65,7 @@ async fn main() -> anyhow::Result<()> {
     let (events_tx, mut events) = mpsc::unbounded_channel();
     let game_addr = format!("{}:{}", config.bind, config.port);
     let listener = tokio::net::TcpListener::bind(&game_addr).await?;
-    tokio::spawn(net::accept_loop(listener, events_tx));
+    tokio::spawn(net::accept_loop(listener, events_tx, config.clone()));
 
     let http_addr = format!("{}:{}", config.bind, config.http_port());
     let http_listener = tokio::net::TcpListener::bind(&http_addr).await?;
@@ -63,22 +79,33 @@ async fn main() -> anyhow::Result<()> {
     let mut console_open = true;
 
     tracing::info!("« {} » prêt — jeu {game_addr}, HTTP http://{http_addr}/info.json", config.name);
-    tracing::info!("commandes console : help, status, say <texte>, kick <id> [raison], restart <resource>, quit");
+    tracing::info!("tapez `help` pour la liste des commandes console");
 
-    let mut ticker = tokio::time::interval(Duration::from_secs_f64(1.0 / config.tick_rate as f64));
+    let tick_budget = Duration::from_secs_f64(1.0 / config.tick_rate as f64);
+    let mut ticker = tokio::time::interval(tick_budget);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let ctrl_c = tokio::signal::ctrl_c();
+    tokio::pin!(ctrl_c);
 
     loop {
         tokio::select! {
-            _ = ticker.tick() => server.on_tick(),
-            Some(ev) = events.recv() => server.on_event(ev),
+            _ = ticker.tick() => {
+                let start = Instant::now();
+                guarded("tick", || server.on_tick());
+                server.check_hitch(start.elapsed(), tick_budget);
+            }
+            Some(ev) = events.recv() => guarded("événement réseau", || server.on_event(ev)),
             line = console.recv(), if console_open => match line {
-                Some(line) => if !server.on_console(&line) { break },
+                Some(line) => {
+                    let mut keep = true;
+                    guarded("commande console", || keep = server.on_console(&line));
+                    if !keep { break }
+                }
                 None => console_open = false, // stdin fermé (service, Docker…)
             },
-            _ = tokio::signal::ctrl_c() => break,
+            _ = &mut ctrl_c => break,
         }
-        server.process_pending_drops();
+        guarded("déconnexions", || server.process_pending_drops());
     }
 
     tracing::info!("arrêt du serveur");
@@ -86,31 +113,59 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Exécute `f` ; un bug (panique) dans le code du serveur est journalisé au
+/// lieu d'arrêter le serveur pour tous les joueurs.
+fn guarded(what: &str, f: impl FnOnce()) {
+    if let Err(panic) = std::panic::catch_unwind(AssertUnwindSafe(f)) {
+        let msg = panic
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| panic.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "panique".into());
+        tracing::error!("bug interne pendant {what} : {msg} — le serveur continue");
+    }
+}
+
 struct Server {
     scripts: ScriptHost<ServerNatives>,
     world: Arc<Mutex<World>>,
+    db: Arc<Mutex<Database>>,
     config: Arc<Config>,
+    /// Manifestes des resources démarrées.
+    manifests: HashMap<String, Manifest>,
     tick: u64,
+    last_hitch_warning: Option<Instant>,
 }
 
 impl Server {
-    fn world(&self) -> std::sync::MutexGuard<'_, World> {
-        self.world.lock().expect("état du monde corrompu")
+    fn world(&self) -> MutexGuard<'_, World> {
+        self.world.lock()
     }
 
     fn natives(&self) -> ServerNatives {
-        ServerNatives::new(self.world.clone())
+        ServerNatives::new(self.world.clone(), self.db.clone())
     }
 
     fn is_started(&self, name: &str) -> bool {
-        self.world().resources.iter().any(|r| r == name)
+        self.manifests.contains_key(name)
     }
 
-    /// Démarre le script serveur et publie le script client d'une resource.
-    fn start_resource(&mut self, name: &str) {
+    /// Démarre une resource et, d'abord, ses dépendances.
+    fn start_resource(&mut self, name: &str) -> bool {
+        self.start_with_deps(name, &mut Vec::new())
+    }
+
+    fn start_with_deps(&mut self, name: &str, stack: &mut Vec<String>) -> bool {
         if self.is_started(name) {
-            tracing::warn!("resource `{name}` déjà démarrée (utilisez restart)");
-            return;
+            return true;
+        }
+        if stack.iter().any(|s| s == name) {
+            tracing::error!("dépendance circulaire : {} → {name}", stack.join(" → "));
+            return false;
+        }
+        if name.is_empty() || name.contains(['/', '\\', '.']) {
+            tracing::error!("nom de resource invalide : `{name}`");
+            return false;
         }
         let dir = self.config.resources_dir.join(name);
         let manifest = match Manifest::read(&dir) {
@@ -120,28 +175,36 @@ impl Server {
                 if !dir.exists() {
                     tracing::error!("  → {} n'existe pas. Avez-vous lancé `cargo xtask build-resources` ?", dir.display());
                 }
-                return;
+                return false;
             }
         };
 
-        // Le fichier client est lu avant le démarrage du script serveur : un
-        // `onResourceStart` côté serveur peut ainsi compter dessus.
+        stack.push(name.to_string());
+        for dep in &manifest.dependencies {
+            if !self.start_with_deps(dep, stack) {
+                tracing::error!("`{name}` non démarrée : sa dépendance `{dep}` n'a pas pu démarrer");
+                stack.pop();
+                return false;
+            }
+        }
+        stack.pop();
+
         let client = match &manifest.client {
             Some(file) => match std::fs::read(dir.join(file)) {
                 Ok(bytes) => Some(ClientFile::new(bytes)),
                 Err(e) => {
                     tracing::error!("`{name}` : script client {} illisible : {e}", dir.join(file).display());
-                    return;
+                    return false;
                 }
             },
             None => None,
         };
-        if manifest.server.is_some() {
-            if let Err(e) = self.scripts.load(&dir, self.natives()) {
-                tracing::error!("impossible de démarrer `{name}` : {e:?}");
-                return;
-            }
-        }
+
+        // Le script client est publié AVANT le démarrage du script serveur :
+        // les joueurs commencent à le charger, et les événements que le script
+        // serveur leur envoie dès son démarrage (ex. `playerLoaded`) arrivent
+        // après la liste ; le client les garde de côté jusqu'à la fin du
+        // chargement au lieu de les perdre.
         {
             let mut w = self.world();
             if let Some(file) = client {
@@ -151,26 +214,56 @@ impl Server {
             w.resources.push(name.to_string());
         }
         self.broadcast_resource_list();
+
+        if manifest.server.is_some() {
+            if let Err(e) = self.scripts.load(&dir, self.natives()) {
+                tracing::error!("impossible de démarrer `{name}` : {e:?}");
+                {
+                    let mut w = self.world();
+                    w.client_files.remove(name);
+                    w.resources.retain(|r| r != name);
+                }
+                self.broadcast_resource_list();
+                return false;
+            }
+        }
+        self.manifests.insert(name.to_string(), manifest);
+        true
     }
 
-    fn stop_resource(&mut self, name: &str) -> bool {
+    /// Arrête une resource et celles qui dépendent d'elle. Renvoie les
+    /// resources arrêtées, dépendances en dernier.
+    fn stop_resource(&mut self, name: &str) -> Vec<String> {
         if !self.is_started(name) {
-            return false;
+            return Vec::new();
+        }
+        let mut stopped = Vec::new();
+        let dependents: Vec<String> = self
+            .manifests
+            .iter()
+            .filter(|(_, m)| m.dependencies.iter().any(|d| d == name))
+            .map(|(n, _)| n.clone())
+            .collect();
+        for dependent in dependents {
+            tracing::info!("arrêt de `{dependent}` (dépend de `{name}`)");
+            stopped.extend(self.stop_resource(&dependent));
         }
         self.scripts.unload(name);
+        self.manifests.remove(name);
         {
             let mut w = self.world();
             w.client_files.remove(name);
             w.resources.retain(|r| r != name);
         }
         self.broadcast_resource_list();
-        true
+        stopped.push(name.to_string());
+        stopped
     }
 
     /// Envoie à tous les joueurs la liste des scripts client : ceux dont
     /// l'empreinte a changé sont rechargés à chaud chez eux.
     fn broadcast_resource_list(&self) {
-        let w = self.world();
+        let mut w = self.world();
         let msg = w.resource_list_msg();
         w.broadcast(msg);
     }
@@ -179,17 +272,33 @@ impl Server {
         self.tick += 1;
         let now_ms = {
             let w = self.world();
-            let cull = self.config.cull_distance;
             let states: Vec<PlayerState> =
                 w.players.values().map(|p| PlayerState { id: p.id, pos: p.pos, heading: p.heading }).collect();
-            for p in w.players.values() {
-                let visible: Vec<PlayerState> =
-                    states.iter().filter(|s| s.id != p.id && s.pos.distance(p.pos) <= cull).cloned().collect();
-                let _ = p.tx.send(ServerMsg::Snapshot { tick: self.tick, players: visible });
+            let visible = grid::visible_sets(&states, self.config.cull_distance);
+            for (i, s) in states.iter().enumerate() {
+                let players = visible[i].iter().map(|&j| states[j].clone()).collect();
+                w.send_unreliable(s.id, ServerMsg::Snapshot { tick: self.tick, players });
             }
             w.now_ms()
         };
         self.scripts.trigger("tick", &json!({ "tick": self.tick, "now_ms": now_ms }));
+    }
+
+    /// Signale un tick trop long (équivalent des « hitch warnings » de FiveM).
+    fn check_hitch(&mut self, elapsed: Duration, budget: Duration) {
+        if elapsed <= budget {
+            return;
+        }
+        let now = Instant::now();
+        if self.last_hitch_warning.is_some_and(|t| now - t < Duration::from_secs(5)) {
+            return;
+        }
+        self.last_hitch_warning = Some(now);
+        tracing::warn!(
+            "tick lent : {:.1} ms (budget {:.1} ms). Tapez `perf` pour voir les resources les plus coûteuses.",
+            elapsed.as_secs_f64() * 1000.0,
+            budget.as_secs_f64() * 1000.0
+        );
     }
 
     fn on_event(&mut self, ev: GameEvent) {
@@ -200,8 +309,11 @@ impl Server {
                     let w = self.world();
                     if protocol != PROTOCOL_VERSION {
                         Err(format!("version du protocole incompatible (serveur {PROTOCOL_VERSION}, client {protocol})"))
-                    } else if name.is_empty() || name.chars().count() > MAX_NAME_LEN || name.chars().any(char::is_control) {
-                        Err(format!("pseudo invalide (1 à {MAX_NAME_LEN} caractères)"))
+                    } else if name.is_empty()
+                        || name.chars().count() > MAX_NAME_LEN
+                        || name.chars().any(|c| c.is_control() || matches!(c, '<' | '>'))
+                    {
+                        Err(format!("pseudo invalide (1 à {MAX_NAME_LEN} caractères, sans caractères spéciaux)"))
                     } else if w.players.len() as u32 >= self.config.max_players {
                         Err("serveur plein".to_string())
                     } else if w.players.values().any(|p| p.name.eq_ignore_ascii_case(&name)) {
@@ -219,20 +331,37 @@ impl Server {
                 let id = {
                     let mut w = self.world();
                     let id = w.allocate_id();
-                    let _ = tx.send(ServerMsg::Welcome {
-                        player_id: id,
-                        server_name: self.config.name.clone(),
-                        tick_rate: self.config.tick_rate,
-                    });
-                    let _ = tx.send(w.resource_list_msg());
-                    for p in w.players.values() {
-                        let _ = tx.send(ServerMsg::PlayerJoined { id: p.id, name: p.name.clone() });
-                    }
-                    w.broadcast(ServerMsg::PlayerJoined { id, name: name.clone() });
+                    let now = Instant::now();
                     w.players.insert(
                         id,
-                        Player { id, name: name.clone(), addr, pos: Default::default(), heading: 0.0, tx },
+                        Player {
+                            id,
+                            name: name.clone(),
+                            addr,
+                            pos: Default::default(),
+                            heading: 0.0,
+                            last_move: now,
+                            move_grace_until: now + SPAWN_GRACE,
+                            tx,
+                            overflowed: false,
+                        },
                     );
+                    w.send(
+                        id,
+                        ServerMsg::Welcome {
+                            player_id: id,
+                            server_name: self.config.name.clone(),
+                            tick_rate: self.config.tick_rate,
+                        },
+                    );
+                    let list = w.resource_list_msg();
+                    w.send(id, list);
+                    let others: Vec<(PlayerId, String)> =
+                        w.players.values().filter(|p| p.id != id).map(|p| (p.id, p.name.clone())).collect();
+                    for (other, other_name) in others {
+                        w.send(id, ServerMsg::PlayerJoined { id: other, name: other_name });
+                        w.send(other, ServerMsg::PlayerJoined { id, name: name.clone() });
+                    }
                     id
                 };
                 let _ = reply.send(Ok(id));
@@ -242,6 +371,11 @@ impl Server {
 
             GameEvent::Message { id, msg } => self.on_message(id, msg),
 
+            GameEvent::Abuse { id, reason } => {
+                tracing::warn!("joueur #{id} expulsé : {reason}");
+                self.drop_player(id, &reason, true);
+            }
+
             GameEvent::Left { id, reason } => self.drop_player(id, &reason, false),
         }
     }
@@ -250,17 +384,9 @@ impl Server {
         match msg {
             ClientMsg::Hello { .. } => {}
             ClientMsg::Ping { t } => self.world().send(id, ServerMsg::Pong { t }),
-            ClientMsg::Position { pos, heading } => {
-                // Validation minimale ; l'anti-triche (vitesse max, etc.) viendra ici.
-                if pos.is_finite() && heading.is_finite() {
-                    if let Some(p) = self.world().players.get_mut(&id) {
-                        p.pos = pos;
-                        p.heading = heading;
-                    }
-                }
-            }
+            ClientMsg::Position { pos, heading } => self.on_position(id, pos, heading),
             ClientMsg::Chat { text } => {
-                let text: String = text.trim().chars().take(MAX_CHAT_LEN).collect();
+                let text: String = text.trim().chars().filter(|c| !c.is_control()).take(MAX_CHAT_LEN).collect();
                 if text.is_empty() {
                     return;
                 }
@@ -277,10 +403,50 @@ impl Server {
                 }
             }
             ClientMsg::ServerEvent { name, payload } => {
+                let event = format!("net:{name}");
                 // Seuls les événements déclarés avec `on_net` sont livrés.
-                self.scripts.trigger(&format!("net:{name}"), &json!({ "source": id, "data": payload }));
+                if !self.scripts.has_subscriber(&event) {
+                    tracing::debug!("#{id} : événement réseau non déclaré `{name}` ignoré");
+                    return;
+                }
+                let Ok(data) = serde_json::from_str::<Value>(&payload) else {
+                    tracing::debug!("#{id} : données invalides pour `{name}`");
+                    return;
+                };
+                self.scripts.trigger(&event, &json!({ "source": id, "data": data }));
             }
         }
+    }
+
+    /// Accepte une position si elle est plausible ; sinon renvoie le joueur
+    /// à sa dernière position valide (anti-téléportation).
+    fn on_position(&mut self, id: PlayerId, pos: leonx_protocol::Vec3, heading: f32) {
+        if !pos.is_finite() || !heading.is_finite() {
+            return;
+        }
+        let max_speed = self.config.max_speed;
+        let mut w = self.world();
+        let Some(p) = w.players.get_mut(&id) else { return };
+        let now = Instant::now();
+        if now >= p.move_grace_until {
+            let dt = now.saturating_duration_since(p.last_move).as_secs_f32().max(0.05);
+            let allowed = max_speed * dt + MOVE_TOLERANCE;
+            if pos.distance(p.pos) > allowed {
+                let back = p.pos;
+                p.grant_move_grace(Duration::from_secs(1));
+                tracing::warn!(
+                    "{} (#{id}) : déplacement impossible ({:.0} m en {:.2} s), position corrigée",
+                    p.name,
+                    pos.distance(back),
+                    dt
+                );
+                w.send(id, ServerMsg::Teleport { pos: back });
+                return;
+            }
+        }
+        p.pos = pos;
+        p.heading = heading;
+        p.last_move = now;
     }
 
     /// Exécute `/commande args` (source 0 = console).
@@ -302,7 +468,7 @@ impl Server {
             let removed = w.players.remove(&id);
             if let Some(p) = &removed {
                 if kicked {
-                    let _ = p.tx.send(ServerMsg::Kicked { reason: reason.to_string() });
+                    let _ = p.tx.try_send(ServerMsg::Kicked { reason: reason.to_string() });
                 }
                 w.broadcast(ServerMsg::PlayerLeft { id });
             }
@@ -310,7 +476,10 @@ impl Server {
         };
         if let Some(p) = removed {
             tracing::info!("{} (#{id}) déconnecté : {reason}", p.name);
-            self.scripts.trigger("playerDropped", &json!({ "id": id, "name": p.name, "reason": reason }));
+            self.scripts.trigger(
+                "playerDropped",
+                &json!({ "id": id, "name": p.name, "reason": reason, "pos": p.pos }),
+            );
         }
     }
 
@@ -326,6 +495,24 @@ impl Server {
         }
     }
 
+    fn print_perf(&self) {
+        let mut stats = self.scripts.stats();
+        stats.sort_by(|a, b| b.total.cmp(&a.total));
+        tracing::info!("{:<20} {:>8} {:>10} {:>9}  {:<24} {:>8}", "resource", "appels", "total ms", "max ms", "appel le plus long", "mémoire");
+        for s in stats {
+            let state = if s.faulted { " EN DÉFAUT" } else { "" };
+            tracing::info!(
+                "{:<20} {:>8} {:>10.1} {:>9.2}  {:<24} {:>6.1} Mo{state}",
+                s.name,
+                s.calls,
+                s.total.as_secs_f64() * 1000.0,
+                s.max.as_secs_f64() * 1000.0,
+                s.max_event,
+                s.memory_bytes as f64 / (1024.0 * 1024.0)
+            );
+        }
+    }
+
     /// Renvoie `false` pour arrêter le serveur.
     fn on_console(&mut self, line: &str) -> bool {
         let line = line.trim();
@@ -334,10 +521,11 @@ impl Server {
             "" => {}
             "quit" | "exit" | "stop" if rest.is_empty() => return false,
             "help" => {
+                tracing::info!("console : status, say <texte>, kick <id> [raison], start/stop/restart <resource>,");
+                tracing::info!("          resources, perf [reset], quit");
                 let mut extra: Vec<String> =
                     self.scripts.resources().into_iter().flat_map(|r| r.commands).collect();
                 extra.sort();
-                tracing::info!("console : status, say <texte>, kick <id> [raison], start/stop/restart <resource>, resources, quit");
                 if !extra.is_empty() {
                     tracing::info!("commandes des scripts : {}", extra.join(", "));
                 }
@@ -353,15 +541,23 @@ impl Server {
                 let scripts = self.scripts.resources();
                 let w = self.world();
                 for name in &w.resources {
-                    let server = match scripts.iter().find(|r| &r.name == name) {
+                    let info = scripts.iter().find(|r| &r.name == name);
+                    let server = match info {
                         Some(r) if r.faulted => "serveur EN DÉFAUT",
                         Some(_) => "serveur ok",
                         None => "pas de serveur",
                     };
                     let client = if w.client_files.contains_key(name) { "client ok" } else { "pas de client" };
-                    tracing::info!("  {name} [{server}, {client}]");
+                    let exports = info.map(|r| r.exports.join(", ")).unwrap_or_default();
+                    let deps = self.manifests.get(name).map(|m| m.dependencies.join(", ")).unwrap_or_default();
+                    tracing::info!("  {name} [{server}, {client}] dépendances : {deps} | exports : {exports}");
                 }
             }
+            "perf" if rest == "reset" => {
+                self.scripts.reset_stats();
+                tracing::info!("mesures remises à zéro");
+            }
+            "perf" => self.print_perf(),
             "say" => self.world().broadcast(ServerMsg::Chat { from: Some("console".into()), text: rest.to_string() }),
             "kick" => {
                 let (id, reason) = rest.split_once(' ').unwrap_or((rest, "expulsé par la console"));
@@ -370,15 +566,23 @@ impl Server {
                     Err(_) => tracing::warn!("usage : kick <id> [raison]"),
                 }
             }
-            "start" => self.start_resource(rest),
+            "start" | "ensure" => {
+                self.start_resource(rest);
+            }
             "stop" => {
-                if !self.stop_resource(rest) {
+                if self.stop_resource(rest).is_empty() {
                     tracing::warn!("resource `{rest}` non démarrée");
                 }
             }
-            "restart" | "ensure" => {
-                self.stop_resource(rest);
-                self.start_resource(rest);
+            "restart" => {
+                // Redémarre aussi les resources qui en dépendent.
+                let stopped = self.stop_resource(rest);
+                if stopped.is_empty() {
+                    self.start_resource(rest);
+                }
+                for name in stopped.iter().rev() {
+                    self.start_resource(name);
+                }
             }
             _ => {
                 if !self.run_command(0, line) {

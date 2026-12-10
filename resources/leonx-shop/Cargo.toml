@@ -1,0 +1,22 @@
+[package]
+name = "leonx-shop"
+description = "Exemple de resource qui utilise le framework leonx-core : une supérette"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+# Démarrée après leonx-core (et arrêtée avant lui).
+[package.metadata.leonx]
+dependencies = ["leonx-core"]
+
+[features]
+server = ["dep:leonx-sdk", "dep:serde"]
+client = ["dep:leonx-sdk", "dep:serde"]
+
+[dependencies]
+leonx-sdk = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }

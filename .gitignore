@@ -2,5 +2,10 @@
 /dist
 *.wasm
 
+# Base de données locale du serveur
+*.db
+*.db-wal
+*.db-shm
+
 # Notes personnelles
 /négociation Rockstar

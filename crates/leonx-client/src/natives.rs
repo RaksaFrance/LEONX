@@ -30,6 +30,35 @@ pub struct ClientState {
     pub players: BTreeMap<u32, RemotePlayer>,
     pub out: UnboundedSender<ClientMsg>,
     pub started: Instant,
+    /// Limite les événements envoyés par les scripts (en dessous de celle du
+    /// serveur, pour ne pas se faire expulser).
+    pub server_events: TokenBucket,
+}
+
+/// Seau à jetons : débit moyen avec rafales.
+pub struct TokenBucket {
+    rate: f64,
+    burst: f64,
+    tokens: f64,
+    last: Instant,
+}
+
+impl TokenBucket {
+    pub fn new(per_sec: f64, burst: f64) -> Self {
+        Self { rate: per_sec, burst, tokens: burst, last: Instant::now() }
+    }
+
+    pub fn take(&mut self) -> bool {
+        let now = Instant::now();
+        self.tokens = (self.tokens + now.duration_since(self.last).as_secs_f64() * self.rate).min(self.burst);
+        self.last = now;
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 impl ClientState {
@@ -91,7 +120,10 @@ impl Natives for ClientNatives {
                     payload: Value,
                 }
                 let A { name, payload } = args(a)?;
-                s.out.send(ClientMsg::ServerEvent { name, payload }).map_err(|_| "déconnecté".to_string())?;
+                if !s.server_events.take() {
+                    return Err("trop d'événements envoyés au serveur (limite de débit)".into());
+                }
+                s.out.send(ClientMsg::ServerEvent { name, payload: payload.to_string() }).map_err(|_| "déconnecté".to_string())?;
                 Ok(Value::Null)
             }
             "SendChatMessage" => {

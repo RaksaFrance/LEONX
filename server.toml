@@ -3,16 +3,38 @@ name = "Mon serveur LEONX"
 max_players = 32
 bind = "0.0.0.0"
 port = 30120          # jeu (TCP)
-# http_port = 30121   # /info.json et /players.json (par défaut : port + 1)
+# http_port = 30121   # /info.json, /players.json, scripts client (par défaut : port + 1)
 tick_rate = 20
 cull_distance = 500.0 # mètres : au-delà, les joueurs ne sont pas synchronisés
 
 resources_dir = "dist/resources"
-# Équivalent de `ensure` dans FiveM : chargées dans cet ordre
-resources = ["basic-commands"]
+# Équivalent de `ensure` dans FiveM. Les dépendances (par exemple le
+# framework leonx-core) sont démarrées automatiquement avant.
+resources = ["leonx-core", "leonx-shop", "basic-commands"]
 
-# Budget d'instructions par appel de script (watchdog anti boucle infinie)
-script_fuel = 50_000_000
+# --- Scripts (protections, voir docs/stabilite.md) ---
+script_timeout_ms = 500   # durée max d'un appel de script (anti boucle infinie)
+script_memory_mb = 64     # mémoire max par resource (anti fuite mémoire)
+slow_call_ms = 10         # au-delà, l'appel est signalé comme lent
+
+# --- Base de données (SQLite, partagée par les resources) ---
+database = "leonx.db"
+db_timeout_ms = 250       # durée max d'une requête
+
+# --- Réseau et anti-triche ---
+max_speed = 150.0             # m/s : au-delà, la position est corrigée
+max_connections_per_ip = 8    # 127.0.0.1 exempté (tests, bots)
+send_queue = 512              # messages en attente par joueur avant déconnexion
+
+[rate_limit]
+messages_per_sec = 60.0
+messages_burst = 120.0
+events_per_sec = 20.0     # TriggerServerEvent
+events_burst = 40.0
+chat_per_sec = 2.0
+chat_burst = 6.0
+max_event_payload = 16384 # octets
+violations_before_kick = 100
 
 [convars]
 motd = "Bienvenue sur LEONX !"

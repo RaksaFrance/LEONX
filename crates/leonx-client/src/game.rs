@@ -1,17 +1,21 @@
 //! Mode interactif : boucle de jeu du client avec scripts.
 
-use crate::natives::{ClientNatives, ClientState, RemotePlayer};
+use crate::natives::{ClientNatives, ClientState, RemotePlayer, TokenBucket};
 use crate::{connect, resources, Session};
-use leonx_protocol::{read_msg, ClientMsg, ClientResource, ServerMsg, Vec3};
-use leonx_script_host::{CompiledModule, Manifest, ScriptHost};
+use leonx_protocol::{read_msg, ClientMsg, ClientResource, ServerMsg, Vec3, MAX_FRAME_LEN};
+use leonx_script_host::{CompiledModule, Limits, Manifest, ScriptHost};
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
-/// Budget d'instructions par appel de script client (watchdog).
-const CLIENT_SCRIPT_FUEL: u64 = 20_000_000;
+/// Limites des scripts client : un script ne doit jamais geler le jeu.
+const CLIENT_LIMITS: Limits = Limits {
+    timeout: Duration::from_millis(200),
+    memory_bytes: 64 * 1024 * 1024,
+    slow_call: Duration::from_millis(5),
+};
 const TICK: Duration = Duration::from_millis(50);
 
 /// Script client téléchargé et compilé en arrière-plan.
@@ -34,6 +38,9 @@ struct Game {
     /// Chargement initial des scripts en cours : la saisie est mise en attente.
     loading: bool,
     queued: Vec<String>,
+    /// Événements serveur reçus pendant qu'un script se charge : livrés une
+    /// fois le chargement fini, dans l'ordre (sinon ils seraient perdus).
+    deferred: Vec<(String, String)>,
     http_host: String,
     start: Instant,
 }
@@ -50,24 +57,26 @@ pub async fn run(server: &str, name: &str) -> anyhow::Result<()> {
         players: BTreeMap::new(),
         out: out.clone(),
         started: Instant::now(),
+        server_events: TokenBucket::new(15.0, 30.0),
     }));
     let (ready_tx, mut ready_rx) = mpsc::unbounded_channel::<Prepared>();
     let mut game = Game {
         state,
-        scripts: ScriptHost::new(CLIENT_SCRIPT_FUEL)?,
+        scripts: ScriptHost::new(CLIENT_LIMITS)?,
         loaded: HashMap::new(),
         wanted: HashMap::new(),
         pending: HashMap::new(),
         ready_tx,
         loading: true,
         queued: Vec::new(),
+        deferred: Vec::new(),
         http_host: server.rsplit_once(':').map(|(h, _)| h).unwrap_or(server).to_string(),
         start: Instant::now(),
     };
 
     let (srv_tx, mut srv_rx) = mpsc::unbounded_channel::<ServerMsg>();
     tokio::spawn(async move {
-        while let Ok(Some(msg)) = read_msg::<ServerMsg, _>(&mut reader).await {
+        while let Ok(Some(msg)) = read_msg::<ServerMsg, _>(&mut reader, MAX_FRAME_LEN).await {
             if srv_tx.send(msg).is_err() {
                 break;
             }
@@ -161,11 +170,10 @@ impl Game {
                 }
             }
             ServerMsg::ClientEvent { name, payload } => {
-                let event = format!("net:{name}");
-                if self.scripts.has_subscriber(&event) {
-                    self.scripts.trigger(&event, &payload);
+                if self.pending.is_empty() {
+                    self.deliver_client_event(&name, &payload);
                 } else {
-                    println!("[événement non géré] {name} {payload}");
+                    self.deferred.push((name, payload));
                 }
             }
             ServerMsg::Teleport { pos } => {
@@ -224,7 +232,24 @@ impl Game {
 
     /// Termine le chargement initial quand plus rien n'est en attente, puis
     /// rejoue la saisie mise de côté. Renvoie `false` pour quitter.
+    fn deliver_client_event(&mut self, name: &str, payload: &str) {
+        let event = format!("net:{name}");
+        if self.scripts.has_subscriber(&event) {
+            let data: serde_json::Value = serde_json::from_str(payload).unwrap_or(serde_json::Value::Null);
+            self.scripts.trigger(&event, &data);
+        } else {
+            println!("[événement non géré] {name} {payload}");
+        }
+    }
+
+    /// Livre les événements mis de côté une fois tous les scripts chargés,
+    /// termine le chargement initial puis rejoue la saisie. `false` = quitter.
     fn flush_queued(&mut self) -> bool {
+        if self.pending.is_empty() {
+            for (name, payload) in std::mem::take(&mut self.deferred) {
+                self.deliver_client_event(&name, &payload);
+            }
+        }
         if !self.loading || !self.pending.is_empty() {
             return true;
         }
@@ -296,7 +321,9 @@ impl Game {
                 if let Some(rest) = text.strip_prefix("!event ") {
                     let (name, json) = rest.split_once(' ').unwrap_or((rest, "null"));
                     match serde_json::from_str(json) {
-                        Ok(payload) => ClientMsg::ServerEvent { name: name.to_string(), payload },
+                        Ok::<serde_json::Value, _>(payload) => {
+                            ClientMsg::ServerEvent { name: name.to_string(), payload: payload.to_string() }
+                        }
                         Err(e) => {
                             println!("JSON invalide : {e}");
                             return true;

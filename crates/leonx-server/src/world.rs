@@ -4,8 +4,9 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Instant;
-use tokio::sync::mpsc::UnboundedSender;
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::mpsc::Sender;
 
 pub struct Player {
     pub id: PlayerId,
@@ -13,11 +14,25 @@ pub struct Player {
     pub addr: SocketAddr,
     pub pos: Vec3,
     pub heading: f32,
-    pub tx: UnboundedSender<ServerMsg>,
+    /// Dernière position acceptée (pour le contrôle de vitesse).
+    pub last_move: Instant,
+    /// Jusqu'à cet instant, la vitesse n'est pas contrôlée (apparition,
+    /// téléportation par le serveur).
+    pub move_grace_until: Instant,
+    pub tx: Sender<ServerMsg>,
+    /// File d'envoi pleine : le joueur va être déconnecté.
+    pub overflowed: bool,
 }
 
-/// État partagé de la partie. Le verrou n'est tenu que brièvement : jamais
-/// pendant l'exécution d'un script (les natives le prennent elles-mêmes).
+impl Player {
+    pub fn grant_move_grace(&mut self, d: Duration) {
+        self.move_grace_until = Instant::now() + d;
+    }
+}
+
+/// État partagé de la partie. Le verrou (parking_lot : jamais « empoisonné »)
+/// n'est tenu que brièvement : jamais pendant l'exécution d'un script (les
+/// natives le prennent elles-mêmes).
 pub struct World {
     pub config: Arc<Config>,
     pub players: BTreeMap<PlayerId, Player>,
@@ -47,7 +62,7 @@ impl World {
 
     pub fn allocate_id(&mut self) -> PlayerId {
         let id = self.next_id;
-        self.next_id += 1;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
         id
     }
 
@@ -55,20 +70,37 @@ impl World {
         self.started.elapsed().as_millis() as u64
     }
 
-    pub fn send(&self, id: PlayerId, msg: ServerMsg) {
+    /// Envoi fiable : si la file du joueur est pleine (connexion trop lente ou
+    /// client qui ne lit plus), il est déconnecté au lieu de faire gonfler la
+    /// mémoire du serveur.
+    pub fn send(&mut self, id: PlayerId, msg: ServerMsg) {
+        if let Some(p) = self.players.get_mut(&id) {
+            if let Err(TrySendError::Full(_)) = p.tx.try_send(msg) {
+                if !p.overflowed {
+                    p.overflowed = true;
+                    self.pending_drops.push((id, "connexion trop lente (file d'envoi pleine)".into()));
+                }
+            }
+        }
+    }
+
+    pub fn broadcast(&mut self, msg: ServerMsg) {
+        let ids: Vec<PlayerId> = self.players.keys().copied().collect();
+        for id in ids {
+            self.send(id, msg.clone());
+        }
+    }
+
+    /// Envoi non fiable (synchronisation) : abandonné si la file du joueur est
+    /// déjà à moitié pleine. Le prochain état remplacera celui-ci.
+    pub fn send_unreliable(&self, id: PlayerId, msg: ServerMsg) {
         if let Some(p) = self.players.get(&id) {
-            let _ = p.tx.send(msg);
+            if p.tx.capacity() > p.tx.max_capacity() / 2 {
+                let _ = p.tx.try_send(msg);
+            }
         }
     }
 
-    pub fn broadcast(&self, msg: ServerMsg) {
-        for p in self.players.values() {
-            let _ = p.tx.send(msg.clone());
-        }
-    }
-}
-
-impl World {
     /// Liste des scripts client à envoyer aux joueurs.
     pub fn resource_list_msg(&self) -> ServerMsg {
         let resources = self

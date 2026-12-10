@@ -13,6 +13,16 @@
 //!
 //! Chaque côté est compilé séparément : le code serveur n'est jamais envoyé
 //! aux joueurs. Une resource sans ces features est compilée en serveur seul.
+//!
+//! Dépendances (démarrées avant la resource, par exemple un framework) :
+//!
+//! ```toml
+//! [package.metadata.leonx]
+//! dependencies = ["leonx-core"]
+//! ```
+//!
+//! Le WebAssembly est optimisé pour la taille (LTO, `opt-level = "s"`,
+//! symboles retirés) : les scripts client sont téléchargés par chaque joueur.
 
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
@@ -35,10 +45,25 @@ struct Package {
     name: String,
     #[serde(default)]
     description: Option<String>,
+    #[serde(default)]
+    metadata: Metadata,
+}
+
+#[derive(Deserialize, Default)]
+struct Metadata {
+    #[serde(default)]
+    leonx: LeonxMetadata,
+}
+
+#[derive(Deserialize, Default)]
+struct LeonxMetadata {
+    #[serde(default)]
+    dependencies: Vec<String>,
 }
 
 struct Resource {
     name: String,
+    dependencies: Vec<String>,
     description: String,
     /// Côtés déclarés ; vide = serveur seul, sans feature.
     sides: Vec<&'static str>,
@@ -80,6 +105,7 @@ fn find_resources(root: &Path) -> Result<Vec<Resource>> {
             toml::from_str(&std::fs::read_to_string(&manifest)?).with_context(|| manifest.display().to_string())?;
         found.push(Resource {
             sides: SIDES.into_iter().filter(|s| parsed.features.contains_key(*s)).collect(),
+            dependencies: parsed.package.metadata.leonx.dependencies,
             name: parsed.package.name,
             description: parsed.package.description.unwrap_or_default(),
         });
@@ -109,6 +135,16 @@ fn build_resources(debug: bool) -> Result<()> {
         cmd.current_dir(&root).args(["build", "--target", WASM_TARGET]).arg("--target-dir").arg(&target_dir);
         if !debug {
             cmd.arg("--release");
+            // Profil release réservé au WebAssembly : petit et rapide.
+            for setting in [
+                "profile.release.opt-level=\"s\"",
+                "profile.release.lto=true",
+                "profile.release.codegen-units=1",
+                "profile.release.strip=true",
+                "profile.release.panic=\"abort\"",
+            ] {
+                cmd.args(["--config", setting]);
+            }
         }
         let mut features = Vec::new();
         for r in &members {
@@ -133,6 +169,10 @@ fn build_resources(debug: bool) -> Result<()> {
         }
         std::fs::create_dir_all(&out)?;
         let mut manifest = format!("name = {:?}\ndescription = {:?}\n", r.name, r.description);
+        if !r.dependencies.is_empty() {
+            let deps: Vec<String> = r.dependencies.iter().map(|d| format!("{d:?}")).collect();
+            manifest.push_str(&format!("dependencies = [{}]\n", deps.join(", ")));
+        }
         for side in SIDES.into_iter().filter(|s| r.has(s)) {
             let built = root
                 .join("target")
@@ -146,7 +186,12 @@ fn build_resources(debug: bool) -> Result<()> {
         }
         std::fs::write(out.join("resource.toml"), manifest)?;
         let sides: Vec<&str> = SIDES.into_iter().filter(|s| r.has(s)).collect();
-        println!("✓ {} [{}] → {}", r.name, sides.join(" + "), out.display());
+        let size: u64 = sides
+            .iter()
+            .filter_map(|s| std::fs::metadata(out.join(format!("{s}.wasm"))).ok())
+            .map(|m| m.len())
+            .sum();
+        println!("✓ {} [{}] {} Ko → {}", r.name, sides.join(" + "), size / 1024, out.display());
     }
     Ok(())
 }

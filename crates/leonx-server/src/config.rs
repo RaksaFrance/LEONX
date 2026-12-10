@@ -14,8 +14,61 @@ pub struct Config {
     pub cull_distance: f32,
     pub resources_dir: PathBuf,
     pub resources: Vec<String>,
-    pub script_fuel: u64,
     pub convars: BTreeMap<String, String>,
+
+    /// Durée maximale d'un appel de script, en millisecondes (watchdog).
+    pub script_timeout_ms: u64,
+    /// Mémoire maximale par resource, en Mo.
+    pub script_memory_mb: usize,
+    /// Un appel de script plus long que ce seuil est signalé (ms).
+    pub slow_call_ms: u64,
+
+    /// Vitesse maximale acceptée d'un joueur, en m/s (anti-téléportation).
+    pub max_speed: f32,
+    /// Connexions simultanées maximales par adresse IP (127.0.0.1 exempté).
+    pub max_connections_per_ip: u32,
+    /// Messages en attente d'envoi par joueur avant de le considérer trop lent.
+    pub send_queue: usize,
+    pub rate_limit: RateLimit,
+
+    /// Fichier SQLite partagé par les resources.
+    pub database: PathBuf,
+    /// Durée maximale d'une requête SQL, en millisecondes.
+    pub db_timeout_ms: u64,
+}
+
+/// Limites de débit par joueur (protection contre le flood).
+#[derive(Deserialize, Debug, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct RateLimit {
+    /// Tous messages confondus (positions comprises), par seconde.
+    pub messages_per_sec: f64,
+    pub messages_burst: f64,
+    /// Événements réseau (`TriggerServerEvent`), par seconde.
+    pub events_per_sec: f64,
+    pub events_burst: f64,
+    /// Messages de chat et commandes, par seconde.
+    pub chat_per_sec: f64,
+    pub chat_burst: f64,
+    /// Taille maximale des données d'un événement réseau, en octets.
+    pub max_event_payload: usize,
+    /// Messages refusés avant expulsion.
+    pub violations_before_kick: u32,
+}
+
+impl Default for RateLimit {
+    fn default() -> Self {
+        Self {
+            messages_per_sec: 60.0,
+            messages_burst: 120.0,
+            events_per_sec: 20.0,
+            events_burst: 40.0,
+            chat_per_sec: 2.0,
+            chat_burst: 6.0,
+            max_event_payload: 16 * 1024,
+            violations_before_kick: 100,
+        }
+    }
 }
 
 impl Default for Config {
@@ -30,8 +83,16 @@ impl Default for Config {
             cull_distance: 500.0,
             resources_dir: "dist/resources".into(),
             resources: Vec::new(),
-            script_fuel: 50_000_000,
             convars: BTreeMap::new(),
+            script_timeout_ms: 500,
+            script_memory_mb: 64,
+            slow_call_ms: 10,
+            max_speed: 150.0,
+            max_connections_per_ip: 8,
+            send_queue: 512,
+            rate_limit: RateLimit::default(),
+            database: "leonx.db".into(),
+            db_timeout_ms: 250,
         }
     }
 }
@@ -45,10 +106,20 @@ impl Config {
         let text = std::fs::read_to_string(path)?;
         let mut cfg: Config = toml::from_str(&text).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
         cfg.tick_rate = cfg.tick_rate.clamp(1, 128);
+        cfg.send_queue = cfg.send_queue.max(32);
+        cfg.cull_distance = cfg.cull_distance.max(1.0);
         Ok(cfg)
     }
 
     pub fn http_port(&self) -> u16 {
         self.http_port.unwrap_or(self.port.wrapping_add(1))
+    }
+
+    pub fn script_limits(&self) -> leonx_script_host::Limits {
+        leonx_script_host::Limits {
+            timeout: std::time::Duration::from_millis(self.script_timeout_ms.max(1)),
+            memory_bytes: self.script_memory_mb.max(1) * 1024 * 1024,
+            slow_call: std::time::Duration::from_millis(self.slow_call_ms),
+        }
     }
 }

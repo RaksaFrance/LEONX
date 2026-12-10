@@ -1,0 +1,19 @@
+[package]
+name = "leonx-core"
+description = "Framework RP : personnages, argent, métiers, inventaire (exports pour les autres resources)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+server = ["dep:leonx-sdk", "dep:serde", "dep:serde_json"]
+client = ["dep:leonx-sdk", "dep:serde", "dep:serde_json"]
+
+[dependencies]
+leonx-sdk = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
