@@ -197,13 +197,14 @@ fn args<T: DeserializeOwned>(v: Value) -> Result<T, String> {
 
 /// Acoustique d'une pièce : un préréglage (`piece`, `salle_de_bain`,
 /// `couloir`, `garage`, `entrepot`, `tunnel`, `eglise`) ou
-/// `{ "rt60": 1.2, "wet": -10, "damping": 5000, "predelay": 10, "size": 1 }`.
+/// `{ "rt60": 1.2, "wet": -10, "damping": 5000, "predelay": 10, "size": 1, "reflect": 0.6 }`.
 fn parse_acoustics(v: &Value) -> Result<leonx_voice::Acoustics, String> {
     match v {
         Value::String(s) => leonx_voice::Acoustics::preset(s).ok_or_else(|| format!("acoustique inconnue : {s}")),
         Value::Object(o) => {
             let get = |k: &str, d: f32| o.get(k).map_or(Some(d), |v| v.as_f64().map(|v| v as f32)).ok_or(format!("`{k}` invalide"));
-            leonx_voice::Acoustics::custom(get("rt60", 1.0)?, get("wet", -10.0)?, get("damping", 5000.0)?, get("predelay", 10.0)?, get("size", 1.0)?)
+            leonx_voice::Acoustics::custom(get("rt60", 1.0)?, get("wet", -10.0)?, get("damping", 5000.0)?, get("predelay", 10.0)?, get("size", 1.0)?)?
+                .with_reflectivity(get("reflect", 0.6)?)
         }
         _ => Err("acoustique : un nom ou { rt60, wet, damping, predelay, size }".into()),
     }
@@ -391,6 +392,7 @@ impl Natives for ClientNatives {
                     "occlusion": io.engine.effects.occlusion,
                     "walls": io.engine.world.len(),
                     "reverb": io.engine.effects.reverb,
+                    "reflections": io.engine.effects.reflections,
                     "rooms": io.engine.world.room_count(),
                 }))
             }
@@ -431,8 +433,9 @@ impl Natives for ClientNatives {
                     radio: Option<bool>,
                     occlusion: Option<bool>,
                     reverb: Option<bool>,
+                    reflections: Option<bool>,
                 }
-                let A { spatial, radio, occlusion, reverb } = args(a)?;
+                let A { spatial, radio, occlusion, reverb, reflections } = args(a)?;
                 let mut io = s.audio.lock().unwrap();
                 if let Some(v) = spatial {
                     io.engine.effects.spatial = v;
@@ -445,6 +448,9 @@ impl Natives for ClientNatives {
                 }
                 if let Some(v) = reverb {
                     io.engine.effects.reverb = v;
+                }
+                if let Some(v) = reflections {
+                    io.engine.effects.reflections = v;
                 }
                 Ok(Value::Null)
             }

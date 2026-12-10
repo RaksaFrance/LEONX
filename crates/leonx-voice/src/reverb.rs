@@ -30,6 +30,9 @@ pub struct Acoustics {
     pub predelay_ms: f32,
     /// Taille relative de la pièce (0,5 à 2) : espacement des échos.
     pub size: f32,
+    /// Part du son renvoyée par les parois (0 à 0,95) : premières
+    /// réflexions. Carrelage : beaucoup ; pièce meublée : peu.
+    pub reflectivity: f32,
 }
 
 /// Préréglages : (nom, RT60, niveau, amortissement, pré-retard, taille).
@@ -43,7 +46,27 @@ pub const PRESETS: &[(&str, f32, f32, f32, f32, f32)] = &[
     ("eglise", 3.5, -8.0, 5_000.0, 40.0, 2.0),
 ];
 
+/// Réflectivité des parois de chaque préréglage.
+const REFLECTIVITY: &[(&str, f32)] = &[
+    ("piece", 0.45),
+    ("salle_de_bain", 0.85),
+    ("couloir", 0.65),
+    ("garage", 0.75),
+    ("entrepot", 0.7),
+    ("tunnel", 0.8),
+    ("eglise", 0.75),
+];
+
 impl Acoustics {
+    /// Réflectivité des parois (0 à 0,95).
+    pub fn with_reflectivity(mut self, r: f32) -> Result<Self, String> {
+        if !r.is_finite() || !(0.0..=0.95).contains(&r) {
+            return Err("réflectivité invalide (0 à 0,95)".into());
+        }
+        self.reflectivity = r;
+        Ok(self)
+    }
+
     /// `piece`, `salle_de_bain`, `couloir`, `garage`, `entrepot`, `tunnel`,
     /// `eglise` (ou en anglais : room, bathroom, hallway, garage, warehouse,
     /// tunnel, church).
@@ -64,6 +87,7 @@ impl Acoustics {
             damping,
             predelay_ms,
             size,
+            reflectivity: REFLECTIVITY.iter().find(|r| r.0 == n).map_or(0.6, |r| r.1),
         })
     }
 
@@ -72,7 +96,7 @@ impl Acoustics {
         if !(ok(rt60, 0.1, 8.0) && ok(wet_db, -40.0, 0.0) && ok(damping, 500.0, 16_000.0) && ok(predelay_ms, 0.0, 100.0) && ok(size, 0.5, 2.0)) {
             return Err("acoustique invalide : rt60 0,1 à 8 s, wet -40 à 0 dB, damping 500 à 16000 Hz, predelay 0 à 100 ms, size 0,5 à 2".into());
         }
-        Ok(Acoustics { name: "sur mesure".into(), rt60, wet_db, damping, predelay_ms, size })
+        Ok(Acoustics { name: "sur mesure".into(), rt60, wet_db, damping, predelay_ms, size, reflectivity: 0.6 })
     }
 }
 

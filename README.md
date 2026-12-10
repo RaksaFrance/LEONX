@@ -647,16 +647,16 @@ on("voiceTalking", |e: voice::VoiceTalking| { /* e.player, e.talking, e.target *
   Une pièce ne bloque pas le son : pour une pièce fermée, on pose aussi un mur
   de même forme.
 
-  | Acoustique | RT60 | Niveau | Pré-retard |
-  |---|---|---|---|
-  | `piece` | 0,4 s | −14 dB | 4 ms |
-  | `salle_de_bain` | 0,9 s | −9 dB | 3 ms |
-  | `couloir` | 0,8 s | −12 dB | 8 ms |
-  | `garage` | 1,6 s | −10 dB | 15 ms |
-  | `entrepot` | 2,8 s | −9 dB | 30 ms |
-  | `tunnel` | 2,2 s | −8 dB | 20 ms |
-  | `eglise` | 3,5 s | −8 dB | 40 ms |
-  | sur mesure | 0,1 à 8 s | −40 à 0 dB | 0 à 100 ms |
+  | Acoustique | RT60 | Niveau | Pré-retard | Réflectivité |
+  |---|---|---|---|---|
+  | `piece` | 0,4 s | −14 dB | 4 ms | 0,45 |
+  | `salle_de_bain` | 0,9 s | −9 dB | 3 ms | 0,85 |
+  | `couloir` | 0,8 s | −12 dB | 8 ms | 0,65 |
+  | `garage` | 1,6 s | −10 dB | 15 ms | 0,75 |
+  | `entrepot` | 2,8 s | −9 dB | 30 ms | 0,7 |
+  | `tunnel` | 2,2 s | −8 dB | 20 ms | 0,8 |
+  | `eglise` | 3,5 s | −8 dB | 40 ms | 0,75 |
+  | sur mesure | 0,1 à 8 s | −40 à 0 dB | 0 à 100 ms | 0 à 0,95 (`reflect`) |
 
   - **Quelles pièces sonnent.** La voix fait sonner la pièce de l'orateur.
     Si l'auditeur est ailleurs, cette traîne lui arrive étouffée par les murs.
@@ -667,6 +667,22 @@ on("voiceTalking", |e: voice::VoiceTalking| { /* e.player, e.talking, e.target *
     diffuse. Le RT60 est mesuré sous 1 kHz : à moins de 7 % du réglage.
   - **Coût.** Au plus 4 pièces sonnent à la fois. Une pièce est libérée quand
     sa traîne est éteinte.
+- **Premières réflexions** : quand l'orateur et l'auditeur sont dans la même
+  pièce, chacune de ses six faces (quatre murs, sol, plafond) renvoie un écho
+  quelques millisecondes après la voix. Ce sont ces échos qui donnent la
+  taille de la pièce, et où l'on s'y trouve : contre un mur, au milieu.
+  - **Calcul** (méthode des sources images) : le reflet de l'orateur est placé
+    de l'autre côté de chaque face, comme dans un miroir.
+    - Le retard vient du chemin en plus, à 343 m/s.
+    - Le volume vaut la réflectivité × distance directe / distance du reflet.
+    - La direction est celle du reflet, placée en stéréo comme la voix 3D.
+    - Les échos de plus de 150 ms sont laissés à la traîne.
+  - **Couleur du son.** Les échos s'ajoutent à la voix sans la rendre beaucoup
+    plus forte : ils renforcent certaines fréquences et en creusent d'autres.
+    Mesuré dans une salle de bain : échos seuls à −6 dB de la voix, volume
+    total +0,3 dB.
+  - **Pas de clic.** Quand quelqu'un bouge, on passe de l'ancien jeu d'échos
+    au nouveau en fondu, et les parois amortissent les aigus comme la traîne.
 - **Réglages du joueur** : écho, bruit et gain automatique réglables à part ;
   voix 3D et effets activables séparément, volume de
   la radio et du téléphone à part de la proximité. Rien de tout cela ne passe
@@ -694,6 +710,7 @@ voice::add_room(&voice::VoiceRoom {          // le même garage résonne
     heading: 0.0, acoustics: json!("garage"),
 })?;
 let ici = voice::current_room();            // Some(CurrentRoom { name: "garage", rt60, .. })
+voice::set_reflections_enabled(false);      // pas d'échos des parois (la traîne reste)
 voice::set_processing(Some(false), Some("high"), None)?; // casque : pas d'écho ; bruit fort
 let a = voice::audio();                     // a.transmitting, a.input_level, a.echo_cancel…
 ```
@@ -702,7 +719,7 @@ Exemple : `leonx-voix`.
 - `/radio <canal>|off` ; les canaux 900 à 999 demandent `leonx.radio.services`.
 - `/appel <joueur>`, `/decrocher`, `/raccrocher`.
 - `/muet <joueur>` (permission `command.muet`).
-- Côté client : `/portee`, `/micro vad|ptt|off`, `/sourdine <joueur> [%]`, `/volradio <%>`, `/effets 3d|radio on|off`, `/traitement echo|gain on|off`, `/traitement bruit off|faible|moyen|fort|max`, `/murs [on|off]`, `/murs reverb on|off`, et un panneau qui montre qui parle.
+- Côté client : `/portee`, `/micro vad|ptt|off`, `/sourdine <joueur> [%]`, `/volradio <%>`, `/effets 3d|radio on|off`, `/traitement echo|gain on|off`, `/traitement bruit off|faible|moyen|fort|max`, `/murs [on|off]`, `/murs reverb on|off`, `/murs echos on|off`, et un panneau qui montre qui parle.
 
 Dans le client de test (`--audio` ouvre le micro et le haut-parleur) :
 - `!micro on|off|liste|ptt|vad`, `!ptt [canal]` (touche parler) ;
@@ -717,7 +734,7 @@ Dans le client de test (`--audio` ouvre le micro et le haut-parleur) :
 - `!perte <%>` simule des pertes réseau, `!volume <joueur> <%>` ;
 - `!placer <x> <y> [cap]` place le joueur, `!effets 3d|radio|murs on|off`, `!volradio <%>` ;
 - `!mur <x1> <y1> <x2> <y2> [matière]` pose un mur de 4 m de haut, `!piece <x1> <y1> <x2> <y2> <acoustique>` une pièce,
-  `!murs` les liste, `!murs effacer`, `!effets reverb on|off` ; les enregistrements donnent la durée audible (traîne comprise) ;
+  `!murs` les liste, `!murs effacer`, `!effets reverb|reflexions on|off`, `!voix` liste les échos de chaque orateur ; les enregistrements donnent la durée audible (traîne comprise) ;
   `!voix` dit combien chaque orateur est étouffé et par combien de parois ;
 - les enregistrements sont en stéréo et donnent le niveau de chaque oreille ;
 - `!portee <n>` change la portée ;
@@ -877,6 +894,7 @@ Le futur client dans le jeu réutilisera le même moteur avec les natives de GTA
 - [x] Suppression d'écho et de bruit, gain automatique du micro
 - [x] Occlusion de la voix par les murs (géométrie décrite par les resources, habitacles de véhicules)
 - [x] Réverbération des pièces (acoustiques décrites par les resources)
+- [x] Premières réflexions (sources images, échos des six faces de la pièce)
 - [ ] Occlusion et pièces tirées des collisions du jeu lui-même (demande le client GTA VI)
 - [ ] Rendu graphique de l'interface dans le jeu (aujourd'hui : rendu texte du client de test)
 - [ ] Client dans le jeu, quand une version PC de GTA VI existera

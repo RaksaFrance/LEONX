@@ -193,22 +193,26 @@ pub fn start() {
     load_walls();
 
     // `/murs` : murs et pièces connus, effet sur ceux qui parlent ;
-    // `/murs on|off` (occlusion), `/murs reverb on|off` (réverbération).
+    // `/murs on|off` (occlusion), `/murs reverb on|off` (réverbération),
+    // `/murs echos on|off` (premières réflexions).
     command("murs", |c| {
         match (c.args.first().map(String::as_str), c.args.get(1).map(String::as_str)) {
             (Some("on"), _) => voice::set_occlusion_enabled(true),
             (Some("off"), _) => voice::set_occlusion_enabled(false),
             (Some("reverb"), Some("on")) => voice::set_reverb_enabled(true),
             (Some("reverb"), Some("off")) => voice::set_reverb_enabled(false),
+            (Some("echos"), Some("on")) => voice::set_reflections_enabled(true),
+            (Some("echos"), Some("off")) => voice::set_reflections_enabled(false),
             _ => {}
         }
         let a = voice::audio();
         let mut msg = format!(
-            "Murs : {}, pièces : {} ; voix étouffée par les murs : {}, réverbération : {}. Vous êtes {}.",
+            "Murs : {}, pièces : {} ; voix étouffée par les murs : {}, réverbération : {}, échos : {}. Vous êtes {}.",
             a.walls,
             a.rooms,
             if a.occlusion { "oui" } else { "non" },
             if a.reverb { "oui" } else { "non" },
+            if a.reflections { "oui" } else { "non" },
             voice::current_room().map_or("dehors".to_string(), |r| format!("dans : {} (RT60 {:.1} s)", r.name, r.rt60))
         );
         for (id, _) in TALKING.with(|t| t.borrow().clone()) {

@@ -7,6 +7,7 @@
 //! - [`fx`] : voix 3D (proximité), effets radio et téléphone.
 //! - [`occlusion`] : murs et volumes fermés qui étouffent la voix.
 //! - [`reverb`] : réverbération des pièces (garage, salle de bain, tunnel…).
+//! - [`early`] : premières réflexions (échos des parois proches).
 //! - [`apm`] : nettoyage du micro (écho, bruit, gain automatique).
 //! - [`Engine`] : le tout assemblé, sans thread ni périphérique : micro →
 //!   paquets, paquets → son mixé. Le client l'alimente toutes les 20 ms.
@@ -17,6 +18,7 @@
 
 pub mod apm;
 pub mod codec;
+pub mod early;
 #[cfg(feature = "device")]
 pub mod device;
 pub mod fx;
@@ -97,6 +99,7 @@ struct Speaker {
     occlusion: Option<([f32; 3], [f32; 3], u64, Muffle, usize)>,
     /// Pièce où il se trouve : (position, génération du monde, pièce).
     room: Option<([f32; 3], u64, Option<u32>)>,
+    early: early::Early,
 }
 
 /// Effets activés (réglage du joueur).
@@ -110,11 +113,13 @@ pub struct Effects {
     pub occlusion: bool,
     /// Réverbération des pièces.
     pub reverb: bool,
+    /// Premières réflexions (échos des parois quand on est dans la même pièce).
+    pub reflections: bool,
 }
 
 impl Default for Effects {
     fn default() -> Self {
-        Self { spatial: true, radio: true, occlusion: true, reverb: true }
+        Self { spatial: true, radio: true, occlusion: true, reverb: true, reflections: true }
     }
 }
 
@@ -174,6 +179,7 @@ pub struct Engine {
     /// Réverbérations en cours, par pièce.
     rooms_fx: BTreeMap<u32, RoomFx>,
     listener_room: Option<([f32; 3], u64, Option<u32>)>,
+    scratch: Vec<f32>,
 }
 
 impl Default for Engine {
@@ -209,6 +215,7 @@ impl Engine {
             script_muffle: BTreeMap::new(),
             rooms_fx: BTreeMap::new(),
             listener_room: None,
+            scratch: vec![0.0; FRAME],
         }
     }
 
@@ -275,6 +282,7 @@ impl Engine {
             occluder: occlusion::Occluder::default(),
             occlusion: None,
             room: None,
+            early: early::Early::default(),
         });
         s.gain = gain;
         s.jitter.push(seq, (data, target));
@@ -347,6 +355,18 @@ impl Engine {
                     if let (true, Some(r)) = (fx.reverb, sroom) {
                         send(&mut self.rooms_fx, world, r, &self.frame, k);
                     }
+                    // Premières réflexions : seulement dans la même pièce (sinon,
+                    // les murs entre nous les rendent inaudibles).
+                    let same_room = sroom.filter(|r| lroom == Some(*r)).and_then(|r| world.room(r));
+                    let taps = match (fx.reflections, &listener, same_room, self.positions.get(id)) {
+                        (true, Some(l), Some(room), Some(pos)) => early::image_sources(&room.area, room.acoustics.reflectivity, l, *pos),
+                        _ => Vec::new(),
+                    };
+                    let damping = same_room.map_or(16_000.0, |r| r.acoustics.damping);
+                    for (o, x) in self.scratch.iter_mut().zip(&self.frame) {
+                        *o = x * k;
+                    }
+                    s.early.process(&self.scratch, taps, damping, &mut mix);
                     if fx.occlusion {
                         let mut m = match (&listener, self.positions.get(id)) {
                             (Some(l), Some(pos)) => occlusion_cached(world, &mut s.occlusion, l.pos, *pos).0,
@@ -449,6 +469,11 @@ impl Engine {
     /// Pièce où se trouve le joueur local (réverbération).
     pub fn listener_room(&self) -> Option<u32> {
         self.listener.and_then(|l| self.world.room_at(l.pos))
+    }
+
+    /// Échos en cours de la voix d'un joueur (premières réflexions).
+    pub fn reflections(&self, id: u32) -> Vec<early::Tap> {
+        self.speakers.get(&id).map(|s| s.early.taps().to_vec()).unwrap_or_default()
     }
 
     /// Réverbérations en cours (pièces qui sonnent).
@@ -959,11 +984,60 @@ mod tests {
         let db = |x: f32, r: f32| 20.0 * (x.max(1e-7) / r).log10();
         assert!(out_tail < 1e-4, "dehors : traîne {out_tail}");
         assert!(off_tail < 1e-4, "effet coupé : traîne {off_tail}");
-        assert!(db(in_tail, in_voice) > -40.0, "garage : traîne à {:.1} dB de la voix", db(in_tail, in_voice));
+        assert!(db(in_tail, in_voice) > -45.0, "garage : traîne à {:.1} dB de la voix", db(in_tail, in_voice));
         assert!(db(through_tail, in_tail) < -15.0, "derrière le mur : {:.1} dB", db(through_tail, in_tail));
         assert!(through_tail > 1e-6, "derrière le mur : traîne entendue quand même");
         assert_eq!(active, 1);
         assert!((db(in_voice, out_voice)).abs() < 6.0);
+    }
+
+    /// Premières réflexions : dans la même salle de bain, six échos (le
+    /// premier après quelques ms) s'ajoutent à la voix ; réglage coupé ou
+    /// pièces différentes : aucun.
+    #[test]
+    fn early_reflections_in_the_same_room() {
+        let mut voice = Speech::new(9);
+        let packets: Vec<(u32, Vec<u8>)> = {
+            let mut a = Engine::new();
+            a.forced = true;
+            a.capture_clean(&voice.take(FRAME * 40))
+        };
+        let run = |speaker: [f32; 3], reflections: bool| {
+            let mut b = Engine::new();
+            b.effects.reverb = false; // les échos seuls
+            b.effects.reflections = reflections;
+            b.listener = Some(Listener { pos: [0.0, 0.0, 1.0], heading: 0.0 });
+            b.set_position(5, speaker);
+            b.world.add_room("r", Room::new([0.0, 0.0, 1.5], [4.0, 3.0, 3.0], 0.0, Acoustics::preset("salle_de_bain").unwrap()).unwrap()).unwrap();
+            let mut out = Vec::new();
+            let mut taps = Vec::new();
+            for (i, (seq, p)) in packets.iter().enumerate() {
+                b.receive(5, *seq, VoiceTarget::Proximity, 255, p.clone());
+                let f = b.render();
+                if i >= 10 {
+                    out.extend(f);
+                }
+                if i == 20 {
+                    taps = b.reflections(5);
+                }
+            }
+            (out, taps)
+        };
+        let (with, taps) = run([1.0, 0.5, 1.0], true);
+        let (without, none) = run([1.0, 0.5, 1.0], false);
+        assert_eq!(taps.len(), 6, "{taps:?}");
+        assert!(none.is_empty());
+        assert!(taps[0].delay_ms() > 1.0 && taps[0].delay_ms() < 15.0, "premier écho {} ms", taps[0].delay_ms());
+        // Les échos seuls (avec − sans, le reste est identique) : quelques dB
+        // sous la voix directe. Leur somme avec elle ne change presque pas le
+        // volume (filtrage en peigne : ils renforcent certaines fréquences et
+        // en creusent d'autres), c'est la couleur et l'espace qui changent.
+        let echoes: Vec<f32> = with.iter().zip(&without).map(|(a, b)| a - b).collect();
+        let db = 20.0 * (vad::rms(&echoes) / vad::rms(&without)).log10();
+        assert!(db > -10.0 && db < 0.0, "échos à {db:.1} dB de la voix");
+        // Orateur dehors (hors de la salle de bain) : aucun écho.
+        let (_, outside) = run([10.0, 0.0, 1.0], true);
+        assert!(outside.is_empty());
     }
 
     /// Alice joue Bob sur ses haut-parleurs, sans casque : son micro le

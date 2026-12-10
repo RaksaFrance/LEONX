@@ -1606,6 +1606,9 @@ pub mod voice {
         /// Pièces connues du client (toutes resources).
         #[serde(default)]
         pub rooms: usize,
+        /// Premières réflexions (échos des parois, réglage du joueur).
+        #[serde(default)]
+        pub reflections: bool,
     }
 
     /// Client : une pièce qui résonne (zone de réverbération). Elle ne
@@ -1618,7 +1621,8 @@ pub mod voice {
         pub heading: f32,
         /// `piece`, `salle_de_bain`, `couloir`, `garage`, `entrepot`,
         /// `tunnel`, `eglise`, ou `{ "rt60": 1.2, "wet": -10, "damping":
-        /// 5000, "predelay": 10, "size": 1 }`.
+        /// 5000, "predelay": 10, "size": 1, "reflect": 0.6 }` (`reflect` :
+        /// part du son renvoyée par les parois, 0 à 0,95, pour les échos).
         pub acoustics: Value,
     }
 
@@ -1643,6 +1647,12 @@ pub mod voice {
     /// Client : pièce où se trouve le joueur local (None : dehors).
     pub fn current_room() -> Option<CurrentRoom> {
         call::<Option<CurrentRoom>>("GetVoiceRoom", Value::Null).ok().flatten()
+    }
+
+    /// Client : premières réflexions, les échos des parois (réglage du
+    /// joueur, activées par défaut).
+    pub fn set_reflections_enabled(on: bool) {
+        report(call::<Value>("SetVoiceEffects", json!({ "reflections": on })));
     }
 
     /// Client : réverbération des pièces (réglage du joueur, activée par défaut).

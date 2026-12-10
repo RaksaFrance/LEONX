@@ -168,10 +168,17 @@ impl Wall {
         Wall::new(center, [len, thickness, height], heading, material)
     }
 
-    fn to_local(&self, p: [f32; 3]) -> [f32; 3] {
+    /// Point dans le repère de la boîte (centre à l'origine, axes de la boîte).
+    pub fn to_local(&self, p: [f32; 3]) -> [f32; 3] {
         let (s, c) = self.heading.to_radians().sin_cos();
         let (x, y) = (p[0] - self.center[0], p[1] - self.center[1]);
         [c * x + s * y, -s * x + c * y, p[2] - self.center[2]]
+    }
+
+    /// Point du repère de la boîte vers le monde.
+    pub fn from_local(&self, q: [f32; 3]) -> [f32; 3] {
+        let (s, c) = self.heading.to_radians().sin_cos();
+        [self.center[0] + c * q[0] - s * q[1], self.center[1] + s * q[0] + c * q[1], self.center[2] + q[2]]
     }
 
     fn contains_local(&self, p: [f32; 3]) -> bool {
