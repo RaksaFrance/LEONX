@@ -24,8 +24,10 @@ de leur forum et de guides d'hébergeurs (sources en fin de page). Les protectio
 | Usurpation d'identité (pseudo ou identifiant d'un autre joueur) | Vol de personnage, de droits admin | Identifiant dérivé d'une clé Ed25519, prouvé par signature d'un défi aléatoire à chaque connexion ; données liées à l'identifiant, pas au pseudo | fait |
 | Commande d'administration lancée par un joueur | Triche, sanctions abusives | Commandes réservées vérifiées par le serveur avant l'appel du script (permission `command.<nom>`) | fait |
 | Panique du code Rust du serveur (bug) | Crash complet | Les natives ne paniquent pas sur une entrée de script (arguments validés) ; le verrou de l'état ne peut pas être « empoisonné » | fait |
-| Spam d'entités (objets, véhicules) par des tricheurs | Limites d'entités atteintes, crash | Quotas d'entités par joueur, création validée par le serveur | avec les entités |
-| Modèles invalides ou modifiés (ex. un véhicule déguisé en hélicoptère) | Crash des autres joueurs | Liste blanche des modèles côté serveur, vérification du type | avec les entités |
+| Spam d'entités (objets, véhicules) par des tricheurs | Limites d'entités atteintes, crash | Seul le serveur crée des entités (un client ne peut rien faire apparaître) ; quotas global et par resource (`max_entities`, `max_per_resource`) ; entités supprimées à l'arrêt de leur resource | fait |
+| Modèles invalides ou modifiés (ex. un véhicule déguisé en hélicoptère) | Crash des autres joueurs | Noms de modèles validés et liste blanche optionnelle (`[entities] models`) ; type d'entité fixé par le serveur à la création | fait |
+| Client qui déplace l'entité d'un autre ou la « téléporte » | Véhicules volés, désynchronisation | Seul le joueur propriétaire (conducteur ou le plus proche) envoie la position ; vitesse vérifiée, sinon le véhicule est replacé | fait |
+| State bags remplis par un client | Mémoire, désynchronisation | State bags écrits par le serveur seulement ; clés, valeurs et nombre de clés bornés | fait |
 
 ## Côté client
 

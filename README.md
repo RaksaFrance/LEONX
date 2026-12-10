@@ -27,6 +27,10 @@ serveur, launcher, client et scripts.
 - **Framework de jeu `leonx-core`** (équivalent Rust de QBCore / ESX) : personnages persistants,
   argent liquide et banque, métiers avec grades et salaires, inventaire au poids, exports pour
   les autres resources. `leonx-shop` montre une resource qui s'appuie dessus.
+- **Entités et véhicules** créés par le serveur seulement, avec propriété réseau (le
+  conducteur, sinon le joueur le plus proche simule l'entité), places validées par le
+  serveur, verrouillage, et *state bags* répliqués (équivalent de `Entity(x).state` et
+  `GlobalState`). `leonx-vehicles` en donne un exemple complet.
 - **Base de données** SQLite intégrée (`db::execute`, `db::query`), avec délai maximal par requête.
 - **Stabilité** : les causes de crash connues de FiveM sont traitées une par une, voir
   [docs/stabilite.md](docs/stabilite.md). Commande console `perf` pour le profilage.
@@ -243,6 +247,47 @@ La resource `leonx-admin` donne les mêmes outils en jeu aux joueurs autorisés 
 - La connexion est authentifiée mais pas chiffrée. Le mot de passe du serveur
   circule en clair : ce n'est pas une protection forte.
 
+### Entités, véhicules et state bags
+
+Sur FiveM, n'importe quel client peut faire apparaître un véhicule, ce qui ouvre
+la porte au spam d'entités et aux modèles piégés. Sur LEONX, **seul le serveur
+crée des entités** : le client demande, un script serveur décide.
+
+```rust
+// Serveur
+let car = entities::create_vehicle("sultan", pos, 90.0)?;   // quota + modèle vérifiés
+car.state().set("plate", "LX00042");                       // répliqué aux clients proches
+car.set_locked(true);
+player.put_in_vehicle(car, 0)?;                             // place 0 = conducteur
+global_state().set("vehicles", 12);
+
+// Client
+if let Some(v) = entities::closest_vehicle(client::position(), 10.0) {
+    client::enter_vehicle(v.entity(), 1);                   // le serveur valide
+}
+let plate: Option<String> = car.state().get("plate");
+```
+
+- **Propriété réseau** : l'entité est simulée par son conducteur, sinon par son
+  propriétaire actuel s'il est encore proche, sinon par le joueur le plus proche.
+  Seul ce joueur peut en envoyer la position, et le serveur vérifie la vitesse
+  (`max_vehicle_speed`) : au-delà, le véhicule est replacé.
+- **Portée** : chaque joueur ne reçoit que les entités à moins de `cull_distance`
+  (`entityStreamIn` / `entityStreamOut` côté client).
+- **Places** : le serveur refuse une place occupée, un véhicule verrouillé
+  (state bag `locked`) ou trop loin (`enter_distance`). Événements
+  `enteredVehicle` et `leftVehicle` des deux côtés.
+- **State bags** : écrits par le serveur, en lecture seule côté client. Au plus
+  128 clés par sac, 64 caractères par clé, 16 Ko par valeur. Événement client
+  `stateBagChanged`.
+- Les entités d'une resource sont supprimées quand elle s'arrête : pas de
+  véhicules fantômes après un `restart`.
+
+Natives serveur : `CreateEntity`, `DeleteEntity`, `GetEntity`, `GetEntities`,
+`SetEntityPosition`, `SetState`, `GetState`, `SetPedIntoVehicle`,
+`TaskLeaveVehicle`, `GetVehiclePedIsIn`. Côté client : `GetEntities`,
+`GetEntity`, `GetState`, `EnterVehicle`, `LeaveVehicle`, `GetLocalVehicle`.
+
 ### Scripts client
 
 À la connexion, le serveur envoie la liste des scripts client avec leur empreinte
@@ -257,9 +302,12 @@ donc rien faire sur le PC du joueur en dehors des natives client :
 | `players` | joueurs à proximité (synchronisés) |
 | `trigger_server`, `on_server` | événements réseau |
 | `add_chat`, `notify`, `say` | chat et notifications |
+| `enter_vehicle`, `leave_vehicle`, `vehicle` | véhicules (validés par le serveur) |
+| `entities::all`, `entities::closest_vehicle` | entités à proximité |
 
 Événements client : `playerJoined`, `playerLeft`, `chatMessage` (annulable : masque
-le message), `teleported`, `tick`, `onResourceStart/Stop`.
+le message), `teleported`, `tick`, `onResourceStart/Stop`, `entityStreamIn/Out`,
+`entityOwnerChanged`, `enteredVehicle`, `leftVehicle`, `stateBagChanged`.
 
 Dans le client de test, ces natives agissent sur un joueur simulé. Le futur client
 GTA VI les branchera sur le vrai personnage.
@@ -280,6 +328,7 @@ resources/
   leonx-core          framework de jeu (argent, métiers, inventaire)
   leonx-shop          exemple de resource dépendant de leonx-core
   leonx-admin         modération en jeu : kick, ban, goto, bring, annonce
+  leonx-vehicles      véhicules : /car, /dv, /lock, /entrer, /sortir, plaques
 docs/
   stabilite.md        causes de crash FiveM et protections LEONX
 ```
@@ -299,6 +348,7 @@ docs/
 | `whitelist` | false | seuls les joueurs ayant `leonx.join` entrent |
 | `[rate_limit]` | voir fichier | débit des messages, événements et chat ; taille max d'un événement |
 | `[permissions]` | voir fichier | groupes, héritage, membres (voir plus haut) |
+| `[entities]` | voir fichier | quotas, modèles autorisés, vitesse max des véhicules, distance pour monter |
 
 Le moteur de scripts est générique : le serveur lui fournit ses *natives*
 (`GetPlayers`, `SetPlayerPosition`, `TriggerClientEvent`…) via le trait `Natives`.
@@ -316,7 +366,7 @@ Le futur client dans le jeu réutilisera le même moteur avec les natives de GTA
 - [x] Permissions par groupes, commandes réservées, bannissements
 - [ ] Chiffrement de la connexion (aujourd'hui : authentifiée mais en clair)
 - [ ] Comptes LEONX centralisés (aujourd'hui : une clé par PC, voir limites)
-- [ ] Entités et véhicules, propriété réseau, state bags
+- [x] Entités et véhicules, propriété réseau, state bags
 - [ ] Client dans le jeu, quand une version PC de GTA VI existera
 
 ## Licence

@@ -29,8 +29,8 @@ pub use serde_json::{self, json, Value};
 pub mod prelude {
     pub use crate::events::*;
     pub use crate::{
-        call, cancel_event, client, command, command_restricted, convar, db, debug, emit, error, every, export, exports, info, on, on_net,
-        resource_name, server, warn, CommandCtx, Player, Vec3,
+        call, cancel_event, client, command, command_restricted, convar, db, debug, emit, entities, error, every, export, exports,
+        global_state, info, on, on_net, resource_name, server, warn, CommandCtx, Entity, Player, StateBag, Vec3,
     };
     pub use serde::{Deserialize, Serialize};
     pub use serde_json::{json, Value};
@@ -641,6 +641,27 @@ pub mod client {
         call("GetNearbyPlayers", Value::Null).unwrap_or_default()
     }
 
+    /// Entités à portée (véhicules, objets…), synchronisées par le serveur.
+    pub fn entities() -> Vec<entities::EntityInfo> {
+        entities::all(None)
+    }
+
+    /// Demande au serveur de monter dans un véhicule (il vérifie distance,
+    /// verrou et place ; le résultat arrive par l'événement `enteredVehicle`).
+    pub fn enter_vehicle(vehicle: Entity, seat: u8) {
+        report(call::<Value>("EnterVehicle", json!({ "id": vehicle.0, "seat": seat })));
+    }
+
+    pub fn leave_vehicle() {
+        report(call::<Value>("LeaveVehicle", Value::Null));
+    }
+
+    /// Véhicule et place du joueur local.
+    pub fn vehicle() -> Option<(Entity, u8)> {
+        let v: Value = call("GetLocalVehicle", Value::Null).ok()?;
+        Some((Entity(v["vehicle"].as_u64()? as u32), v["seat"].as_u64()? as u8))
+    }
+
     /// Envoie un événement au serveur (`TriggerServerEvent`). Le serveur doit
     /// l'avoir déclaré avec [`on_net`](crate::on_net).
     pub fn trigger_server(event: &str, payload: impl Serialize) {
@@ -724,6 +745,35 @@ pub mod events {
         pub name: String,
     }
 
+    /// `enteredVehicle` / `leftVehicle`. Côté client, `source` vaut 0 (joueur local).
+    #[derive(Deserialize, Debug, Clone)]
+    pub struct VehicleSeat {
+        #[serde(default)]
+        pub source: u32,
+        pub vehicle: u32,
+        pub seat: u8,
+    }
+
+    impl VehicleSeat {
+        pub fn vehicle(&self) -> Entity {
+            Entity(self.vehicle)
+        }
+    }
+
+    /// Client : `stateBagChanged`. `bag` vaut `"global"`, `{"player": id}` ou `{"entity": id}`.
+    #[derive(Deserialize, Debug, Clone)]
+    pub struct StateBagChanged {
+        pub bag: Value,
+        pub key: String,
+        pub value: Value,
+    }
+
+    /// Client : `entityStreamOut`.
+    #[derive(Deserialize, Debug, Clone)]
+    pub struct EntityGone {
+        pub id: u32,
+    }
+
     /// Client : le serveur a téléporté le joueur local.
     #[derive(Deserialize, Debug, Clone)]
     pub struct Teleported {
@@ -752,4 +802,180 @@ pub mod events {
         fn id_(&self) -> u32 { self.source }
     }
     player_accessor!(PlayerJoining, PlayerDropped, ChatMessage);
+}
+
+// --- Entités et state bags ------------------------------------------------------
+
+/// Entité réseau (véhicule, objet, PNJ), désignée par son id.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Entity(pub u32);
+
+impl Entity {
+    pub fn id(self) -> u32 {
+        self.0
+    }
+
+    /// État actuel, `None` si l'entité n'existe plus (ou est hors de portée, côté client).
+    pub fn info(self) -> Option<entities::EntityInfo> {
+        call::<Option<entities::EntityInfo>>("GetEntity", json!({ "id": self.0 })).ok().flatten()
+    }
+
+    pub fn exists(self) -> bool {
+        self.info().is_some()
+    }
+
+    pub fn position(self) -> Option<Vec3> {
+        self.info().map(|i| i.pos)
+    }
+
+    /// Serveur : déplace l'entité (ses occupants suivent).
+    pub fn set_position(self, pos: Vec3, heading: Option<f32>) {
+        report(call::<Value>("SetEntityPosition", json!({ "id": self.0, "pos": pos, "heading": heading })));
+    }
+
+    /// Serveur : supprime l'entité (les occupants descendent).
+    pub fn delete(self) -> bool {
+        call("DeleteEntity", json!({ "id": self.0 })).unwrap_or(false)
+    }
+
+    /// Données répliquées de l'entité.
+    pub fn state(self) -> StateBag {
+        StateBag(json!({ "entity": self.0 }))
+    }
+
+    /// Serveur : verrouille le véhicule (personne ne peut monter de lui-même).
+    pub fn set_locked(self, locked: bool) {
+        self.state().set("locked", locked);
+    }
+
+    pub fn is_locked(self) -> bool {
+        self.state().get::<bool>("locked").unwrap_or(false)
+    }
+}
+
+/// Données répliquées par le serveur vers les clients (`state bags` de FiveM).
+/// Le serveur écrit, les clients lisent : un client ne peut pas modifier un
+/// state bag (il passe par un événement que le serveur valide).
+#[derive(Debug, Clone)]
+pub struct StateBag(Value);
+
+impl StateBag {
+    pub fn get<T: DeserializeOwned>(&self, key: &str) -> Option<T> {
+        let v: Value = call("GetState", json!({ "bag": self.0, "key": key })).ok()?;
+        serde_json::from_value(v).ok()
+    }
+
+    /// Serveur seulement.
+    pub fn set(&self, key: &str, value: impl Serialize) {
+        let value = serde_json::to_value(value).unwrap_or(Value::Null);
+        report(call::<Value>("SetState", json!({ "bag": self.0, "key": key, "value": value })));
+    }
+
+    /// Serveur seulement.
+    pub fn remove(&self, key: &str) {
+        report(call::<Value>("SetState", json!({ "bag": self.0, "key": key, "value": null })));
+    }
+}
+
+/// State bag global du serveur (`GlobalState` de FiveM).
+pub fn global_state() -> StateBag {
+    StateBag(json!("global"))
+}
+
+impl Player {
+    /// Données répliquées du joueur (visibles par tous les clients).
+    pub fn state(self) -> StateBag {
+        StateBag(json!({ "player": self.0 }))
+    }
+
+    /// Véhicule et place du joueur.
+    pub fn vehicle(self) -> Option<(Entity, u8)> {
+        let v: Value = call("GetVehiclePedIsIn", json!({ "id": self.0 })).ok()?;
+        Some((Entity(v["vehicle"].as_u64()? as u32), v["seat"].as_u64()? as u8))
+    }
+
+    /// Serveur : installe le joueur dans un véhicule (sans contrôle de distance
+    /// ni de verrou). Place 0 = conducteur.
+    pub fn put_in_vehicle(self, vehicle: Entity, seat: u8) -> Result<(), String> {
+        call::<Value>("SetPedIntoVehicle", json!({ "id": self.0, "vehicle": vehicle.0, "seat": seat })).map(|_| ())
+    }
+
+    pub fn leave_vehicle(self) -> bool {
+        call("TaskLeaveVehicle", json!({ "id": self.0 })).unwrap_or(false)
+    }
+}
+
+/// Création et liste des entités (serveur).
+pub mod entities {
+    use super::*;
+
+    #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+    #[serde(rename_all = "lowercase")]
+    pub enum Kind {
+        Vehicle,
+        Object,
+        Ped,
+    }
+
+    #[derive(Deserialize, Debug, Clone)]
+    pub struct EntityInfo {
+        pub id: u32,
+        pub kind: Kind,
+        pub model: String,
+        pub pos: Vec3,
+        pub heading: f32,
+        /// Propriétaire réseau (le client qui la simule).
+        pub owner: Option<u32>,
+        /// Occupant de chaque place (0 = conducteur).
+        #[serde(default)]
+        pub seats: Vec<Option<u32>>,
+        /// Resource qui l'a créée (serveur).
+        #[serde(default)]
+        pub resource: String,
+    }
+
+    impl EntityInfo {
+        pub fn entity(&self) -> Entity {
+            Entity(self.id)
+        }
+
+        pub fn driver(&self) -> Option<Player> {
+            self.seats.first().copied().flatten().map(Player)
+        }
+    }
+
+    /// Crée une entité. Elle appartient à la resource : elle disparaît quand
+    /// celle-ci s'arrête. `seats` : véhicules seulement (4 par défaut).
+    pub fn create(kind: Kind, model: &str, pos: Vec3, heading: f32, seats: Option<u8>) -> Result<Entity, String> {
+        call::<u32>("CreateEntity", json!({ "kind": kind, "model": model, "pos": pos, "heading": heading, "seats": seats }))
+            .map(Entity)
+    }
+
+    /// `CreateVehicle`.
+    pub fn create_vehicle(model: &str, pos: Vec3, heading: f32) -> Result<Entity, String> {
+        create(Kind::Vehicle, model, pos, heading, None)
+    }
+
+    /// `CreateObject`.
+    pub fn create_object(model: &str, pos: Vec3, heading: f32) -> Result<Entity, String> {
+        create(Kind::Object, model, pos, heading, None)
+    }
+
+    /// Serveur : toutes les entités ; client : celles à portée. Filtrées par
+    /// type si `kind` est donné.
+    pub fn all(kind: Option<Kind>) -> Vec<EntityInfo> {
+        call("GetEntities", json!({ "kind": kind })).unwrap_or_default()
+    }
+
+    /// Le véhicule le plus proche de `pos` à moins de `radius` mètres.
+    pub fn closest_vehicle(pos: Vec3, radius: f32) -> Option<EntityInfo> {
+        let d = |v: &EntityInfo| {
+            let (dx, dy, dz) = (v.pos.x - pos.x, v.pos.y - pos.y, v.pos.z - pos.z);
+            (dx * dx + dy * dy + dz * dz).sqrt()
+        };
+        all(Some(Kind::Vehicle))
+            .into_iter()
+            .filter(|v| v.kind == Kind::Vehicle && d(v) <= radius)
+            .min_by(|a, b| d(a).total_cmp(&d(b)))
+    }
 }

@@ -1,0 +1,17 @@
+[package]
+name = "leonx-vehicles"
+description = "Véhicules : apparition, entrée/sortie, verrouillage, plaques (state bags)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+server = ["dep:leonx-sdk"]
+client = ["dep:leonx-sdk"]
+
+[dependencies]
+leonx-sdk = { workspace = true, optional = true }

@@ -10,7 +10,7 @@ cull_distance = 500.0 # mètres : au-delà, les joueurs ne sont pas synchronisé
 resources_dir = "dist/resources"
 # Équivalent de `ensure` dans FiveM. Les dépendances (par exemple le
 # framework leonx-core) sont démarrées automatiquement avant.
-resources = ["leonx-core", "leonx-shop", "leonx-admin", "basic-commands"]
+resources = ["leonx-core", "leonx-shop", "leonx-admin", "leonx-vehicles", "basic-commands"]
 
 # --- Accès ---
 # Chaque joueur a un identifiant `license:…` lié à une clé créée sur son PC
@@ -43,6 +43,15 @@ chat_burst = 6.0
 max_event_payload = 16384 # octets
 violations_before_kick = 100
 
+# --- Entités (véhicules, objets, PNJ) ---
+# Seul le serveur crée des entités : un client ne peut rien faire apparaître.
+[entities]
+max_entities = 4096       # total sur le serveur
+max_per_resource = 1024   # par resource (anti boucle de création)
+models = []               # modèles autorisés ; vide = tous les noms valides
+max_vehicle_speed = 120.0 # m/s : au-delà, le véhicule est replacé
+enter_distance = 10.0     # mètres : distance max pour monter dans un véhicule
+
 [convars]
 motd = "Bienvenue sur LEONX !"
 
@@ -56,11 +65,14 @@ motd = "Bienvenue sur LEONX !"
 allow = ["leonx.join"]
 
 [permissions.groups.moderator]
-allow = ["command.kick", "command.goto", "command.bring", "command.tp", "command.annonce", "command.groupes"]
+allow = ["command.kick", "command.goto", "command.bring", "command.tp", "command.annonce", "command.groupes", "command.dv"]
 
 [permissions.groups.admin]
 inherits = ["moderator"]
 allow = ["command", "leonx"]    # toutes les commandes, toutes les permissions leonx.*
+
+[permissions.groups.vip]          # exemple : faire apparaître des véhicules
+allow = ["command.car"]
 
 [permissions.players]
 # "license:0123456789abcdef0123456789abcdef01234567" = ["admin"]

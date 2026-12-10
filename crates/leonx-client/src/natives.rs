@@ -3,7 +3,7 @@
 //! Elles agissent ici sur un joueur simulé. Le futur client GTA VI fournira
 //! les mêmes natives, branchées sur le moteur du jeu.
 
-use leonx_protocol::{ClientMsg, Vec3};
+use leonx_protocol::{Bag, ClientMsg, EntityId, EntityInfo, EntityKind, PlayerId, Vec3};
 use leonx_script_host::Natives;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
@@ -21,6 +21,36 @@ pub struct RemotePlayer {
     pub visible: bool,
 }
 
+/// Entité connue du client (à portée).
+pub struct ClientEntity {
+    pub kind: EntityKind,
+    pub model: String,
+    pub pos: Vec3,
+    pub heading: f32,
+    pub owner: Option<PlayerId>,
+    pub seats: Vec<Option<PlayerId>>,
+    pub state: BTreeMap<String, String>,
+}
+
+impl ClientEntity {
+    pub fn new(e: EntityInfo) -> Self {
+        Self {
+            kind: e.kind,
+            model: e.model,
+            pos: e.pos,
+            heading: e.heading,
+            owner: e.owner,
+            seats: e.seats,
+            state: e.state.into_iter().collect(),
+        }
+    }
+
+    pub fn to_json(&self, id: EntityId) -> Value {
+        json!({ "id": id, "kind": self.kind, "model": self.model, "pos": self.pos, "heading": self.heading,
+                "owner": self.owner, "seats": self.seats })
+    }
+}
+
 pub struct ClientState {
     pub local_id: u32,
     pub pos: Vec3,
@@ -33,6 +63,11 @@ pub struct ClientState {
     /// Limite les événements envoyés par les scripts (en dessous de celle du
     /// serveur, pour ne pas se faire expulser).
     pub server_events: TokenBucket,
+    pub entities: BTreeMap<EntityId, ClientEntity>,
+    /// Véhicule et place du joueur local.
+    pub vehicle: Option<(EntityId, u8)>,
+    pub global_state: BTreeMap<String, String>,
+    pub player_states: BTreeMap<PlayerId, BTreeMap<String, String>>,
 }
 
 /// Seau à jetons : débit moyen avec rafales.
@@ -142,6 +177,61 @@ impl Natives for ClientNatives {
                 Ok(Value::Null)
             }
             "GetGameTimer" => Ok(json!(s.started.elapsed().as_millis() as u64)),
+            "GetEntities" => {
+                #[derive(Deserialize)]
+                struct A {
+                    kind: Option<EntityKind>,
+                }
+                let A { kind } = args(a)?;
+                Ok(json!(s
+                    .entities
+                    .iter()
+                    .filter(|(_, e)| kind.is_none_or(|k| e.kind == k))
+                    .map(|(id, e)| e.to_json(*id))
+                    .collect::<Vec<_>>()))
+            }
+            "GetEntity" => {
+                #[derive(Deserialize)]
+                struct A {
+                    id: EntityId,
+                }
+                let A { id } = args(a)?;
+                Ok(s.entities.get(&id).map(|e| e.to_json(id)).unwrap_or(Value::Null))
+            }
+            "GetState" => {
+                #[derive(Deserialize)]
+                struct A {
+                    bag: Bag,
+                    key: String,
+                }
+                let A { bag, key } = args(a)?;
+                let value = match bag {
+                    Bag::Global => s.global_state.get(&key),
+                    Bag::Player(id) => s.player_states.get(&id).and_then(|b| b.get(&key)),
+                    Bag::Entity(id) => s.entities.get(&id).and_then(|e| e.state.get(&key)),
+                };
+                Ok(value.and_then(|v| serde_json::from_str(v).ok()).unwrap_or(Value::Null))
+            }
+            "SetState" => Err("les state bags sont en lecture seule côté client : passez par un événement serveur".into()),
+            "EnterVehicle" => {
+                #[derive(Deserialize)]
+                struct A {
+                    id: EntityId,
+                    #[serde(default)]
+                    seat: u8,
+                }
+                let A { id, seat } = args(a)?;
+                s.out.send(ClientMsg::EnterVehicle { id, seat }).map_err(|_| "déconnecté".to_string())?;
+                Ok(Value::Null)
+            }
+            "LeaveVehicle" => {
+                s.out.send(ClientMsg::LeaveVehicle).map_err(|_| "déconnecté".to_string())?;
+                Ok(Value::Null)
+            }
+            "GetLocalVehicle" => Ok(match s.vehicle {
+                Some((vehicle, seat)) => json!({ "vehicle": vehicle, "seat": seat }),
+                None => Value::Null,
+            }),
             other => Err(format!("native inconnue `{other}`")),
         }
     }

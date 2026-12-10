@@ -36,6 +36,33 @@ pub fn visible_sets(states: &[PlayerState], radius: f32) -> Vec<Vec<usize>> {
         .collect()
 }
 
+/// Pour chaque centre (joueur), les indices des `points` (entités) à moins de
+/// `radius` mètres. Même principe : seules les cases voisines sont parcourues.
+pub fn points_near(centers: &[Vec3], points: &[Vec3], radius: f32) -> Vec<Vec<usize>> {
+    let cell = radius.max(1.0);
+    let key = |p: Vec3| ((p.x / cell).floor() as i32, (p.y / cell).floor() as i32);
+    let mut grid: HashMap<(i32, i32), Vec<usize>> = HashMap::with_capacity(points.len());
+    for (i, p) in points.iter().enumerate() {
+        grid.entry(key(*p)).or_default().push(i);
+    }
+    let r2 = radius * radius;
+    centers
+        .iter()
+        .map(|c| {
+            let (cx, cy) = key(*c);
+            let mut near = Vec::new();
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    if let Some(cell) = grid.get(&(cx + dx, cy + dy)) {
+                        near.extend(cell.iter().copied().filter(|&j| dist2(points[j], *c) <= r2));
+                    }
+                }
+            }
+            near
+        })
+        .collect()
+}
+
 fn dist2(a: Vec3, b: Vec3) -> f32 {
     let (dx, dy, dz) = (a.x - b.x, a.y - b.y, a.z - b.z);
     dx * dx + dy * dy + dz * dz
@@ -70,6 +97,18 @@ mod tests {
             expected.sort();
             got.sort();
             assert_eq!(got, expected, "joueur {i}");
+        }
+
+        // Mêmes positions vues comme entités : comparaison avec la force brute.
+        let points: Vec<Vec3> = states.iter().map(|s| s.pos).collect();
+        let centers = &points[..50];
+        let near = points_near(centers, &points, radius);
+        for (i, c) in centers.iter().enumerate() {
+            let mut expected: Vec<usize> = (0..points.len()).filter(|&j| points[j].distance(*c) <= radius).collect();
+            let mut got = near[i].clone();
+            expected.sort();
+            got.sort();
+            assert_eq!(got, expected, "centre {i}");
         }
     }
 }

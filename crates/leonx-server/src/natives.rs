@@ -5,7 +5,8 @@
 
 use crate::db::Database;
 use crate::world::World;
-use leonx_protocol::{PlayerId, ServerMsg, Vec3};
+use crate::entities::{Entity, NewEntity};
+use leonx_protocol::{Bag, EntityId, EntityKind, PlayerId, ServerMsg, Vec3};
 use leonx_script_host::Natives;
 use parking_lot::Mutex;
 use serde::de::DeserializeOwned;
@@ -121,6 +122,8 @@ impl Natives for ServerNatives {
                 if !pos.is_finite() {
                     return Err("position invalide".into());
                 }
+                // Téléporter un joueur le fait descendre de son véhicule.
+                w.unseat(id);
                 let p = w.players.get_mut(&id).expect("vérifié ci-dessus");
                 p.pos = pos;
                 p.grant_move_grace(Duration::from_secs(2));
@@ -181,6 +184,98 @@ impl Natives for ServerNatives {
                 w.pending_drops.push((id, reason));
                 Ok(Value::Null)
             }
+            // --- Entités -------------------------------------------------
+            "CreateEntity" => {
+                #[derive(Deserialize)]
+                struct A {
+                    kind: EntityKind,
+                    model: String,
+                    pos: Vec3,
+                    #[serde(default)]
+                    heading: f32,
+                    seats: Option<u8>,
+                }
+                let A { kind, model, pos, heading, seats } = args(a)?;
+                let cfg = w.config.entities.clone();
+                let n = NewEntity { resource, kind, model: &model, pos, heading, seats };
+                Ok(json!(w.entities.create(&cfg, n)?))
+            }
+            "DeleteEntity" => {
+                let Id { id } = args(a)?;
+                Ok(json!(w.delete_entity(id)))
+            }
+            "GetEntity" => {
+                let Id { id } = args(a)?;
+                Ok(w.entities.get(id).map(entity_json).unwrap_or(Value::Null))
+            }
+            "GetEntities" => {
+                #[derive(Deserialize)]
+                struct A {
+                    kind: Option<EntityKind>,
+                }
+                let A { kind } = args(a)?;
+                let list: Vec<Value> =
+                    w.entities.iter().filter(|e| kind.is_none_or(|k| e.kind == k)).map(entity_json).collect();
+                Ok(json!(list))
+            }
+            "SetEntityPosition" => {
+                #[derive(Deserialize)]
+                struct A {
+                    id: EntityId,
+                    pos: Vec3,
+                    heading: Option<f32>,
+                }
+                let A { id, pos, heading } = args(a)?;
+                w.teleport_entity(id, pos, heading)?;
+                Ok(Value::Null)
+            }
+            "SetState" => {
+                #[derive(Deserialize)]
+                struct A {
+                    bag: Bag,
+                    key: String,
+                    value: Value,
+                }
+                let A { bag, key, value } = args(a)?;
+                let value = (!value.is_null()).then(|| value.to_string());
+                w.set_state(bag, &key, value)?;
+                Ok(Value::Null)
+            }
+            "GetState" => {
+                #[derive(Deserialize)]
+                struct A {
+                    bag: Bag,
+                    key: String,
+                }
+                let A { bag, key } = args(a)?;
+                Ok(w.get_state(bag, &key)?.and_then(|v| serde_json::from_str(&v).ok()).unwrap_or(Value::Null))
+            }
+            "SetPedIntoVehicle" => {
+                #[derive(Deserialize)]
+                struct A {
+                    id: PlayerId,
+                    vehicle: EntityId,
+                    #[serde(default)]
+                    seat: u8,
+                }
+                let A { id, vehicle, seat } = args(a)?;
+                require(&w, id)?;
+                w.unseat(id);
+                w.seat(id, vehicle, seat, false)?;
+                Ok(Value::Null)
+            }
+            "TaskLeaveVehicle" => {
+                let Id { id } = args(a)?;
+                Ok(json!(w.unseat(id).is_some()))
+            }
+            "GetVehiclePedIsIn" => {
+                let Id { id } = args(a)?;
+                require(&w, id)?;
+                Ok(match w.entities.seat_of(id) {
+                    Some((vehicle, seat)) => json!({ "vehicle": vehicle, "seat": seat }),
+                    None => Value::Null,
+                })
+            }
             "GetConvar" => {
                 #[derive(Deserialize)]
                 struct A {
@@ -229,4 +324,18 @@ impl ServerNatives {
         self.world.lock().pending_drops.push((id, msg));
         Ok(Value::Null)
     }
+}
+
+/// Vue d'une entité pour les scripts.
+fn entity_json(e: &Entity) -> Value {
+    json!({
+        "id": e.id,
+        "kind": e.kind,
+        "model": e.model,
+        "pos": e.pos,
+        "heading": e.heading,
+        "owner": e.owner,
+        "seats": e.seats,
+        "resource": e.resource,
+    })
 }

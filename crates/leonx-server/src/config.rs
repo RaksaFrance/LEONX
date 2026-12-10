@@ -41,6 +41,7 @@ pub struct Config {
     /// Liste blanche : seuls les joueurs ayant la permission `leonx.join` entrent.
     pub whitelist: bool,
     pub permissions: crate::perms::PermissionsConfig,
+    pub entities: crate::entities::EntityConfig,
 }
 
 /// Limites de débit par joueur (protection contre le flood).
@@ -102,6 +103,7 @@ impl Default for Config {
             password: String::new(),
             whitelist: false,
             permissions: Default::default(),
+            entities: Default::default(),
         }
     }
 }

@@ -16,7 +16,7 @@ use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Incrémenté à chaque changement incompatible du protocole.
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 /// Port de jeu par défaut. Le port HTTP (infos du serveur) est `port + 1`.
 pub const DEFAULT_PORT: u16 = 30120;
 /// Taille maximale d'une trame envoyée par le serveur.
@@ -26,6 +26,8 @@ pub const MAX_FRAME_LEN: usize = 1024 * 1024;
 pub const MAX_CLIENT_FRAME_LEN: usize = 64 * 1024;
 
 pub type PlayerId = u32;
+/// Identifiant réseau d'une entité (véhicule, objet, PNJ), attribué par le serveur.
+pub type EntityId = u32;
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Default)]
 pub struct Vec3 {
@@ -60,6 +62,11 @@ pub enum ClientMsg {
     Ping { t: u64 },
     /// Réponse au défi `ServerMsg::Challenge` (voir [`auth`]).
     Auth { public_key: [u8; 32], signature: Vec<u8>, password: Option<String> },
+    /// Position d'une entité dont ce client est propriétaire réseau (refusée sinon).
+    EntityPosition { id: EntityId, pos: Vec3, heading: f32 },
+    /// Demande à monter dans un véhicule (le serveur vérifie distance, verrou, place).
+    EnterVehicle { id: EntityId, seat: u8 },
+    LeaveVehicle,
 }
 
 /// Messages envoyés par le serveur au client.
@@ -69,7 +76,8 @@ pub enum ServerMsg {
     Rejected { reason: String },
     PlayerJoined { id: PlayerId, name: String },
     PlayerLeft { id: PlayerId },
-    Snapshot { tick: u64, players: Vec<PlayerState> },
+    /// Positions des joueurs et entités à portée.
+    Snapshot { tick: u64, players: Vec<PlayerState>, entities: Vec<EntityPos> },
     Chat { from: Option<String>, text: String },
     /// Équivalent de `TriggerClientEvent`.
     ClientEvent { name: String, payload: String },
@@ -83,6 +91,18 @@ pub enum ServerMsg {
     /// Envoyé après `Hello` si la version est bonne : le client doit signer
     /// `nonce` (voir [`auth`]). `password` : le serveur demande un mot de passe.
     Challenge { nonce: [u8; 32], password: bool },
+    /// Une entité entre dans la zone du joueur (ou vient d'être créée) : état complet.
+    EntityCreated { entity: EntityInfo },
+    /// L'entité sort de la zone du joueur ou a été supprimée.
+    EntityRemoved { id: EntityId },
+    /// Nouveau propriétaire réseau (celui qui simule l'entité).
+    EntityOwner { id: EntityId, owner: Option<PlayerId> },
+    /// Position imposée par le serveur (script, correction anti-triche).
+    EntityTeleport { id: EntityId, pos: Vec3, heading: f32 },
+    /// Place d'un véhicule occupée ou libérée.
+    Seat { vehicle: EntityId, seat: u8, player: Option<PlayerId> },
+    /// Valeur d'un state bag modifiée (`None` : clé supprimée). Valeur en JSON.
+    StateBag { bag: Bag, key: String, value: Option<String> },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -90,6 +110,46 @@ pub struct PlayerState {
     pub id: PlayerId,
     pub pos: Vec3,
     pub heading: f32,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum EntityKind {
+    Vehicle,
+    Object,
+    Ped,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct EntityPos {
+    pub id: EntityId,
+    pub pos: Vec3,
+    pub heading: f32,
+}
+
+/// État complet d'une entité, envoyé quand elle entre dans la zone d'un joueur.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct EntityInfo {
+    pub id: EntityId,
+    pub kind: EntityKind,
+    pub model: String,
+    pub pos: Vec3,
+    pub heading: f32,
+    pub owner: Option<PlayerId>,
+    /// Occupant de chaque place (0 = conducteur). Vide hors véhicules.
+    pub seats: Vec<Option<PlayerId>>,
+    /// State bag de l'entité : clé → valeur JSON.
+    pub state: Vec<(String, String)>,
+}
+
+/// Propriétaire d'un state bag (données répliquées par le serveur, à la
+/// manière des state bags de FiveM).
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum Bag {
+    Global,
+    Player(PlayerId),
+    Entity(EntityId),
 }
 
 /// Script client d'une resource.
@@ -217,7 +277,7 @@ mod size_tests {
         let players: Vec<PlayerState> = (0..32)
             .map(|i| PlayerState { id: i, pos: Vec3::new(i as f32 * 10.5, -250.25, 31.0), heading: 180.0 })
             .collect();
-        let msg = ServerMsg::Snapshot { tick: 123_456, players };
+        let msg = ServerMsg::Snapshot { tick: 123_456, players, entities: Vec::new() };
         let binary = postcard::to_stdvec(&msg).unwrap().len();
         let json = serde_json::to_vec(&msg).unwrap().len();
         assert!(binary * 3 < json, "binaire {binary} octets, JSON {json} octets");

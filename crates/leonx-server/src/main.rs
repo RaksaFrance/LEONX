@@ -5,6 +5,7 @@
 mod access;
 mod config;
 mod db;
+mod entities;
 mod grid;
 mod natives;
 mod net;
@@ -14,13 +15,13 @@ mod world;
 
 use config::Config;
 use db::Database;
-use leonx_protocol::{auth, ClientMsg, PlayerId, PlayerState, ServerMsg};
+use leonx_protocol::{auth, ClientMsg, EntityId, EntityPos, PlayerId, PlayerState, ServerMsg};
 use leonx_script_host::{Manifest, ScriptHost};
 use natives::ServerNatives;
 use net::GameEvent;
 use parking_lot::{Mutex, MutexGuard};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -34,6 +35,8 @@ const MAX_CHAT_LEN: usize = 256;
 const SPAWN_GRACE: Duration = Duration::from_secs(5);
 /// Tolérance de déplacement (mètres) pour la gigue réseau.
 const MOVE_TOLERANCE: f32 = 5.0;
+/// Les propriétaires réseau sont réévalués tous les N ticks.
+const OWNER_EVERY_TICKS: u64 = 10;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -115,7 +118,7 @@ async fn main() -> anyhow::Result<()> {
             },
             _ = &mut ctrl_c => break,
         }
-        guarded("déconnexions", || server.process_pending_drops());
+        guarded("déconnexions", || server.process_pending());
     }
 
     tracing::info!("arrêt du serveur");
@@ -259,6 +262,13 @@ impl Server {
             stopped.extend(self.stop_resource(&dependent));
         }
         self.scripts.unload(name);
+        // Les entités créées par la resource disparaissent avec elle.
+        {
+            let mut w = self.world();
+            for id in w.entities.ids_of_resource(name) {
+                w.delete_entity(id);
+            }
+        }
         self.manifests.remove(name);
         {
             let mut w = self.world();
@@ -280,14 +290,52 @@ impl Server {
 
     fn on_tick(&mut self) {
         self.tick += 1;
+        let cull = self.config.cull_distance;
         let now_ms = {
-            let w = self.world();
+            let mut guard = self.world();
+            let w = &mut *guard;
             let states: Vec<PlayerState> =
                 w.players.values().map(|p| PlayerState { id: p.id, pos: p.pos, heading: p.heading }).collect();
-            let visible = grid::visible_sets(&states, self.config.cull_distance);
+            let positions: Vec<(PlayerId, leonx_protocol::Vec3)> = states.iter().map(|s| (s.id, s.pos)).collect();
+
+            // Portée des entités : chaque client apprend celles qui arrivent
+            // près de lui et oublie celles qui s'éloignent.
+            let scope = w.entities.scope(&positions, cull);
+            let mut reliable = Vec::new();
+            for ((pid, _), visible) in positions.iter().zip(&scope) {
+                let Some(p) = w.players.get_mut(pid) else { continue };
+                let now_visible: HashSet<EntityId> = visible.iter().copied().collect();
+                let gone: Vec<EntityId> = p.known.difference(&now_visible).copied().collect();
+                for id in gone {
+                    p.known.remove(&id);
+                    reliable.push((*pid, ServerMsg::EntityRemoved { id }));
+                }
+                for &id in visible {
+                    if p.known.insert(id) {
+                        if let Some(e) = w.entities.get(id) {
+                            reliable.push((*pid, ServerMsg::EntityCreated { entity: e.info() }));
+                        }
+                    }
+                }
+            }
+            for (pid, msg) in reliable {
+                w.send(pid, msg);
+            }
+            if self.tick % OWNER_EVERY_TICKS == 0 {
+                for (id, owner) in w.entities.choose_owners(&positions, cull) {
+                    w.send_to_knowers(id, ServerMsg::EntityOwner { id, owner });
+                }
+            }
+
+            let visible = grid::visible_sets(&states, cull);
             for (i, s) in states.iter().enumerate() {
                 let players = visible[i].iter().map(|&j| states[j].clone()).collect();
-                w.send_unreliable(s.id, ServerMsg::Snapshot { tick: self.tick, players });
+                let entities = scope[i]
+                    .iter()
+                    .filter_map(|&id| w.entities.get(id))
+                    .map(|e| EntityPos { id: e.id, pos: e.pos, heading: e.heading })
+                    .collect();
+                w.send_unreliable(s.id, ServerMsg::Snapshot { tick: self.tick, players, entities });
             }
             w.now_ms()
         };
@@ -366,6 +414,8 @@ impl Server {
                             move_grace_until: now + SPAWN_GRACE,
                             tx,
                             overflowed: false,
+                            state: Default::default(),
+                            known: HashSet::new(),
                         },
                     );
                     w.send(
@@ -378,6 +428,9 @@ impl Server {
                     );
                     let list = w.resource_list_msg();
                     w.send(id, list);
+                    for msg in w.initial_state_msgs(id) {
+                        w.send(id, msg);
+                    }
                     let others: Vec<(PlayerId, String)> =
                         w.players.values().filter(|p| p.id != id).map(|p| (p.id, p.name.clone())).collect();
                     for (other, other_name) in others {
@@ -407,6 +460,16 @@ impl Server {
             ClientMsg::Hello { .. } | ClientMsg::Auth { .. } => {} // seulement pendant la connexion
             ClientMsg::Ping { t } => self.world().send(id, ServerMsg::Pong { t }),
             ClientMsg::Position { pos, heading } => self.on_position(id, pos, heading),
+            ClientMsg::EntityPosition { id: entity, pos, heading } => self.on_entity_position(id, entity, pos, heading),
+            ClientMsg::EnterVehicle { id: vehicle, seat } => {
+                let mut w = self.world();
+                if let Err(e) = w.seat(id, vehicle, seat, true) {
+                    w.send(id, ServerMsg::Chat { from: None, text: format!("Impossible de monter : {e}") });
+                }
+            }
+            ClientMsg::LeaveVehicle => {
+                self.world().unseat(id);
+            }
             ClientMsg::Chat { text } => {
                 let text: String = text.trim().chars().filter(|c| !c.is_control()).take(MAX_CHAT_LEN).collect();
                 if text.is_empty() {
@@ -446,6 +509,10 @@ impl Server {
         if !pos.is_finite() || !heading.is_finite() {
             return;
         }
+        // En véhicule, le joueur est là où est le véhicule.
+        if self.world().entities.seat_of(id).is_some() {
+            return;
+        }
         let max_speed = self.config.max_speed;
         let mut w = self.world();
         let Some(p) = w.players.get_mut(&id) else { return };
@@ -469,6 +536,24 @@ impl Server {
         p.pos = pos;
         p.heading = heading;
         p.last_move = now;
+    }
+
+    /// Position d'une entité envoyée par son propriétaire réseau.
+    fn on_entity_position(&mut self, from: PlayerId, id: EntityId, pos: leonx_protocol::Vec3, heading: f32) {
+        let max_speed = self.config.max_speed;
+        let cfg = self.config.entities.clone();
+        let mut w = self.world();
+        match w.entities.client_move(&cfg, max_speed, from, id, pos, heading) {
+            Ok(()) => {
+                let occupants: Vec<PlayerId> = w.entities.get(id).map(|e| e.occupants().collect()).unwrap_or_default();
+                w.move_occupants(&occupants, pos);
+            }
+            Err(entities::MoveError::Ignored) => {}
+            Err(entities::MoveError::TooFast { back, heading }) => {
+                tracing::warn!("#{from} : déplacement impossible de l'entité #{id}, position corrigée");
+                w.send(from, ServerMsg::EntityTeleport { id, pos: back, heading });
+            }
+        }
     }
 
     /// Exécute `/commande args` (source 0 = console).
@@ -497,6 +582,8 @@ impl Server {
     fn drop_player(&mut self, id: PlayerId, reason: &str, kicked: bool) {
         let removed = {
             let mut w = self.world();
+            w.unseat(id);
+            w.entities.forget_owner(id);
             let removed = w.players.remove(&id);
             if let Some(p) = &removed {
                 if kicked {
@@ -515,11 +602,20 @@ impl Server {
         }
     }
 
-    fn process_pending_drops(&mut self) {
-        loop {
-            let drops = std::mem::take(&mut self.world().pending_drops);
-            if drops.is_empty() {
-                break;
+    /// Déconnexions et événements demandés pendant un appel de script.
+    fn process_pending(&mut self) {
+        // Borné : un script qui réagirait à chaque événement en en créant un
+        // autre ne peut pas bloquer la boucle.
+        for _ in 0..64 {
+            let (drops, events) = {
+                let mut w = self.world();
+                (std::mem::take(&mut w.pending_drops), std::mem::take(&mut w.pending_events))
+            };
+            if drops.is_empty() && events.is_empty() {
+                return;
+            }
+            for (name, data) in events {
+                self.scripts.trigger(&name, &data);
             }
             for (id, reason) in drops {
                 self.drop_player(id, &reason, true);
@@ -568,6 +664,7 @@ impl Server {
             "status" => {
                 let w = self.world();
                 tracing::info!("{} joueur(s) sur {}", w.players.len(), self.config.max_players);
+                tracing::info!("{} entité(s) sur {} au maximum", w.entities.len(), self.config.entities.max_entities);
                 for p in w.players.values() {
                     tracing::info!(
                         "  #{} {} {} {} ({:.1}, {:.1}, {:.1})",

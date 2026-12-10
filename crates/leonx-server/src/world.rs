@@ -1,7 +1,9 @@
 use crate::config::Config;
-use leonx_protocol::{ClientResource, PlayerId, ServerMsg, Vec3};
+use crate::entities::{Entities, StateBag};
+use leonx_protocol::{Bag, ClientResource, EntityId, PlayerId, ServerMsg, Vec3};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -24,6 +26,10 @@ pub struct Player {
     pub tx: Sender<ServerMsg>,
     /// File d'envoi pleine : le joueur va être déconnecté.
     pub overflowed: bool,
+    /// State bag du joueur (répliqué à tous).
+    pub state: StateBag,
+    /// Entités que son client connaît (à portée).
+    pub known: HashSet<EntityId>,
 }
 
 impl Player {
@@ -47,6 +53,11 @@ pub struct World {
     /// peuvent pas déclencher `playerDropped` pendant leur propre exécution).
     pub pending_drops: Vec<(PlayerId, String)>,
     pub perms: crate::perms::Permissions,
+    pub entities: Entities,
+    pub global_state: StateBag,
+    /// Événements pour les scripts, déclenchés par la boucle de jeu après
+    /// l'appel en cours (une native ne rappelle jamais un script).
+    pub pending_events: Vec<(String, Value)>,
     next_id: PlayerId,
 }
 
@@ -61,6 +72,9 @@ impl World {
             started: Instant::now(),
             pending_drops: Vec::new(),
             perms,
+            entities: Entities::default(),
+            global_state: StateBag::default(),
+            pending_events: Vec::new(),
             next_id: 1,
         }
     }
@@ -133,5 +147,150 @@ impl ClientFile {
     pub fn new(bytes: Vec<u8>) -> Self {
         let hash = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
         Self { hash, bytes: Arc::new(bytes) }
+    }
+}
+
+/// Entités, sièges et state bags.
+impl World {
+    /// Envoie `msg` aux joueurs qui connaissent l'entité.
+    pub fn send_to_knowers(&mut self, id: EntityId, msg: ServerMsg) {
+        let ids: Vec<PlayerId> = self.players.values().filter(|p| p.known.contains(&id)).map(|p| p.id).collect();
+        for p in ids {
+            self.send(p, msg.clone());
+        }
+    }
+
+    /// S'assure que le client de `player` connaît l'entité (avant de lui en parler).
+    fn make_known(&mut self, player: PlayerId, id: EntityId) {
+        let Some(info) = self.entities.get(id).map(|e| e.info()) else { return };
+        if self.players.get_mut(&player).is_some_and(|p| p.known.insert(id)) {
+            self.send(player, ServerMsg::EntityCreated { entity: info });
+        }
+    }
+
+    pub fn set_state(&mut self, bag: Bag, key: &str, value: Option<String>) -> Result<(), String> {
+        let changed = match bag {
+            Bag::Global => self.global_state.set(key, value.clone())?,
+            Bag::Player(id) => {
+                self.players.get_mut(&id).ok_or(format!("joueur {id} introuvable"))?.state.set(key, value.clone())?
+            }
+            Bag::Entity(id) => {
+                self.entities.get_mut(id).ok_or(format!("entité {id} introuvable"))?.state.set(key, value.clone())?
+            }
+        };
+        if changed {
+            let msg = ServerMsg::StateBag { bag, key: key.to_string(), value };
+            match bag {
+                Bag::Global | Bag::Player(_) => self.broadcast(msg),
+                Bag::Entity(id) => self.send_to_knowers(id, msg),
+            }
+        }
+        Ok(())
+    }
+
+    pub fn get_state(&self, bag: Bag, key: &str) -> Result<Option<String>, String> {
+        let b = match bag {
+            Bag::Global => &self.global_state,
+            Bag::Player(id) => &self.players.get(&id).ok_or(format!("joueur {id} introuvable"))?.state,
+            Bag::Entity(id) => &self.entities.get(id).ok_or(format!("entité {id} introuvable"))?.state,
+        };
+        Ok(b.get(key).cloned())
+    }
+
+    /// State bags à envoyer à un joueur qui arrive (global et autres joueurs).
+    pub fn initial_state_msgs(&self, except: PlayerId) -> Vec<ServerMsg> {
+        let mut out: Vec<ServerMsg> = self
+            .global_state
+            .iter()
+            .map(|(k, v)| ServerMsg::StateBag { bag: Bag::Global, key: k.clone(), value: Some(v.clone()) })
+            .collect();
+        for p in self.players.values().filter(|p| p.id != except) {
+            for (k, v) in p.state.iter() {
+                out.push(ServerMsg::StateBag { bag: Bag::Player(p.id), key: k.clone(), value: Some(v.clone()) });
+            }
+        }
+        out
+    }
+
+    /// Fait monter un joueur. `checks` : demande du joueur (distance, verrou
+    /// vérifiés) ; `false` pour un script.
+    pub fn seat(&mut self, player: PlayerId, vehicle: EntityId, seat: u8, checks: bool) -> Result<(), String> {
+        let pos = self.players.get(&player).ok_or(format!("joueur {player} introuvable"))?.pos;
+        let cfg = self.config.entities.clone();
+        self.entities.enter(&cfg, player, pos, vehicle, seat, checks)?;
+        self.make_known(player, vehicle);
+        let vpos = self.entities.get(vehicle).map(|e| e.pos).unwrap_or(pos);
+        if let Some(p) = self.players.get_mut(&player) {
+            p.pos = vpos;
+            p.last_move = Instant::now();
+        }
+        self.send_to_knowers(vehicle, ServerMsg::Seat { vehicle, seat, player: Some(player) });
+        if seat == 0 {
+            self.send_to_knowers(vehicle, ServerMsg::EntityOwner { id: vehicle, owner: Some(player) });
+        }
+        self.pending_events
+            .push(("enteredVehicle".into(), json!({ "source": player, "vehicle": vehicle, "seat": seat })));
+        Ok(())
+    }
+
+    /// Fait descendre un joueur. Renvoie le véhicule et la place.
+    pub fn unseat(&mut self, player: PlayerId) -> Option<(EntityId, u8)> {
+        let (vehicle, seat) = self.entities.leave(player)?;
+        if let Some(p) = self.players.get_mut(&player) {
+            p.grant_move_grace(Duration::from_secs(2));
+        }
+        let msg = ServerMsg::Seat { vehicle, seat, player: None };
+        self.send_to_knowers(vehicle, msg.clone());
+        if self.players.get(&player).is_some_and(|p| !p.known.contains(&vehicle)) {
+            self.send(player, msg);
+        }
+        self.pending_events
+            .push(("leftVehicle".into(), json!({ "source": player, "vehicle": vehicle, "seat": seat })));
+        Some((vehicle, seat))
+    }
+
+    /// Supprime une entité : occupants descendus, clients prévenus.
+    pub fn delete_entity(&mut self, id: EntityId) -> bool {
+        let Some(occupants) = self.entities.get(id).map(|e| e.occupants().collect::<Vec<_>>()) else {
+            return false;
+        };
+        for p in occupants {
+            self.unseat(p);
+        }
+        self.entities.remove(id);
+        self.send_to_knowers(id, ServerMsg::EntityRemoved { id });
+        for p in self.players.values_mut() {
+            p.known.remove(&id);
+        }
+        true
+    }
+
+    /// Déplace une entité (script) ; ses occupants suivent.
+    pub fn teleport_entity(&mut self, id: EntityId, pos: Vec3, heading: Option<f32>) -> Result<(), String> {
+        if !pos.is_finite() || heading.is_some_and(|h| !h.is_finite()) {
+            return Err("position invalide".into());
+        }
+        let e = self.entities.get_mut(id).ok_or(format!("entité {id} introuvable"))?;
+        e.pos = pos;
+        if let Some(h) = heading {
+            e.heading = h;
+        }
+        e.move_grace_until = Instant::now() + crate::entities::TELEPORT_GRACE;
+        let heading = e.heading;
+        let occupants: Vec<PlayerId> = e.occupants().collect();
+        self.move_occupants(&occupants, pos);
+        self.send_to_knowers(id, ServerMsg::EntityTeleport { id, pos, heading });
+        Ok(())
+    }
+
+    /// Les occupants d'un véhicule sont là où il est.
+    pub fn move_occupants(&mut self, occupants: &[PlayerId], pos: Vec3) {
+        let now = Instant::now();
+        for o in occupants {
+            if let Some(p) = self.players.get_mut(o) {
+                p.pos = pos;
+                p.last_move = now;
+            }
+        }
     }
 }

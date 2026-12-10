@@ -3,7 +3,8 @@
 use crate::natives::{ClientNatives, ClientState, RemotePlayer, TokenBucket};
 use crate::{connect, resources, Session};
 use leonx_protocol::auth::Identity;
-use leonx_protocol::{read_msg, ClientMsg, ClientResource, ServerMsg, Vec3, MAX_FRAME_LEN};
+use crate::natives::ClientEntity;
+use leonx_protocol::{read_msg, Bag, ClientMsg, ClientResource, ServerMsg, Vec3, MAX_FRAME_LEN};
 use leonx_script_host::{CompiledModule, Limits, Manifest, ScriptHost};
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap};
@@ -61,6 +62,10 @@ pub async fn run(server: &str, name: &str, identity: &Identity, password: Option
         out: out.clone(),
         started: Instant::now(),
         server_events: TokenBucket::new(15.0, 30.0),
+        entities: BTreeMap::new(),
+        vehicle: None,
+        global_state: BTreeMap::new(),
+        player_states: BTreeMap::new(),
     }));
     let (ready_tx, mut ready_rx) = mpsc::unbounded_channel::<Prepared>();
     let mut game = Game {
@@ -117,16 +122,40 @@ impl Game {
         ClientNatives::new(self.state.clone())
     }
 
+    /// Position sur le cercle du déplacement simulé, relative à son centre.
+    fn circle(&self) -> (f32, Vec3) {
+        let t = self.start.elapsed().as_secs_f32() * 0.2;
+        (t, Vec3::new(t.cos() * 10.0, t.sin() * 10.0, 0.0))
+    }
+
     fn on_tick(&mut self) {
         // Déplacement simulé en cercle (remplacé par le vrai personnage dans le jeu).
         {
             let mut s = self.state.lock().unwrap();
-            let t = self.start.elapsed().as_secs_f32() * 0.2;
+            let (t, off) = self.circle();
             let c = s.center;
-            s.pos = Vec3::new(c.x + t.cos() * 10.0, c.y + t.sin() * 10.0, c.z);
+            s.pos = Vec3::new(c.x + off.x, c.y + off.y, c.z);
             s.heading = (t.to_degrees() + 90.0) % 360.0;
             let (pos, heading) = (s.pos, s.heading);
-            let _ = s.out.send(ClientMsg::Position { pos, heading });
+            match s.vehicle {
+                // Au volant : le client simule le véhicule et en envoie la position.
+                Some((vehicle, 0)) => {
+                    if let Some(e) = s.entities.get_mut(&vehicle) {
+                        e.pos = pos;
+                        e.heading = heading;
+                    }
+                    let _ = s.out.send(ClientMsg::EntityPosition { id: vehicle, pos, heading });
+                }
+                // Passager : on est là où est le véhicule.
+                Some((vehicle, _)) => {
+                    if let Some(p) = s.entities.get(&vehicle).map(|e| e.pos) {
+                        s.pos = p;
+                    }
+                }
+                None => {
+                    let _ = s.out.send(ClientMsg::Position { pos, heading });
+                }
+            }
         }
         let now_ms = self.start.elapsed().as_millis() as u64;
         self.scripts.trigger("tick", &json!({ "now_ms": now_ms }));
@@ -155,13 +184,27 @@ impl Game {
                 self.scripts.trigger("playerJoined", &json!({ "id": id, "name": name }));
             }
             ServerMsg::PlayerLeft { id } => {
-                let removed = self.state.lock().unwrap().players.remove(&id);
+                let removed = {
+                    let mut s = self.state.lock().unwrap();
+                    s.player_states.remove(&id);
+                    s.players.remove(&id)
+                };
                 let name = removed.map(|p| p.name).unwrap_or_else(|| format!("#{id}"));
                 println!("← {name} est parti");
                 self.scripts.trigger("playerLeft", &json!({ "id": id, "name": name }));
             }
-            ServerMsg::Snapshot { players, .. } => {
+            ServerMsg::Snapshot { players, entities, .. } => {
                 let mut s = self.state.lock().unwrap();
+                let local = s.local_id;
+                for e in entities {
+                    if let Some(known) = s.entities.get_mut(&e.id) {
+                        // Le propriétaire est la référence pour ses propres entités.
+                        if known.owner != Some(local) {
+                            known.pos = e.pos;
+                            known.heading = e.heading;
+                        }
+                    }
+                }
                 for p in s.players.values_mut() {
                     p.visible = false;
                 }
@@ -172,6 +215,60 @@ impl Game {
                         r.visible = true;
                     }
                 }
+            }
+            ServerMsg::EntityCreated { entity } => {
+                let id = entity.id;
+                let e = ClientEntity::new(entity);
+                let data = e.to_json(id);
+                self.state.lock().unwrap().entities.insert(id, e);
+                self.scripts.trigger("entityStreamIn", &data);
+            }
+            ServerMsg::EntityRemoved { id } => {
+                self.state.lock().unwrap().entities.remove(&id);
+                self.scripts.trigger("entityStreamOut", &json!({ "id": id }));
+            }
+            ServerMsg::EntityOwner { id, owner } => {
+                let mut s = self.state.lock().unwrap();
+                let local = s.local_id;
+                if let Some(e) = s.entities.get_mut(&id) {
+                    if owner == Some(local) && e.owner != Some(local) {
+                        println!("[réseau] vous simulez maintenant l'entité #{id} ({})", e.model);
+                    }
+                    e.owner = owner;
+                }
+                drop(s);
+                self.scripts.trigger("entityOwnerChanged", &json!({ "id": id, "owner": owner }));
+            }
+            ServerMsg::EntityTeleport { id, pos, heading } => {
+                let mut s = self.state.lock().unwrap();
+                if let Some(e) = s.entities.get_mut(&id) {
+                    e.pos = pos;
+                    e.heading = heading;
+                }
+                if s.vehicle.is_some_and(|(v, _)| v == id) {
+                    s.center = pos;
+                    s.pos = pos;
+                }
+            }
+            ServerMsg::Seat { vehicle, seat, player } => self.on_seat(vehicle, seat, player),
+            ServerMsg::StateBag { bag, key, value } => {
+                let parsed: serde_json::Value =
+                    value.as_deref().and_then(|v| serde_json::from_str(v).ok()).unwrap_or(serde_json::Value::Null);
+                {
+                    let mut s = self.state.lock().unwrap();
+                    let map = match bag {
+                        Bag::Global => Some(&mut s.global_state),
+                        Bag::Player(id) => Some(s.player_states.entry(id).or_default()),
+                        Bag::Entity(id) => s.entities.get_mut(&id).map(|e| &mut e.state),
+                    };
+                    if let Some(map) = map {
+                        match value {
+                            Some(v) => map.insert(key.clone(), v),
+                            None => map.remove(&key),
+                        };
+                    }
+                }
+                self.scripts.trigger("stateBagChanged", &json!({ "bag": bag, "key": key, "value": parsed }));
             }
             ServerMsg::ClientEvent { name, payload } => {
                 if self.pending.is_empty() {
@@ -236,6 +333,45 @@ impl Game {
 
     /// Termine le chargement initial quand plus rien n'est en attente, puis
     /// rejoue la saisie mise de côté. Renvoie `false` pour quitter.
+    /// Place d'un véhicule occupée ou libérée.
+    fn on_seat(&mut self, vehicle: leonx_protocol::EntityId, seat: u8, player: Option<u32>) {
+        let (_, off) = self.circle();
+        let event = {
+            let mut s = self.state.lock().unwrap();
+            let local = s.local_id;
+            let (model, vpos) = match s.entities.get_mut(&vehicle) {
+                Some(e) => {
+                    if let Some(slot) = e.seats.get_mut(seat as usize) {
+                        *slot = player;
+                    }
+                    (e.model.clone(), Some(e.pos))
+                }
+                None => (format!("#{vehicle}"), None),
+            };
+            if player == Some(local) {
+                s.vehicle = Some((vehicle, seat));
+                if let Some(vpos) = vpos {
+                    // Le déplacement simulé repart de la position du véhicule.
+                    s.center = Vec3::new(vpos.x - off.x, vpos.y - off.y, vpos.z);
+                    s.pos = vpos;
+                }
+                let place = if seat == 0 { "au volant".to_string() } else { format!("place {seat}") };
+                println!("[véhicule] vous êtes dans {model} (#{vehicle}), {place}");
+                Some("enteredVehicle")
+            } else if player.is_none() && s.vehicle == Some((vehicle, seat)) {
+                s.vehicle = None;
+                s.center = Vec3::new(s.pos.x - off.x, s.pos.y - off.y, s.pos.z);
+                println!("[véhicule] vous êtes descendu de {model} (#{vehicle})");
+                Some("leftVehicle")
+            } else {
+                None
+            }
+        };
+        if let Some(event) = event {
+            self.scripts.trigger(event, &json!({ "vehicle": vehicle, "seat": seat }));
+        }
+    }
+
     fn deliver_client_event(&mut self, name: &str, payload: &str) {
         let event = format!("net:{name}");
         if self.scripts.has_subscriber(&event) {
@@ -304,7 +440,22 @@ impl Game {
         let msg = match text {
             "!quit" => return false,
             "!help" => {
-                println!("texte → chat | /cmd → commande | !event nom {{json}} → événement serveur | !scripts | !ping | !id | !quit");
+                println!("texte → chat | /cmd → commande | !event nom {{json}} → événement serveur | !scripts | !ping | !entities | !id | !quit");
+                return true;
+            }
+            "!entities" => {
+                let s = self.state.lock().unwrap();
+                if s.entities.is_empty() {
+                    println!("Aucune entité à portée.");
+                }
+                for (id, e) in &s.entities {
+                    let owner = e.owner.map(|o| format!("#{o}")).unwrap_or_else(|| "serveur".into());
+                    let state: Vec<String> = e.state.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                    println!(
+                        "  #{id} {:?} {} ({:.1}, {:.1}, {:.1}) simulé par {owner} places {:?} {}",
+                        e.kind, e.model, e.pos.x, e.pos.y, e.pos.z, e.seats, state.join(" ")
+                    );
+                }
                 return true;
             }
             "!id" => {
