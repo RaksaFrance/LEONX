@@ -33,7 +33,7 @@ use leonx_net::quinn::{Connection, Endpoint, Incoming, VarInt};
 use leonx_net::{client_unreliable, decode_datagram, encode_datagram, split_snapshot, SeqFilter};
 use leonx_protocol::{
     auth, read_msg, write_msg, ClientMsg, PlayerId, PlayerListEntry, ServerInfo, ServerMsg, MAX_CLIENT_FRAME_LEN,
-    PROTOCOL_VERSION,
+    MAX_VOICE_FRAME, PROTOCOL_VERSION,
 };
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
@@ -139,6 +139,7 @@ struct Limiter {
     all: TokenBucket,
     events: TokenBucket,
     chat: TokenBucket,
+    voice: TokenBucket,
     violations: u32,
     cfg: RateLimit,
 }
@@ -149,6 +150,7 @@ impl Limiter {
             all: TokenBucket::new(cfg.messages_per_sec, cfg.messages_burst),
             events: TokenBucket::new(cfg.events_per_sec, cfg.events_burst),
             chat: TokenBucket::new(cfg.chat_per_sec, cfg.chat_burst),
+            voice: TokenBucket::new(cfg.voice_per_sec, cfg.voice_burst),
             violations: 0,
             cfg: cfg.clone(),
         }
@@ -157,6 +159,14 @@ impl Limiter {
     /// `Ok(true)` : message accepté ; `Ok(false)` : ignoré ;
     /// `Err` : trop d'abus, le joueur doit être expulsé.
     fn check(&mut self, msg: &ClientMsg) -> Result<bool, String> {
+        // Voix : budget à part (50 trames/s en parlant, plus que tout le
+        // reste réuni) ; une trame vide ou trop grosse est un abus.
+        if let ClientMsg::Voice { data, .. } = msg {
+            if !data.is_empty() && data.len() <= MAX_VOICE_FRAME && self.voice.take() {
+                return Ok(true);
+            }
+            return self.violation().map(|_| false);
+        }
         let ok = self.all.take()
             && match msg {
                 ClientMsg::ServerEvent { payload, .. } => {
@@ -321,6 +331,14 @@ async fn handle_connection(
                         }
                     }
                 },
+                // Voix : datagramme seulement. Une trame perdue est moins
+                // gênante qu'une trame en retard (le flux fiable attendrait).
+                msg @ ServerMsg::Voice { .. } => {
+                    if out_conn.max_datagram_size().is_some() {
+                        seq += 1;
+                        let _ = out_conn.send_datagram(encode_datagram(seq, &msg));
+                    }
+                }
                 msg => {
                     let kicked = matches!(msg, ServerMsg::Kicked { .. });
                     if write_msg(&mut wr, &msg).await.is_err() || kicked {
@@ -591,6 +609,30 @@ mod tests {
         assert_eq!(l.check(&big), Ok(false));
         let small = ClientMsg::ServerEvent { name: "x".into(), payload: "1".into() };
         assert_eq!(l.check(&small), Ok(true));
+    }
+
+    #[test]
+    fn voice_has_its_own_budget() {
+        let cfg = RateLimit {
+            messages_per_sec: 0.0,
+            messages_burst: 1.0,
+            voice_per_sec: 0.0,
+            voice_burst: 3.0,
+            ..Default::default()
+        };
+        let mut l = Limiter::new(&cfg);
+        let frame = |n: usize| ClientMsg::Voice { seq: 1, target: leonx_protocol::VoiceTarget::Proximity, data: vec![0; n] };
+        // La voix ne consomme pas le budget général…
+        for _ in 0..3 {
+            assert_eq!(l.check(&frame(80)), Ok(true));
+        }
+        assert_eq!(l.check(&ClientMsg::Ping { t: 0 }), Ok(true));
+        // …et a sa propre limite. Trame vide ou trop grosse : refusée.
+        assert_eq!(l.check(&frame(80)), Ok(false));
+        let mut l = Limiter::new(&RateLimit::default());
+        assert_eq!(l.check(&frame(0)), Ok(false));
+        assert_eq!(l.check(&frame(MAX_VOICE_FRAME + 1)), Ok(false));
+        assert_eq!(l.check(&frame(MAX_VOICE_FRAME)), Ok(true));
     }
 
     #[test]

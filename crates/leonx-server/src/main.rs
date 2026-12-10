@@ -14,6 +14,7 @@ mod perms;
 mod ratelimit;
 mod streaming;
 mod vehicles;
+mod voice;
 mod world;
 
 use config::Config;
@@ -472,6 +473,7 @@ impl Server {
                             health: self.config.combat.player_health.max(1),
                             armor: 0,
                             loadout: Default::default(),
+                            voice: crate::voice::VoiceState::new(&self.config.voice),
                         },
                     );
                     w.send(
@@ -489,6 +491,7 @@ impl Server {
                     }
                     w.send_loadout(id);
                     w.send_health(id, None);
+                    w.send_voice_config(id);
                     let others: Vec<(PlayerId, String)> =
                         w.players.values().filter(|p| p.id != id).map(|p| (p.id, p.name.clone())).collect();
                     for (other, other_name) in others {
@@ -538,6 +541,10 @@ impl Server {
             }
             ClientMsg::SelectWeapon { weapon } => self.on_select_weapon(id, &weapon),
             ClientMsg::Shoot { target, hit, headshot } => self.on_shoot(id, target, hit, headshot),
+            ClientMsg::Voice { seq, target, data } => {
+                self.world().relay_voice(id, seq, target, data);
+            }
+            ClientMsg::VoiceRange { level } => self.world().set_voice_level(id, level),
             ClientMsg::Reload => {
                 let mut w = self.world();
                 let Some(p) = w.players.get_mut(&id) else { return };
@@ -837,6 +844,7 @@ impl Server {
         let removed = {
             let mut w = self.world();
             w.unseat(id);
+            w.leave_call(id);
             w.entities.forget_owner(id);
             for ped in w.entities.stop_following(id) {
                 w.ped_changed(ped);

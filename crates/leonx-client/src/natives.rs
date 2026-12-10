@@ -3,7 +3,7 @@
 //! Elles agissent ici sur un joueur simulé. Le futur client GTA VI fournira
 //! les mêmes natives, branchées sur le moteur du jeu.
 
-use leonx_protocol::{Bag, ClientMsg, EntityId, EntityInfo, EntityKind, PlayerId, StreamAsset, Target, Vec3, VehicleInfo, WeaponSlot};
+use leonx_protocol::{Bag, ClientMsg, EntityId, EntityInfo, EntityKind, PlayerId, StreamAsset, Target, Vec3, VehicleInfo, WeaponSlot, VoiceTarget};
 use leonx_protocol::ped::{PedInfo, TaskJson};
 use leonx_script_host::Natives;
 use serde::de::DeserializeOwned;
@@ -101,6 +101,36 @@ pub struct ClientState {
     pub ui: leonx_ui::Ui,
     /// Dernier avertissement « trop de mises à jour » par resource.
     pub ui_warned: BTreeMap<String, Instant>,
+    /// Chat vocal : état envoyé par le serveur.
+    pub voice: LocalVoice,
+    /// Joueurs entendus en ce moment.
+    pub talking: BTreeMap<PlayerId, Talker>,
+}
+
+/// État vocal du joueur local (message `VoiceConfig`).
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct LocalVoice {
+    pub ranges: Vec<f32>,
+    pub level: u8,
+    pub radio: Option<u32>,
+    pub call: Option<u32>,
+    pub muted: bool,
+}
+
+/// Un joueur qui parle : il « se tait » après `TALK_TIMEOUT` sans trame.
+pub struct Talker {
+    pub last: Instant,
+    pub target: VoiceTarget,
+    pub gain: u8,
+    pub frames: u64,
+}
+
+pub fn target_name(t: VoiceTarget) -> &'static str {
+    match t {
+        VoiceTarget::Proximity => "proximity",
+        VoiceTarget::Radio => "radio",
+        VoiceTarget::Call => "call",
+    }
 }
 
 /// Seau à jetons : débit moyen avec rafales.
@@ -310,6 +340,20 @@ impl Natives for ClientNatives {
                         Err(format!("{e:#}"))
                     }
                 }
+            }
+            "GetLocalVoice" => Ok(json!(s.voice)),
+            "GetTalkingPlayers" => Ok(json!(s.talking.keys().collect::<Vec<_>>())),
+            "SetVoiceRange" => {
+                #[derive(Deserialize)]
+                struct A {
+                    level: u8,
+                }
+                let A { level } = args(a)?;
+                if level as usize >= s.voice.ranges.len() {
+                    return Err(format!("portée inconnue (0 à {})", s.voice.ranges.len().saturating_sub(1)));
+                }
+                s.out.send(ClientMsg::VoiceRange { level }).map_err(|_| "déconnecté".to_string())?;
+                Ok(Value::Null)
             }
             "GetLocalWeapons" => Ok(s.loadout_json()),
             "GetLocalHealth" => Ok(json!({ "health": s.health, "armor": s.armor, "dead": s.health == 0 })),

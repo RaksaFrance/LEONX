@@ -48,6 +48,7 @@ pub struct Config {
     pub server_key: PathBuf,
     pub streaming: crate::streaming::StreamingConfig,
     pub combat: crate::combat::CombatConfig,
+    pub voice: crate::voice::VoiceConfig,
     /// Empreinte du certificat, calculée au démarrage (pas dans le fichier).
     #[serde(skip)]
     pub fingerprint: String,
@@ -66,6 +67,10 @@ pub struct RateLimit {
     /// Messages de chat et commandes, par seconde.
     pub chat_per_sec: f64,
     pub chat_burst: f64,
+    /// Trames de voix par seconde (une trame = 20 ms : 50/s en parlant).
+    /// Comptées à part : la voix ne consomme pas le budget général.
+    pub voice_per_sec: f64,
+    pub voice_burst: f64,
     /// Taille maximale des données d'un événement réseau, en octets.
     pub max_event_payload: usize,
     /// Messages refusés avant expulsion.
@@ -81,6 +86,8 @@ impl Default for RateLimit {
             events_burst: 40.0,
             chat_per_sec: 2.0,
             chat_burst: 6.0,
+            voice_per_sec: 60.0,
+            voice_burst: 100.0,
             max_event_payload: 16 * 1024,
             violations_before_kick: 100,
         }
@@ -116,6 +123,7 @@ impl Default for Config {
             server_key: "leonx-server.key".into(),
             streaming: Default::default(),
             combat: Default::default(),
+            voice: Default::default(),
             fingerprint: String::new(),
         }
     }
@@ -132,6 +140,9 @@ impl Config {
         cfg.tick_rate = cfg.tick_rate.clamp(1, 128);
         cfg.send_queue = cfg.send_queue.max(32);
         cfg.cull_distance = cfg.cull_distance.max(1.0);
+        for issue in cfg.voice.sanitize() {
+            tracing::warn!("{issue}");
+        }
         Ok(cfg)
     }
 

@@ -45,6 +45,10 @@ de leur forum et de guides d'hébergeurs (sources en fin de page). Les protectio
 | Véhicule au moteur détruit qui roule quand même | Triche | Vitesse bornée par le serveur (`dead_engine_speed`) ; une épave ne bouge plus et personne n'y monte | fait |
 | Marge de vitesse ajoutée à chaque message | Un client qui envoie 20 positions par seconde gagne 20 fois la marge | Budget de distance par entité : la vitesse moyenne reste bornée, seule une courte rafale est tolérée | fait |
 | Positions acceptées sans contrôle juste après une correction ou une téléportation | Téléportation libre pendant la « période de grâce » | Pendant une correction, les positions impossibles sont ignorées, jamais acceptées (joueurs et entités) | fait |
+| Écoute de n'importe quel canal vocal (client Mumble modifié qui rejoint la radio de la police ou un canal à l'autre bout de la carte) | Espionnage, triche | Le serveur choisit seul les auditeurs de chaque trame : proximité calculée sur ses positions, canaux radio et appels attribués par les scripts serveur ; le client dit seulement sur quel canal il parle | fait |
+| Canal radio que le joueur s'attribue lui-même | Accès aux canaux réservés | Aucun message réseau ne permet de choisir un canal : seule une native serveur le fait, après les vérifications du script (`leonx.radio.services` dans `leonx-voix`) | fait |
+| Flood de trames vocales | Saturation du serveur et des auditeurs | Limite à part pour la voix (60 trames/s, rafale 100), trames de 512 octets au plus ; excédent jeté, puis expulsion ; file de réception bornée | fait |
+| Serveur vocal séparé qui plante ou se désynchronise (« plus de voix jusqu'à la reconnexion ») | Voix coupée | Pas de serveur vocal à part : la voix passe par la connexion de jeu (QUIC, datagrammes), et l'état vocal est renvoyé au client à chaque changement | fait |
 
 ## Côté client
 

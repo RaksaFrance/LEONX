@@ -30,7 +30,7 @@ pub mod prelude {
     pub use crate::events::*;
     pub use crate::{
         call, cancel_event, client, command, command_restricted, convar, db, debug, emit, entities, error, every, export, exports,
-        global_state, info, on, on_net, resource_name, server, ui, warn, CommandCtx, Entity, Player, StateBag, Vec3,
+        global_state, info, on, on_net, resource_name, server, ui, voice, warn, CommandCtx, Entity, Player, StateBag, Vec3,
     };
     pub use serde::{Deserialize, Serialize};
     pub use serde_json::{json, Value};
@@ -1442,5 +1442,119 @@ pub mod ui {
     /// Événements des panneaux de cette resource (et d'elle seule).
     pub fn on(f: impl FnMut(UiEvent) + 'static) {
         crate::on("ui", f);
+    }
+}
+
+// --- Chat vocal -----------------------------------------------------------------
+
+impl Player {
+    /// Serveur : canal radio du joueur (None : plus de radio). Seul le
+    /// serveur attribue les canaux : un client ne peut pas s'en choisir un.
+    pub fn set_radio(self, channel: Option<u32>) -> Result<(), String> {
+        call::<Value>("SetPlayerRadio", json!({ "id": self.0, "channel": channel })).map(|_| ())
+    }
+
+    pub fn radio(self) -> Option<u32> {
+        self.voice().and_then(|v| v.radio)
+    }
+
+    /// Serveur : rend le joueur muet (plus aucune de ses trames n'est relayée).
+    pub fn set_voice_muted(self, muted: bool) {
+        report(call::<Value>("SetPlayerVoiceMuted", json!({ "id": self.0, "muted": muted })));
+    }
+
+    pub fn voice(self) -> Option<voice::VoiceInfo> {
+        call("GetPlayerVoice", json!({ "id": self.0 })).ok()
+    }
+
+    /// Serveur : le joueur raccroche (l'appel se termine s'il ne reste qu'une personne).
+    pub fn leave_call(self) {
+        report(call::<Value>("LeaveCall", json!({ "id": self.0 })));
+    }
+}
+
+/// Chat vocal. Le serveur relaie la voix et choisit seul qui l'entend :
+/// proximité (portée choisie par le joueur parmi `[voice] ranges`), radio
+/// (canal attribué par un script serveur), appel (créé par un script serveur).
+pub mod voice {
+    use super::*;
+
+    /// Serveur : état vocal d'un joueur.
+    #[derive(Deserialize, Debug, Clone, Default)]
+    pub struct VoiceInfo {
+        /// Portée de proximité actuelle, en mètres.
+        pub range: f32,
+        pub level: u8,
+        pub radio: Option<u32>,
+        pub call: Option<u32>,
+        pub muted: bool,
+    }
+
+    /// Serveur : appel entre ces joueurs (ils quittent leur appel précédent).
+    pub fn start_call(players: &[Player]) -> Result<u32, String> {
+        let ids: Vec<u32> = players.iter().map(|p| p.0).collect();
+        call("StartCall", json!({ "players": ids }))
+    }
+
+    /// Serveur : termine un appel (false s'il n'existe pas).
+    pub fn end_call(call_id: u32) -> bool {
+        call("EndCall", json!({ "call": call_id })).unwrap_or(false)
+    }
+
+    /// Serveur : joueurs sur ce canal radio.
+    pub fn radio_members(channel: u32) -> Vec<Player> {
+        call::<Vec<u32>>("GetRadioMembers", json!({ "channel": channel }))
+            .unwrap_or_default()
+            .into_iter()
+            .map(Player)
+            .collect()
+    }
+
+    /// Serveur : `callStarted` et `callEnded`.
+    #[derive(Deserialize, Debug, Clone)]
+    pub struct CallEvent {
+        pub call: u32,
+        pub players: Vec<u32>,
+    }
+
+    /// Client : état vocal du joueur local (aussi l'événement `voiceConfig`).
+    #[derive(Deserialize, Debug, Clone, Default)]
+    pub struct LocalVoice {
+        pub ranges: Vec<f32>,
+        pub level: u8,
+        pub radio: Option<u32>,
+        pub call: Option<u32>,
+        pub muted: bool,
+    }
+
+    impl LocalVoice {
+        pub fn range(&self) -> f32 {
+            self.ranges.get(self.level as usize).copied().unwrap_or(0.0)
+        }
+    }
+
+    /// Client : `voiceTalking`, quand un joueur commence ou arrête de parler.
+    #[derive(Deserialize, Debug, Clone)]
+    pub struct VoiceTalking {
+        pub player: u32,
+        pub talking: bool,
+        /// `proximity`, `radio` ou `call`.
+        pub target: String,
+    }
+
+    /// Client.
+    pub fn state() -> LocalVoice {
+        call("GetLocalVoice", Value::Null).unwrap_or_default()
+    }
+
+    /// Client : choisit la portée (indice dans `ranges`) ; le serveur confirme
+    /// par `voiceConfig`.
+    pub fn set_range(level: u8) {
+        report(call::<Value>("SetVoiceRange", json!({ "level": level })));
+    }
+
+    /// Client : joueurs qui parlent en ce moment (entendus par le joueur local).
+    pub fn talking() -> Vec<u32> {
+        call("GetTalkingPlayers", Value::Null).unwrap_or_default()
     }
 }

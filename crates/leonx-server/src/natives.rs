@@ -396,6 +396,67 @@ impl Natives for ServerNatives {
                 w.explode(pos, radius, damage, None);
                 Ok(Value::Null)
             }
+            "SetPlayerRadio" => {
+                #[derive(Deserialize)]
+                struct A {
+                    id: PlayerId,
+                    channel: Option<u32>,
+                }
+                let A { id, channel } = args(a)?;
+                w.set_radio(id, channel)?;
+                Ok(Value::Null)
+            }
+            "SetPlayerVoiceMuted" => {
+                #[derive(Deserialize)]
+                struct A {
+                    id: PlayerId,
+                    muted: bool,
+                }
+                let A { id, muted } = args(a)?;
+                w.set_voice_muted(id, muted)?;
+                Ok(Value::Null)
+            }
+            "GetPlayerVoice" => {
+                let Id { id } = args(a)?;
+                require(&w, id)?;
+                let v = &w.players[&id].voice;
+                Ok(json!({
+                    "range": w.config.voice.range(v.level), "level": v.level, "radio": v.radio,
+                    "call": v.call, "muted": v.muted,
+                }))
+            }
+            "GetRadioMembers" => {
+                #[derive(Deserialize)]
+                struct A {
+                    channel: u32,
+                }
+                let A { channel } = args(a)?;
+                let ids: Vec<PlayerId> =
+                    w.players.values().filter(|p| p.voice.radio == Some(channel)).map(|p| p.id).collect();
+                Ok(json!(ids))
+            }
+            "StartCall" => {
+                #[derive(Deserialize)]
+                struct A {
+                    players: Vec<PlayerId>,
+                }
+                let A { players } = args(a)?;
+                Ok(json!(w.start_call(&players)?))
+            }
+            "EndCall" => {
+                #[derive(Deserialize)]
+                struct A {
+                    call: u32,
+                }
+                let A { call } = args(a)?;
+                Ok(json!(w.end_call(call)))
+            }
+            "LeaveCall" => {
+                let Id { id } = args(a)?;
+                require(&w, id)?;
+                w.leave_call(id);
+                Ok(Value::Null)
+            }
             "SetPedHealth" => {
                 #[derive(Deserialize)]
                 struct A {

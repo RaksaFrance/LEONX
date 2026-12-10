@@ -42,6 +42,8 @@ serveur, launcher, client et scripts.
 - **Interface (NUI) sans navigateur** : panneaux décrits en Rust (HUD, menus, formulaires),
   dessinés par le client. Pas de CEF, donc pas d'injection HTML. Échap rend toujours la
   main, et les panneaux d'une resource plantée disparaissent.
+- **Chat vocal** relayé par le serveur, qui choisit seul les auditeurs : proximité (3 portées),
+  radio et appels attribués par les scripts serveur. Débit limité à part. `leonx-voix` en donne un exemple.
 - **Streaming d'assets** : dossier `stream/` des resources, vérifié par le serveur,
   téléchargé en arrière-plan par les joueurs avec reprise et cache vérifié.
 - **Base de données** SQLite intégrée (`db::execute`, `db::query`), avec délai maximal par requête.
@@ -522,6 +524,59 @@ le masquer). `leonx-shop` ouvre un menu d'achat avec `/boutique`, et le serveur
 garde les prix et valide chaque achat. Dans le client de test : `!ui` affiche
 les panneaux en texte, `!clic <bouton>`, `!saisir <champ> <texte>`, `!echap`.
 
+### Chat vocal
+
+Sur FiveM, la voix passe par un serveur Mumble intégré. Les canaux y sont
+choisis par le client : un client modifié peut rejoindre le canal radio de la
+police, ou un canal de proximité à l'autre bout de la carte, et écouter. Le
+serveur Mumble a aussi ses propres plantages et désynchronisations (« voix
+coupée jusqu'à la reconnexion »).
+
+Dans LEONX, la voix passe par la **même connexion QUIC** que le jeu, en
+datagrammes, et **le serveur décide seul qui entend qui**. Le client ne fait
+que dire sur quel canal il parle :
+
+- **proximité** : les joueurs dans la portée choisie (`[voice] ranges`, par
+  défaut chuchoter 3 m, parler 8 m, crier 20 m), avec un volume selon la distance ;
+- **radio** : les joueurs du même canal, **attribué par un script serveur** ;
+- **appel** : les participants d'un appel **créé par un script serveur**.
+
+Un client sans canal radio qui prétend parler à la radio n'est entendu par
+personne. La voix d'un joueur mort ou rendu muet par le serveur n'est pas relayée.
+
+```rust
+// Serveur
+player.set_radio(Some(911))?;          // le script décide de l'accès
+let appel = voice::start_call(&[alice, bob])?;
+player.set_voice_muted(true);          // sanction
+on("callEnded", |e: voice::CallEvent| { /* e.players */ });
+
+// Client
+voice::set_range(2);                   // crier (le serveur confirme)
+on("voiceTalking", |e: voice::VoiceTalking| { /* e.player, e.talking, e.target */ });
+```
+
+- **Codec** : le serveur ne décode rien, il relaie des trames compressées (512
+  octets au plus, Opus 20 ms dans le jeu). Une trame perdue n'est pas
+  renvoyée : en voix, mieux vaut une trame perdue qu'une trame en retard.
+- **Débit** : la voix a sa propre limite (`voice_per_sec` 60, rafale 100),
+  séparée du reste. Un joueur qui parle ne risque donc pas d'être expulsé pour
+  ses positions. Au-delà, les trames sont jetées, puis le joueur est expulsé.
+- **Appels** : un joueur est dans un appel au plus. Un appel réduit à une
+  personne (raccroché, déconnexion) se termine et prévient l'autre.
+
+Exemple : `leonx-voix`.
+- `/radio <canal>|off` ; les canaux 900 à 999 demandent `leonx.radio.services`.
+- `/appel <joueur>`, `/decrocher`, `/raccrocher`.
+- `/muet <joueur>` (permission `command.muet`).
+- Côté client : `/portee`, et un panneau qui montre qui parle.
+
+Dans le client de test :
+- `!parler <s> [proximite|radio|appel]` envoie des trames synthétiques, à 50 par seconde ;
+- `!portee <n>` change la portée ;
+- `!voix` affiche l'état et les compteurs ;
+- `!inonder <n/s>` simule un client modifié.
+
 ### Streaming d'assets (dossier `stream/`)
 
 Comme sur FiveM, une resource peut fournir des fichiers au jeu : modèles,
@@ -620,6 +675,7 @@ resources/
   leonx-vehicles      véhicules : /car, /dv, /lock, /reparer, /entrer, /sortir, /etat, plaques, épaves, stream/
   leonx-pnj           PNJ : vendeur, passants, PNJ de compagnie (/pnj)
   leonx-armes         combat : armes, mort, réapparition, zone protégée
+  leonx-voix          chat vocal : radio, appels, portée, indicateur « parle »
 docs/
   stabilite.md        causes de crash FiveM et protections LEONX
 ```
@@ -638,11 +694,12 @@ docs/
 | `password` | vide | mot de passe du serveur |
 | `whitelist` | false | seuls les joueurs ayant `leonx.join` entrent |
 | `server_key` | `leonx-server.key` | certificat et clé du serveur (créés au premier lancement, à garder) |
-| `[rate_limit]` | voir fichier | débit des messages, événements et chat ; taille max d'un événement |
+| `[rate_limit]` | voir fichier | débit des messages, événements, chat et voix ; taille max d'un événement |
 | `[permissions]` | voir fichier | groupes, héritage, membres (voir plus haut) |
 | `[entities]` | voir fichier | quotas, modèles autorisés, vitesse max des véhicules et des PNJ, nombre de PNJ, distance pour monter ; `[entities.vehicles]` : santé, chocs, explosions |
 | `[streaming]` | voir fichier | tailles max des fichiers streamés, extensions, téléchargements simultanés |
 | `[combat]` | voir fichier | PvP, santé, armure, tolérance des tirs, sanctions, armes |
+| `[voice]` | voir fichier | chat vocal : portées, portée de départ, voix des morts, taille des appels, canaux radio |
 
 Le moteur de scripts est générique : le serveur lui fournit ses *natives*
 (`GetPlayers`, `SetPlayerPosition`, `TriggerClientEvent`…) via le trait `Natives`.
@@ -666,6 +723,8 @@ Le futur client dans le jeu réutilisera le même moteur avec les natives de GTA
 - [x] Combat et armes vérifiés par le serveur (dégâts, cadence, munitions, portée)
 - [x] Dégâts des véhicules (tirs, chocs, moteur, explosions) décidés par le serveur
 - [x] Interface (NUI) sans navigateur : panneaux Rust, focus, isolation, limites
+- [x] Chat vocal relayé par le serveur (proximité, radio, appels)
+- [ ] Capture micro et codec Opus dans le client (aujourd'hui : trames synthétiques du client de test)
 - [ ] Rendu graphique de l'interface dans le jeu (aujourd'hui : rendu texte du client de test)
 - [ ] Client dans le jeu, quand une version PC de GTA VI existera
 

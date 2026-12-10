@@ -1,6 +1,6 @@
 //! Mode interactif : boucle de jeu du client avec scripts.
 
-use crate::natives::{ClientNatives, ClientState, RemotePlayer, TokenBucket};
+use crate::natives::{target_name, ClientNatives, ClientState, RemotePlayer, Talker, TokenBucket};
 use crate::assets::{self, AssetEvent, Downloader};
 use crate::natives::AssetEntry;
 use crate::{connect, resources, Session};
@@ -8,7 +8,7 @@ use leonx_protocol::auth::Identity;
 use crate::natives::ClientEntity;
 use leonx_protocol::ped::{self, Brain, PedTask, TaskJson};
 use leonx_protocol::{
-    Bag, ClientMsg, ClientResource, EntityId, EntityPos, ServerMsg, StreamAsset, Target, Vec3, MAX_ENTITY_POSITIONS,
+    Bag, ClientMsg, ClientResource, EntityId, EntityPos, ServerMsg, StreamAsset, Target, Vec3, MAX_ENTITY_POSITIONS, VoiceTarget,
 };
 use leonx_script_host::{CompiledModule, Limits, Manifest, ScriptHost};
 use serde_json::json;
@@ -24,6 +24,28 @@ const CLIENT_LIMITS: Limits = Limits {
     slow_call: Duration::from_millis(5),
 };
 const TICK: Duration = Duration::from_millis(50);
+/// Durée d'une trame audio (Opus : 20 ms).
+const VOICE_FRAME: Duration = Duration::from_millis(20);
+/// Sans trame pendant ce temps, un joueur a fini de parler.
+const TALK_TIMEOUT: Duration = Duration::from_millis(300);
+
+/// Outil de test : le joueur « parle » (trames synthétiques, pas de micro).
+struct Speaking {
+    target: VoiceTarget,
+    /// Intervalle entre deux trames (20 ms ; moins pour simuler un flood).
+    interval: Duration,
+    next: Instant,
+    until: Instant,
+    sent: u64,
+}
+
+/// Compteurs du chat vocal (`!voix`).
+#[derive(Default)]
+struct VoiceStats {
+    seq: u32,
+    sent: u64,
+    received: u64,
+}
 
 /// Script client téléchargé et compilé en arrière-plan.
 struct Prepared {
@@ -67,6 +89,8 @@ struct Game {
     last_tick_at: Instant,
     /// Dernier nettoyage des panneaux d'interface.
     ui_cleanup: Instant,
+    speaking: Option<Speaking>,
+    voice_stats: VoiceStats,
 }
 
 /// Avancement des téléchargements d'assets.
@@ -107,6 +131,8 @@ pub async fn run(server: &str, name: &str, identity: &Identity, password: Option
         weapons: Vec::new(),
         ui: Default::default(),
         ui_warned: BTreeMap::new(),
+        voice: Default::default(),
+        talking: BTreeMap::new(),
     }));
     let (ready_tx, mut ready_rx) = mpsc::unbounded_channel::<Prepared>();
     let (asset_tx, mut asset_rx) = mpsc::unbounded_channel::<AssetEvent>();
@@ -132,6 +158,8 @@ pub async fn run(server: &str, name: &str, identity: &Identity, password: Option
         drive: None,
         last_tick_at: Instant::now(),
         ui_cleanup: Instant::now(),
+        speaking: None,
+        voice_stats: VoiceStats::default(),
     };
 
     let mut lines = spawn_stdin();
@@ -181,6 +209,7 @@ impl Game {
 
     fn on_tick(&mut self) {
         self.cleanup_ui();
+        self.voice_tick();
         // Déplacement simulé en cercle (remplacé par le vrai personnage dans le jeu).
         {
             let mut s = self.state.lock().unwrap();
@@ -465,6 +494,20 @@ impl Game {
                 println!("[explosion] ({:.1}, {:.1}, {:.1}) rayon {radius:.0} m", pos.x, pos.y, pos.z);
                 self.scripts.trigger("explosion", &json!({ "pos": pos, "radius": radius }));
             }
+            ServerMsg::Voice { from, seq: _, target, gain, data } => self.on_voice(from, target, gain, data.len()),
+            ServerMsg::VoiceConfig { ranges, level, radio, call, muted } => {
+                let voice = crate::natives::LocalVoice { ranges, level, radio, call, muted };
+                let range = voice.ranges.get(level as usize).copied().unwrap_or(0.0);
+                println!(
+                    "[voix] portée {range} m (niveau {level}), radio {}, appel {}{}",
+                    radio.map_or("aucune".into(), |r| r.to_string()),
+                    call.map_or("aucun".into(), |c| format!("#{c}")),
+                    if muted { ", MUET (imposé par le serveur)" } else { "" }
+                );
+                let data = serde_json::to_value(&voice).unwrap_or_default();
+                self.state.lock().unwrap().voice = voice;
+                self.emit_local("voiceConfig", data);
+            }
             ServerMsg::Kicked { reason } => {
                 println!("Expulsé : {reason}");
                 return false;
@@ -579,6 +622,65 @@ impl Game {
                 let n = s.ui.remove_resource(&r);
                 println!("[ui] {n} panneau(x) de {r} fermé(s) : resource arrêtée ou en défaut");
             }
+        }
+    }
+
+    /// Trame audio reçue (dans le jeu : décodée Opus puis jouée au volume `gain`).
+    fn on_voice(&mut self, from: u32, target: VoiceTarget, gain: u8, len: usize) {
+        self.voice_stats.received += 1;
+        let started = {
+            let mut s = self.state.lock().unwrap();
+            let now = Instant::now();
+            match s.talking.get_mut(&from) {
+                Some(t) => {
+                    t.last = now;
+                    t.target = target;
+                    t.gain = gain;
+                    t.frames += 1;
+                    false
+                }
+                None => {
+                    s.talking.insert(from, Talker { last: now, target, gain, frames: 1 });
+                    true
+                }
+            }
+        };
+        if started {
+            let name = self.state.lock().unwrap().players.get(&from).map(|p| p.name.clone()).unwrap_or_default();
+            println!("[voix] #{from} {name} parle ({}, volume {gain}, {len} octets/trame)", target_name(target));
+            self.emit_local("voiceTalking", json!({ "player": from, "talking": true, "target": target_name(target) }));
+        }
+    }
+
+    /// Envoi des trames du joueur local et fin de parole des autres.
+    fn voice_tick(&mut self) {
+        let now = Instant::now();
+        if let Some(sp) = &mut self.speaking {
+            let out = self.state.lock().unwrap().out.clone();
+            while sp.next <= now && sp.next < sp.until {
+                self.voice_stats.seq = self.voice_stats.seq.wrapping_add(1);
+                // Trame synthétique de la taille d'une trame Opus 20 ms (~32 kb/s).
+                let mut data = vec![0u8; 80];
+                data[..4].copy_from_slice(&self.voice_stats.seq.to_be_bytes());
+                let _ = out.send(ClientMsg::Voice { seq: self.voice_stats.seq, target: sp.target, data });
+                sp.next += sp.interval;
+                sp.sent += 1;
+                self.voice_stats.sent += 1;
+            }
+            if now >= sp.until {
+                println!("[voix] fin de la parole ({} trames envoyées)", sp.sent);
+                self.speaking = None;
+            }
+        }
+        let ended: Vec<(u32, Talker)> = {
+            let mut s = self.state.lock().unwrap();
+            let done: Vec<u32> =
+                s.talking.iter().filter(|(_, t)| now.duration_since(t.last) > TALK_TIMEOUT).map(|(id, _)| *id).collect();
+            done.into_iter().filter_map(|id| s.talking.remove(&id).map(|t| (id, t))).collect()
+        };
+        for (id, t) in ended {
+            println!("[voix] #{id} se tait ({} trames reçues)", t.frames);
+            self.emit_local("voiceTalking", json!({ "player": id, "talking": false, "target": target_name(t.target) }));
         }
     }
 
@@ -784,7 +886,7 @@ impl Game {
         let msg = match text {
             "!quit" => return false,
             "!help" => {
-                println!("texte → chat | /cmd → commande | !event nom {{json}} → événement serveur | !scripts | !assets | !ping | !entities | !armes | !arme <nom> | !tirer … | !rafale … | !recharger | !foncer <m/s> | !stop | !cercle | !ui | !clic <bouton> | !saisir <champ> <texte> | !echap | !id | !quit");
+                println!("texte → chat | /cmd → commande | !event nom {{json}} → événement serveur | !scripts | !assets | !ping | !entities | !armes | !arme <nom> | !tirer … | !rafale … | !recharger | !foncer <m/s> | !stop | !cercle | !ui | !clic <bouton> | !saisir <champ> <texte> | !echap | !parler <s> [radio|appel] | !portee <n> | !voix | !id | !quit");
                 return true;
             }
             // Outil de test : envoie une fausse position, comme un tricheur. Le
@@ -863,6 +965,63 @@ impl Game {
                 }
                 return true;
             }
+            // Chat vocal : trames synthétiques (pas de micro dans le client de test).
+            _ if text.starts_with("!parler ") => {
+                let mut parts = text.split_whitespace().skip(1);
+                let secs = parts.next().and_then(|s| s.parse::<f32>().ok()).filter(|s| s.is_finite() && *s > 0.0);
+                let target = match parts.next() {
+                    None | Some("proximite") => Some(VoiceTarget::Proximity),
+                    Some("radio") => Some(VoiceTarget::Radio),
+                    Some("appel") => Some(VoiceTarget::Call),
+                    _ => None,
+                };
+                match (secs, target) {
+                    (Some(secs), Some(target)) => {
+                        let now = Instant::now();
+                        let until = now + Duration::from_secs_f32(secs.min(60.0));
+                        self.speaking = Some(Speaking { target, interval: VOICE_FRAME, next: now, until, sent: 0 });
+                        println!("[voix] je parle pendant {secs} s ({})", target_name(target));
+                    }
+                    _ => println!("usage : !parler <secondes> [proximite|radio|appel]"),
+                }
+                return true;
+            }
+            // Outil de test : client modifié qui envoie bien plus que 50 trames/s
+            // pendant 3 s. Le serveur doit jeter l'excédent puis l'expulser.
+            _ if text.starts_with("!inonder ") => {
+                match text[9..].trim().parse::<u32>() {
+                    Ok(rate) if (1..=2000).contains(&rate) => {
+                        let now = Instant::now();
+                        let interval = Duration::from_secs_f64(1.0 / rate as f64);
+                        let until = now + Duration::from_secs(3);
+                        self.speaking = Some(Speaking { target: VoiceTarget::Proximity, interval, next: now, until, sent: 0 });
+                        println!("[test] {rate} trames/s pendant 3 s");
+                    }
+                    _ => println!("usage : !inonder <trames par seconde>"),
+                }
+                return true;
+            }
+            "!voix" => {
+                let s = self.state.lock().unwrap();
+                let v = &s.voice;
+                let ranges: Vec<String> = v.ranges.iter().map(|r| format!("{r}")).collect();
+                println!(
+                    "Voix : portée {} m (niveau {} parmi {} m), radio {:?}, appel {:?}, muet {}",
+                    v.ranges.get(v.level as usize).copied().unwrap_or(0.0), v.level, ranges.join("/"), v.radio, v.call, v.muted
+                );
+                println!("  trames envoyées {}, reçues {}", self.voice_stats.sent, self.voice_stats.received);
+                for (id, t) in &s.talking {
+                    println!("  #{id} parle ({}, volume {})", target_name(t.target), t.gain);
+                }
+                return true;
+            }
+            _ if text.starts_with("!portee ") => match text[8..].trim().parse::<u8>() {
+                Ok(level) => ClientMsg::VoiceRange { level },
+                Err(_) => {
+                    println!("usage : !portee <niveau>");
+                    return true;
+                }
+            },
             "!armes" => {
                 let s = self.state.lock().unwrap();
                 println!("Santé {} (armure {}) — en main : {}", s.health, s.armor, s.weapon);

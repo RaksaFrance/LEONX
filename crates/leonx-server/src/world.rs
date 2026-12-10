@@ -1,6 +1,6 @@
 use crate::config::Config;
 use crate::entities::{Entities, StateBag};
-use leonx_protocol::{Bag, ClientResource, EntityId, PlayerId, ServerMsg, Vec3};
+use leonx_protocol::{Bag, ClientResource, EntityId, PlayerId, ServerMsg, Vec3, VoiceTarget};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
@@ -34,6 +34,7 @@ pub struct Player {
     pub health: u16,
     pub armor: u16,
     pub loadout: crate::combat::Loadout,
+    pub voice: crate::voice::VoiceState,
 }
 
 impl Player {
@@ -68,6 +69,8 @@ pub struct World {
     /// Événements pour les scripts, déclenchés par la boucle de jeu après
     /// l'appel en cours (une native ne rappelle jamais un script).
     pub pending_events: Vec<(String, Value)>,
+    /// Appels vocaux en cours.
+    pub calls: crate::voice::Calls,
     next_id: PlayerId,
 }
 
@@ -86,6 +89,7 @@ impl World {
             entities: Entities::default(),
             global_state: StateBag::default(),
             pending_events: Vec::new(),
+            calls: Default::default(),
             next_id: 1,
         }
     }
@@ -494,5 +498,117 @@ impl World {
                 }
             }
         }
+    }
+}
+
+/// Chat vocal : état des joueurs et routage (voir `voice.rs`).
+impl World {
+    pub fn send_voice_config(&mut self, id: PlayerId) {
+        let Some(p) = self.players.get(&id) else { return };
+        let msg = ServerMsg::VoiceConfig {
+            ranges: self.config.voice.ranges.clone(),
+            level: p.voice.level,
+            radio: p.voice.radio,
+            call: p.voice.call,
+            muted: p.voice.muted,
+        };
+        self.send(id, msg);
+    }
+
+    /// Relaie une trame audio aux joueurs que le serveur a choisis.
+    pub fn relay_voice(&self, from: PlayerId, seq: u32, target: VoiceTarget, data: Vec<u8>) -> usize {
+        let cfg = &self.config.voice;
+        let Some(p) = self.players.get(&from) else { return 0 };
+        if crate::voice::can_speak(cfg, &p.voice, p.is_dead(), target).is_err() {
+            return 0;
+        }
+        let speaker = crate::voice::Listener { id: from, pos: p.pos, state: &p.voice };
+        let others = self.players.values().map(|o| crate::voice::Listener { id: o.id, pos: o.pos, state: &o.voice });
+        let to = crate::voice::recipients(cfg, &speaker, target, others);
+        for (id, gain) in &to {
+            self.send_unreliable(*id, ServerMsg::Voice { from, seq, target, gain: *gain, data: data.clone() });
+        }
+        to.len()
+    }
+
+    pub fn set_voice_level(&mut self, id: PlayerId, level: u8) {
+        let max = self.config.voice.ranges.len();
+        if let Some(p) = self.players.get_mut(&id) {
+            if (level as usize) < max {
+                p.voice.level = level;
+            }
+        }
+        // Renvoyé même si refusé : le client se resynchronise.
+        self.send_voice_config(id);
+    }
+
+    pub fn set_radio(&mut self, id: PlayerId, channel: Option<u32>) -> Result<(), String> {
+        if channel.is_some_and(|c| c == 0 || c > self.config.voice.max_radio_channel) {
+            return Err(format!("canal radio invalide (1 à {})", self.config.voice.max_radio_channel));
+        }
+        let p = self.players.get_mut(&id).ok_or("joueur introuvable")?;
+        p.voice.radio = channel;
+        self.send_voice_config(id);
+        Ok(())
+    }
+
+    pub fn set_voice_muted(&mut self, id: PlayerId, muted: bool) -> Result<(), String> {
+        let p = self.players.get_mut(&id).ok_or("joueur introuvable")?;
+        p.voice.muted = muted;
+        self.send_voice_config(id);
+        Ok(())
+    }
+
+    pub fn start_call(&mut self, players: &[PlayerId]) -> Result<u32, String> {
+        if let Some(missing) = players.iter().find(|p| !self.players.contains_key(p)) {
+            return Err(format!("joueur #{missing} introuvable"));
+        }
+        let (call, ended) = self.calls.start(players, self.config.voice.max_call_size)?;
+        for (old, rest) in ended {
+            self.call_ended(old, &rest);
+        }
+        let members = self.calls.members(call).map(<[PlayerId]>::to_vec).unwrap_or_default();
+        for id in &members {
+            if let Some(p) = self.players.get_mut(id) {
+                p.voice.call = Some(call);
+            }
+            self.send_voice_config(*id);
+        }
+        self.pending_events.push(("callStarted".into(), json!({ "call": call, "players": members })));
+        Ok(call)
+    }
+
+    pub fn end_call(&mut self, call: u32) -> bool {
+        match self.calls.end(call) {
+            Some(members) => {
+                self.call_ended(call, &members);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Le joueur raccroche (ou se déconnecte).
+    pub fn leave_call(&mut self, id: PlayerId) {
+        if let Some(p) = self.players.get_mut(&id) {
+            if p.voice.call.take().is_some() {
+                self.send_voice_config(id);
+            }
+        }
+        if let Some((call, rest)) = self.calls.leave(id) {
+            self.call_ended(call, &rest);
+        }
+    }
+
+    fn call_ended(&mut self, call: u32, members: &[PlayerId]) {
+        for id in members {
+            if let Some(p) = self.players.get_mut(id) {
+                if p.voice.call == Some(call) {
+                    p.voice.call = None;
+                }
+            }
+            self.send_voice_config(*id);
+        }
+        self.pending_events.push(("callEnded".into(), json!({ "call": call, "players": members })));
     }
 }

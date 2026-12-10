@@ -10,7 +10,7 @@ cull_distance = 500.0 # mètres : au-delà, les joueurs ne sont pas synchronisé
 resources_dir = "dist/resources"
 # Équivalent de `ensure` dans FiveM. Les dépendances (par exemple le
 # framework leonx-core) sont démarrées automatiquement avant.
-resources = ["leonx-core", "leonx-shop", "leonx-admin", "leonx-vehicles", "leonx-pnj", "leonx-armes", "basic-commands"]
+resources = ["leonx-core", "leonx-shop", "leonx-admin", "leonx-vehicles", "leonx-pnj", "leonx-armes", "leonx-voix", "basic-commands"]
 
 # --- Accès ---
 # Chaque joueur a un identifiant `license:…` lié à une clé créée sur son PC
@@ -41,6 +41,8 @@ events_per_sec = 20.0     # TriggerServerEvent
 events_burst = 40.0
 chat_per_sec = 2.0
 chat_burst = 6.0
+voice_per_sec = 60.0      # trames de voix (50/s en parlant), comptées à part
+voice_burst = 100.0
 max_event_payload = 16384 # octets
 violations_before_kick = 100
 
@@ -103,6 +105,15 @@ headshot_alert_min_hits = 20  # …après 20 touches
 [convars]
 motd = "Bienvenue sur LEONX !"
 
+# --- Chat vocal (le serveur relaie la voix et choisit seul qui l'entend) ---
+[voice]
+enabled = true
+ranges = [3.0, 8.0, 20.0]   # portées de proximité en mètres : chuchoter, parler, crier
+default_level = 1           # indice dans ranges
+dead_can_talk = false
+max_call_size = 8           # participants par appel
+max_radio_channel = 9999
+
 # --- Permissions (dans l'esprit des ACE de FiveM) ---
 # Une permission accorde aussi tout ce qui la prolonge : `command` accorde
 # `command.kick`, `*` accorde tout. Un `deny` l'emporte sur un `allow`.
@@ -113,7 +124,7 @@ motd = "Bienvenue sur LEONX !"
 allow = ["leonx.join"]
 
 [permissions.groups.moderator]
-allow = ["command.kick", "command.goto", "command.bring", "command.tp", "command.annonce", "command.groupes", "command.dv"]
+allow = ["command.kick", "command.goto", "command.bring", "command.tp", "command.annonce", "command.groupes", "command.dv", "command.muet"]
 
 [permissions.groups.admin]
 inherits = ["moderator"]

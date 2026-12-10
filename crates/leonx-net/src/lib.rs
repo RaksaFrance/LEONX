@@ -325,12 +325,12 @@ pub fn describe(e: &ConnectionError) -> String {
 
 /// Messages client envoyés en datagramme (non fiables, remplacés au tick suivant).
 pub fn client_unreliable(msg: &ClientMsg) -> bool {
-    matches!(msg, ClientMsg::Position { .. } | ClientMsg::EntityPositions { .. })
+    matches!(msg, ClientMsg::Position { .. } | ClientMsg::EntityPositions { .. } | ClientMsg::Voice { .. })
 }
 
 /// Messages serveur envoyés en datagramme.
 pub fn server_unreliable(msg: &ServerMsg) -> bool {
-    matches!(msg, ServerMsg::Snapshot { .. })
+    matches!(msg, ServerMsg::Snapshot { .. } | ServerMsg::Voice { .. })
 }
 
 /// Datagramme : numéro croissant puis message (postcard).
