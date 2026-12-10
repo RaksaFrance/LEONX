@@ -44,6 +44,15 @@ impl Biquad {
         Self::new([(1.0 + c) / 2.0, -(1.0 + c), (1.0 + c) / 2.0], [1.0 + alpha, -2.0 * c, 1.0 - alpha])
     }
 
+    /// Nouvelle fréquence de coupure (passe-bas), sans perdre l'état du
+    /// filtre : pas de clic quand elle change en cours de route.
+    pub fn retune_lowpass(&mut self, fc: f32, q: f32) {
+        let (z1, z2) = (self.z1, self.z2);
+        *self = Self::lowpass(fc, q);
+        self.z1 = z1;
+        self.z2 = z2;
+    }
+
     #[inline]
     pub fn process(&mut self, x: f32) -> f32 {
         let y = self.b0 * x + self.z1;
@@ -132,7 +141,7 @@ pub fn direction(listener: &Listener, source: [f32; 3]) -> (f32, f32) {
 }
 
 /// Fréquence au-dessus de laquelle les filtres ne changent plus rien.
-const OPEN: f32 = 16_000.0;
+pub(crate) const OPEN: f32 = 16_000.0;
 /// Oreille opposée à la source : la tête fait écran aux aigus.
 const SHADOW: f32 = 2_500.0;
 /// Source derrière : son plus sourd.

@@ -15,6 +15,32 @@ fn label(target: &str) -> &'static str {
     }
 }
 
+/// Charge les murs du fichier streamé (stream/data/murs.json). Renvoie leur
+/// nombre, ou None si le fichier n'est pas encore là.
+fn load_walls() -> Option<usize> {
+    let text = client::read_asset("leonx-voix", "data/murs.json").ok()?;
+    let data: Value = leonx_sdk::serde_json::from_str(&text).ok()?;
+    voice::clear_walls();
+    let mut n = 0;
+    for w in data.get("walls")?.as_array()? {
+        let v3 = |k: &str| -> Option<Vec3> {
+            let a = w.get(k)?.as_array()?;
+            let f = |i: usize| a.get(i).and_then(Value::as_f64).map(|v| v as f32);
+            Some(Vec3::new(f(0)?, f(1)?, f(2)?))
+        };
+        let (Some(center), Some(size), Some(material)) = (v3("center"), v3("size"), w.get("material")) else {
+            warn("murs.json : mur incomplet ignoré");
+            continue;
+        };
+        let heading = w.get("heading").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+        match voice::add_wall(&voice::VoiceWall { center, size, heading, material: material.clone() }) {
+            Ok(_) => n += 1,
+            Err(e) => warn(&format!("murs.json : {e}")),
+        }
+    }
+    Some(n)
+}
+
 /// Panneau « voix » : portée, radio, appel, et qui parle.
 fn refresh() {
     let v = voice::state();
@@ -143,6 +169,31 @@ pub fn start() {
             Ok(()) => c.reply("Réglage enregistré."),
             Err(e) => c.reply(&e),
         }
+    });
+
+    // La géométrie qui étouffe la voix arrive avec les fichiers streamés.
+    on("assetsReady", |_: AssetsReady| {
+        if let Some(n) = load_walls() {
+            info!("{n} murs chargés pour la voix");
+        }
+    });
+    load_walls();
+
+    // `/murs` : murs connus et effet sur ceux qui parlent ; `/murs on|off`.
+    command("murs", |c| {
+        match c.args.first().map(String::as_str) {
+            Some("on") => voice::set_occlusion_enabled(true),
+            Some("off") => voice::set_occlusion_enabled(false),
+            _ => {}
+        }
+        let a = voice::audio();
+        let mut msg = format!("Murs : {} ; voix étouffée par les murs : {}.", a.walls, if a.occlusion { "oui" } else { "non" });
+        for (id, _) in TALKING.with(|t| t.borrow().clone()) {
+            if let Some(o) = voice::occlusion(id).filter(|o| o.db < 0.0) {
+                msg.push_str(&format!(" #{id} : {:.0} dB ({} paroi(s)).", o.db, o.walls));
+            }
+        }
+        c.reply(&msg);
     });
 
     on("voiceConfig", |_: LocalVoice| refresh());

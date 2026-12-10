@@ -608,6 +608,38 @@ on("voiceTalking", |e: voice::VoiceTalking| { /* e.player, e.talking, e.target *
 - **Effet radio** : bande étroite (350 - 2800 Hz), légère saturation, souffle
   de fond, clic au début de l'émission et « kshh » à la fin. Voix au centre.
 - **Effet téléphone** (appels) : bande 300 - 3400 Hz, voix au centre.
+- **Occlusion par les murs** (proximité) : le client teste la ligne entre
+  lui et l'orateur contre des **boîtes** (centre, taille, cap), chacune d'une
+  matière. Une boîte fine est un mur ; une grande est un **volume fermé**
+  (pièce, garage, bâtiment) : l'un dedans et l'autre dehors, la voix est
+  étouffée, tous deux dedans, elle ne l'est pas. Chaque paroi passée baisse le
+  volume et coupe les aigus, et les parois s'additionnent :
+
+  | Matière | Volume | Aigus coupés à |
+  |---|---|---|
+  | `verre` | −4 dB | 5000 Hz |
+  | `vehicule` | −6 dB | 2500 Hz |
+  | `bois` (porte) | −9 dB | 1800 Hz |
+  | `placo` (cloison) | −13 dB | 1100 Hz |
+  | `beton` (brique) | −22 dB | 500 Hz |
+  | sur mesure | −60 à 0 dB | 100 à 16000 Hz |
+
+  - **D'où vient la géométrie.** Il n'existe pas encore de client GTA VI à
+    interroger. Ce sont donc les resources qui décrivent les murs, comme on
+    décrit un intérieur personnalisé : un fichier streamé ou la native
+    `AddVoiceWall`. Les collisions du jeu se brancheront au même endroit.
+  - **Recherche.** Les murs sont rangés dans une grille de 16 m : une voix ne
+    teste que ceux qui sont proches de sa ligne. Le calcul est refait seulement
+    si quelqu'un a bougé de 10 cm ou si les murs ont changé. Au plus 20 000
+    murs ; ceux d'une resource arrêtée disparaissent avec elle.
+  - **Véhicules.** L'habitacle fermé est pris en compte automatiquement :
+    deux joueurs dans des véhicules différents, ou l'un dedans et l'autre
+    dehors, s'entendent étouffés. Ce n'est pas le cas dans le même véhicule,
+    ni si son state bag `windowsOpen` vaut `true` (vitres baissées, moto).
+  - **Transitions.** Volume et aigus glissent en environ 100 ms : une porte
+    qui se ferme ne fait pas de clic.
+  - **Hors réseau.** Rien ne passe par le réseau, et la radio et le téléphone
+    ne sont jamais étouffés.
 - **Réglages du joueur** : écho, bruit et gain automatique réglables à part ;
   voix 3D et effets activables séparément, volume de
   la radio et du téléphone à part de la proximité. Rien de tout cela ne passe
@@ -624,6 +656,12 @@ voice::push_to_talk(true, "radio");         // touche radio enfoncée
 voice::set_player_volume(12, 0);            // je n'entends plus le joueur 12
 voice::set_effects(Some(true), Some(false)); // voix 3D oui, effet radio non
 voice::set_radio_volume(60);                // radio moins forte que la proximité
+voice::add_wall(&voice::VoiceWall {          // un garage : volume fermé en béton
+    center: Vec3::new(15.0, 0.0, 1.0), size: Vec3::new(8.0, 8.0, 4.0),
+    heading: 0.0, material: json!("beton"),
+})?;
+voice::set_player_occlusion(12, Some(json!({ "db": -15, "cutoff": 900 })))?; // intérieur connu du script
+let o = voice::occlusion(12);               // Some(Occlusion { db, cutoff, walls })
 voice::set_processing(Some(false), Some("high"), None)?; // casque : pas d'écho ; bruit fort
 let a = voice::audio();                     // a.transmitting, a.input_level, a.echo_cancel…
 ```
@@ -632,7 +670,7 @@ Exemple : `leonx-voix`.
 - `/radio <canal>|off` ; les canaux 900 à 999 demandent `leonx.radio.services`.
 - `/appel <joueur>`, `/decrocher`, `/raccrocher`.
 - `/muet <joueur>` (permission `command.muet`).
-- Côté client : `/portee`, `/micro vad|ptt|off`, `/sourdine <joueur> [%]`, `/volradio <%>`, `/effets 3d|radio on|off`, `/traitement echo|gain on|off`, `/traitement bruit off|faible|moyen|fort|max`, et un panneau qui montre qui parle.
+- Côté client : `/portee`, `/micro vad|ptt|off`, `/sourdine <joueur> [%]`, `/volradio <%>`, `/effets 3d|radio on|off`, `/traitement echo|gain on|off`, `/traitement bruit off|faible|moyen|fort|max`, `/murs [on|off]`, et un panneau qui montre qui parle.
 
 Dans le client de test (`--audio` ouvre le micro et le haut-parleur) :
 - `!micro on|off|liste|ptt|vad`, `!ptt [canal]` (touche parler) ;
@@ -645,7 +683,9 @@ Dans le client de test (`--audio` ouvre le micro et le haut-parleur) :
 - `!traitement [on|off]`, `!echo on|off`, `!bruit off|faible|moyen|fort|max`,
   `!gain on|off` ; `!voix` donne l'atténuation de l'écho et le retard estimé ;
 - `!perte <%>` simule des pertes réseau, `!volume <joueur> <%>` ;
-- `!placer <x> <y> [cap]` place le joueur, `!effets 3d|radio on|off`, `!volradio <%>` ;
+- `!placer <x> <y> [cap]` place le joueur, `!effets 3d|radio|murs on|off`, `!volradio <%>` ;
+- `!mur <x1> <y1> <x2> <y2> [matière]` pose un mur de 4 m de haut, `!murs` les liste, `!murs effacer` ;
+  `!voix` dit combien chaque orateur est étouffé et par combien de parois ;
 - les enregistrements sont en stéréo et donnent le niveau de chaque oreille ;
 - `!portee <n>` change la portée ;
 - `!voix` affiche l'état et les compteurs ;
@@ -737,7 +777,7 @@ crates/
   leonx-script-host   moteur de scripts : wasmtime, ABI, watchdog, mémoire, exports
   leonx-sdk           bibliothèque des scripts (on, emit, command, Player, server…)
   leonx-ui            interface (NUI) : panneaux, validation, focus, limites
-  leonx-voice         audio du chat vocal : Opus (Rust pur), gigue, détection de voix, écho et bruit, voix 3D, radio, micro, haut-parleur
+  leonx-voice         audio du chat vocal : Opus (Rust pur), gigue, détection de voix, écho et bruit, voix 3D, murs, radio, micro, haut-parleur
   leonx-server        serveur dédié : boucle de jeu, natives, réseau, HTTP, console
   leonx-client        client de test : scripts client, mode interactif et bots
   leonx-launcher      launcher LEONX (binaire `leonx`)
@@ -802,7 +842,8 @@ Le futur client dans le jeu réutilisera le même moteur avec les natives de GTA
 - [x] Capture micro et codec Opus (Rust pur), tampon de gigue, FEC, détection de voix
 - [x] Voix 3D (panoramique, écran de la tête, voix de dos), effets radio et téléphone
 - [x] Suppression d'écho et de bruit, gain automatique du micro
-- [ ] Occlusion de la voix par les murs (demande la géométrie du jeu)
+- [x] Occlusion de la voix par les murs (géométrie décrite par les resources, habitacles de véhicules)
+- [ ] Occlusion par les collisions du jeu lui-même (demande le client GTA VI)
 - [ ] Rendu graphique de l'interface dans le jeu (aujourd'hui : rendu texte du client de test)
 - [ ] Client dans le jeu, quand une version PC de GTA VI existera
 

@@ -24,6 +24,9 @@ const CLIENT_LIMITS: Limits = Limits {
     slow_call: Duration::from_millis(5),
 };
 const TICK: Duration = Duration::from_millis(50);
+/// Propriétaire des murs posés depuis la console de test.
+const CONSOLE: &str = "console";
+
 /// Sans trame pendant ce temps, un joueur a fini de parler.
 const TALK_TIMEOUT: Duration = Duration::from_millis(300);
 
@@ -259,6 +262,24 @@ impl Game {
                 io.engine.listener = Some(leonx_voice::Listener { pos: [pos.x, pos.y, pos.z], heading });
                 for (id, p) in &s.players {
                     io.engine.set_position(*id, [p.pos.x, p.pos.y, p.pos.z]);
+                }
+                // Habitacles fermés : un joueur dans un autre véhicule que le
+                // mien (ou moi dans un véhicule, lui dehors) est étouffé.
+                let cabin = |vehicle: Option<leonx_protocol::EntityId>| {
+                    vehicle.and_then(|v| s.entities.get(&v)).is_some_and(|e| e.state.get("windowsOpen").map(String::as_str) != Some("true"))
+                };
+                let mine = s.vehicle.map(|(v, _)| v);
+                for id in s.players.keys() {
+                    let theirs = s.entities.iter().find(|(_, e)| e.seats.contains(&Some(*id))).map(|(v, _)| *v);
+                    let mut m = leonx_voice::Muffle::CLEAR;
+                    if theirs != mine {
+                        for v in [mine, theirs] {
+                            if cabin(v) {
+                                m.add(leonx_voice::Material::Vehicle.muffle());
+                            }
+                        }
+                    }
+                    io.engine.set_auto_muffle(*id, Some(m));
                 }
             }
             // Positions des entités que ce client simule, envoyées en un message.
@@ -589,7 +610,9 @@ impl Game {
     /// rejoue la saisie mise de côté. Renvoie `false` pour quitter.
     /// Place d'un véhicule occupée ou libérée.
     fn on_seat(&mut self, vehicle: leonx_protocol::EntityId, seat: u8, player: Option<u32>) {
-        let (_, off) = self.circle();
+        // Centre du déplacement simulé : en ligne droite (`!foncer`, `!placer`),
+        // c'est la position ; en cercle, la position moins le rayon.
+        let off = if self.drive.is_some() { Vec3::new(0.0, 0.0, 0.0) } else { self.circle().1 };
         let event = {
             let mut s = self.state.lock().unwrap();
             let local = s.local_id;
@@ -656,6 +679,14 @@ impl Game {
             if !alive.contains(&r) {
                 let n = s.ui.remove_resource(&r);
                 println!("[ui] {n} panneau(x) de {r} fermé(s) : resource arrêtée ou en défaut");
+            }
+        }
+        // Murs de la voix posés par une resource arrêtée : retirés aussi.
+        let mut io = s.audio.lock().unwrap();
+        for r in io.engine.occlusion_owners() {
+            if r != CONSOLE && !alive.contains(&r) {
+                let n = io.engine.remove_owner(&r);
+                println!("[voix] {n} mur(s) de {r} retiré(s) : resource arrêtée ou en défaut");
             }
         }
     }
@@ -923,7 +954,7 @@ impl Game {
         let msg = match text {
             "!quit" => return false,
             "!help" => {
-                println!("texte → chat | /cmd → commande | !event nom {{json}} → événement serveur | !scripts | !assets | !ping | !entities | !armes | !arme <nom> | !tirer … | !rafale … | !recharger | !foncer <m/s> | !stop | !cercle | !ui | !clic <bouton> | !saisir <champ> <texte> | !echap | !parler <s> [radio|appel] [Hz|voix] | !parler-wav <f> | !micro-simule <s> [voix|rien] [bruit] [écho] | !traitement [on|off] | !echo on|off | !bruit <niveau> | !gain on|off | !enregistrer <f> <s> | !micro on|off|liste|ptt|vad | !ptt [canal] | !perte <%> | !volume <id> <%> | !placer <x> <y> [cap] | !effets 3d|radio on|off | !volradio <%> | !portee <n> | !voix | !id | !quit");
+                println!("texte → chat | /cmd → commande | !event nom {{json}} → événement serveur | !scripts | !assets | !ping | !entities | !armes | !arme <nom> | !tirer … | !rafale … | !recharger | !foncer <m/s> | !stop | !cercle | !ui | !clic <bouton> | !saisir <champ> <texte> | !echap | !parler <s> [radio|appel] [Hz|voix] | !parler-wav <f> | !micro-simule <s> [voix|rien] [bruit] [écho] | !traitement [on|off] | !echo on|off | !bruit <niveau> | !gain on|off | !enregistrer <f> <s> | !micro on|off|liste|ptt|vad | !ptt [canal] | !perte <%> | !volume <id> <%> | !placer <x> <y> [cap] | !effets 3d|radio|murs on|off | !mur <x1> <y1> <x2> <y2> [matière] | !murs [effacer] | !volradio <%> | !portee <n> | !voix | !id | !quit");
                 return true;
             }
             // Outil de test : envoie une fausse position, comme un tricheur. Le
@@ -1180,6 +1211,47 @@ impl Game {
                 }
                 return true;
             }
+            // Outil de test : mur vertical de (x1, y1) à (x2, y2), 4 m de haut
+            // sous les pieds du joueur local, 30 cm d'épaisseur.
+            _ if text.starts_with("!mur ") => {
+                let p: Vec<&str> = text.split_whitespace().skip(1).collect();
+                let n: Vec<f32> = p.iter().take(4).filter_map(|a| a.parse().ok()).collect();
+                let material = p.get(4).map_or(Some(leonx_voice::Material::Concrete), |m| leonx_voice::Material::parse(m));
+                let (n, Some(material)) = (n, material) else {
+                    println!("usage : !mur <x1> <y1> <x2> <y2> [verre|vehicule|bois|placo|beton]");
+                    return true;
+                };
+                if n.len() != 4 {
+                    println!("usage : !mur <x1> <y1> <x2> <y2> [verre|vehicule|bois|placo|beton]");
+                    return true;
+                }
+                let s = self.state.lock().unwrap();
+                let z = s.pos.z - 1.5;
+                let r = leonx_voice::Wall::segment([n[0], n[1]], [n[2], n[3]], z, 4.0, 0.3, material)
+                    .and_then(|w| s.audio.lock().unwrap().engine.world.add(CONSOLE, w));
+                match r {
+                    Ok(id) => println!("[voix] mur #{id} ({}) de ({}, {}) à ({}, {})", material.name(), n[0], n[1], n[2], n[3]),
+                    Err(e) => println!("[voix] {e}"),
+                }
+                return true;
+            }
+            _ if text == "!murs" || text == "!murs effacer" => {
+                let s = self.state.lock().unwrap();
+                let mut io = s.audio.lock().unwrap();
+                if text == "!murs effacer" {
+                    let n = io.engine.remove_owner(CONSOLE);
+                    println!("[voix] {n} mur(s) de la console effacé(s)");
+                    return true;
+                }
+                println!("[voix] {} mur(s) ou volume(s) :", io.engine.world.len());
+                for (id, owner, w) in io.engine.world.walls().take(30) {
+                    println!(
+                        "  #{id} ({owner}) centre ({:.1}, {:.1}, {:.1}), taille {:.1} × {:.1} × {:.1}, cap {:.0}, {}",
+                        w.center[0], w.center[1], w.center[2], w.half[0] * 2.0, w.half[1] * 2.0, w.half[2] * 2.0, w.heading, w.material.name()
+                    );
+                }
+                return true;
+            }
             _ if text.starts_with("!effets ") => {
                 let parts: Vec<&str> = text.split_whitespace().skip(1).collect();
                 let io = self.state.lock().unwrap().audio.clone();
@@ -1187,12 +1259,18 @@ impl Game {
                 match parts[..] {
                     ["3d", v] if v == "on" || v == "off" => io.engine.effects.spatial = v == "on",
                     ["radio", v] if v == "on" || v == "off" => io.engine.effects.radio = v == "on",
+                    ["murs", v] if v == "on" || v == "off" => io.engine.effects.occlusion = v == "on",
                     _ => {
-                        println!("usage : !effets 3d|radio on|off");
+                        println!("usage : !effets 3d|radio|murs on|off");
                         return true;
                     }
                 }
-                println!("[voix] voix 3D : {}, effets radio et téléphone : {}", on_off(io.engine.effects.spatial), on_off(io.engine.effects.radio));
+                println!(
+                    "[voix] voix 3D : {}, effets radio et téléphone : {}, murs : {}",
+                    on_off(io.engine.effects.spatial),
+                    on_off(io.engine.effects.radio),
+                    on_off(io.engine.effects.occlusion)
+                );
                 return true;
             }
             _ if text.starts_with("!volradio ") => {
@@ -1290,10 +1368,16 @@ impl Game {
                     let (errors, underruns) = d.problems();
                     println!("  haut-parleur : {} ms en attente, {underruns} trous, {errors} erreurs", d.queued_ms());
                 }
-                drop(io);
+                println!("  murs : {} ({})", io.engine.world.len(), on_off(io.engine.effects.occlusion));
                 for (id, t) in &s.talking {
-                    println!("  #{id} parle ({}, volume {})", target_name(t.target), t.gain);
+                    let occl = match io.engine.occlusion(*id) {
+                        Some((m, n)) if !m.is_clear() => format!(", étouffé : {:.0} dB, aigus coupés à {:.0} Hz, {n} paroi(s)", m.db, m.cutoff),
+                        Some(_) => ", à l'air libre".into(),
+                        None => String::new(),
+                    };
+                    println!("  #{id} parle ({}, volume {}{occl})", target_name(t.target), t.gain);
                 }
+                drop(io);
                 return true;
             }
             _ if text.starts_with("!portee ") => match text[8..].trim().parse::<u8>() {

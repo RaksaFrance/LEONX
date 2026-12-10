@@ -1594,6 +1594,70 @@ pub mod voice {
         /// son passe alors brut).
         #[serde(default)]
         pub processing_active: bool,
+        /// Voix étouffée par les murs (réglage du joueur).
+        #[serde(default)]
+        pub occlusion: bool,
+        /// Murs et volumes connus du client (toutes resources).
+        #[serde(default)]
+        pub walls: usize,
+    }
+
+    /// Client : une boîte qui étouffe la voix. Mur fin, ou volume fermé
+    /// (pièce, bâtiment) : l'un dedans et l'autre dehors, la voix est
+    /// étouffée ; tous deux dedans, non.
+    #[derive(Serialize, Debug, Clone)]
+    pub struct VoiceWall {
+        pub center: Vec3,
+        /// Taille en mètres (x, y, z) avant rotation.
+        pub size: Vec3,
+        /// Cap en degrés (comme GTA).
+        pub heading: f32,
+        /// `verre`, `vehicule`, `bois`, `placo`, `beton` (ou `glass`,
+        /// `vehicle`, `wood`, `drywall`, `concrete`), ou
+        /// `{ "db": -15, "cutoff": 900 }`.
+        pub material: Value,
+    }
+
+    /// Effet subi par la voix d'un joueur.
+    #[derive(Deserialize, Debug, Clone, Copy, Default)]
+    pub struct Occlusion {
+        /// Baisse de volume, en dB (0 : aucune).
+        pub db: f32,
+        /// Coupure des aigus, en Hz.
+        pub cutoff: f32,
+        /// Parois passées par la ligne entre les deux joueurs.
+        pub walls: usize,
+    }
+
+    /// Client : ajoute un mur (retiré avec la resource). Renvoie son numéro.
+    pub fn add_wall(wall: &VoiceWall) -> Result<u32, String> {
+        call("AddVoiceWall", json!(wall))
+    }
+
+    /// Client : retire un mur de cette resource.
+    pub fn remove_wall(id: u32) -> bool {
+        call("RemoveVoiceWall", json!({ "id": id })).unwrap_or(false)
+    }
+
+    /// Client : retire tous les murs de cette resource ; renvoie leur nombre.
+    pub fn clear_walls() -> usize {
+        call("ClearVoiceWalls", Value::Null).unwrap_or(0)
+    }
+
+    /// Client : étouffe un joueur en plus des murs (intérieur que le script
+    /// connaît, scaphandre, bâillon…). None : rien de plus.
+    pub fn set_player_occlusion(player: u32, material: Option<Value>) -> Result<(), String> {
+        call::<Value>("SetPlayerOcclusion", json!({ "player": player, "material": material })).map(|_| ())
+    }
+
+    /// Client : ce que subit la voix d'un joueur (None : position inconnue).
+    pub fn occlusion(player: u32) -> Option<Occlusion> {
+        call::<Option<Occlusion>>("GetVoiceOcclusion", json!({ "player": player })).ok().flatten()
+    }
+
+    /// Client : voix étouffée par les murs (réglage du joueur, activé par défaut).
+    pub fn set_occlusion_enabled(on: bool) {
+        report(call::<Value>("SetVoiceEffects", json!({ "occlusion": on })));
     }
 
     /// Client.

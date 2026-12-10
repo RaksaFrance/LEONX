@@ -5,6 +5,7 @@
 //! - [`jitter`] : tampon de gigue par orateur (ordre, pertes, latence bornée).
 //! - [`vad`] : détection de voix (n'émettre que quand on parle).
 //! - [`fx`] : voix 3D (proximité), effets radio et téléphone.
+//! - [`occlusion`] : murs et volumes fermés qui étouffent la voix.
 //! - [`apm`] : nettoyage du micro (écho, bruit, gain automatique).
 //! - [`Engine`] : le tout assemblé, sans thread ni périphérique : micro →
 //!   paquets, paquets → son mixé. Le client l'alimente toutes les 20 ms.
@@ -19,6 +20,7 @@ pub mod codec;
 pub mod device;
 pub mod fx;
 pub mod jitter;
+pub mod occlusion;
 pub mod resample;
 pub mod vad;
 pub mod wav;
@@ -26,6 +28,7 @@ pub mod wav;
 pub use apm::{NoiseLevel, Settings as Processing};
 use codec::{Decoder, Encoder};
 pub use fx::Listener;
+pub use occlusion::{Material, Muffle, Wall};
 use leonx_protocol::VoiceTarget;
 use jitter::{JitterBuffer, Pull};
 use std::collections::BTreeMap;
@@ -86,6 +89,9 @@ struct Speaker {
     spatial: fx::Spatial,
     radio: fx::Radio,
     phone: fx::Phone,
+    occluder: occlusion::Occluder,
+    /// Dernier calcul d'occlusion : (auditeur, orateur, génération du monde, résultat, parois).
+    occlusion: Option<([f32; 3], [f32; 3], u64, Muffle, usize)>,
 }
 
 /// Effets activés (réglage du joueur).
@@ -95,11 +101,13 @@ pub struct Effects {
     pub spatial: bool,
     /// Effets radio et téléphone (sinon : voix telle quelle).
     pub radio: bool,
+    /// Voix étouffée par les murs.
+    pub occlusion: bool,
 }
 
 impl Default for Effects {
     fn default() -> Self {
-        Self { spatial: true, radio: true }
+        Self { spatial: true, radio: true, occlusion: true }
     }
 }
 
@@ -150,6 +158,12 @@ pub struct Engine {
     /// Nettoyage du micro (écho, bruit, gain).
     apm: apm::Processor,
     mono: Vec<f32>,
+    /// Murs et volumes fermés (voir [`occlusion`]).
+    pub world: occlusion::World,
+    /// Occlusion ajoutée par le client (habitacle de véhicule fermé).
+    auto_muffle: BTreeMap<u32, Muffle>,
+    /// Occlusion imposée par un script, pour un joueur : (resource, effet).
+    script_muffle: BTreeMap<u32, (String, Muffle)>,
 }
 
 impl Default for Engine {
@@ -180,6 +194,9 @@ impl Engine {
             radio_volume: 100,
             apm: apm::Processor::default(),
             mono: vec![0.0; FRAME],
+            world: occlusion::World::default(),
+            auto_muffle: BTreeMap::new(),
+            script_muffle: BTreeMap::new(),
         }
     }
 
@@ -243,6 +260,8 @@ impl Engine {
             spatial: fx::Spatial::default(),
             radio: fx::Radio::default(),
             phone: fx::Phone::default(),
+            occluder: occlusion::Occluder::default(),
+            occlusion: None,
         });
         s.gain = gain;
         s.jitter.push(seq, (data, target));
@@ -261,6 +280,8 @@ impl Engine {
         let mut mix = vec![0.0f32; FRAME * 2];
         let fx = self.effects;
         let radio_k = self.radio_volume as f32 / 100.0;
+        let world = &self.world;
+        let listener = self.listener;
         for (id, s) in &mut self.speakers {
             let volume = self.volumes.get(id).copied().unwrap_or(100) as f32 / 100.0;
             let (ok, target) = match s.jitter.pull() {
@@ -299,13 +320,28 @@ impl Engine {
                     fx::center(&self.frame, k * radio_k, &mut mix);
                 }
                 VoiceTarget::Radio | VoiceTarget::Call => fx::center(&self.frame, k * radio_k, &mut mix),
-                VoiceTarget::Proximity => match (fx.spatial, &self.listener, self.positions.get(id)) {
+                VoiceTarget::Proximity => {
+                    if fx.occlusion {
+                        let mut m = match (&listener, self.positions.get(id)) {
+                            (Some(l), Some(pos)) => occlusion_cached(world, &mut s.occlusion, l.pos, *pos).0,
+                            _ => Muffle::CLEAR,
+                        };
+                        if let Some(a) = self.auto_muffle.get(id) {
+                            m.add(*a);
+                        }
+                        if let Some((_, sm)) = self.script_muffle.get(id) {
+                            m.add(*sm);
+                        }
+                        s.occluder.process(&mut self.frame, m);
+                    }
+                    match (fx.spatial, &listener, self.positions.get(id)) {
                     (true, Some(l), Some(pos)) => {
                         let (pan, front) = fx::direction(l, *pos);
                         s.spatial.process(&self.frame, pan, front, k, &mut mix);
                     }
                     _ => fx::center(&self.frame, k, &mut mix),
-                },
+                    }
+                }
             }
         }
         for m in &mut mix {
@@ -319,6 +355,57 @@ impl Engine {
         mix
     }
 
+    /// Occlusion automatique d'un joueur (habitacle fermé…), None : aucune.
+    pub fn set_auto_muffle(&mut self, id: u32, m: Option<Muffle>) {
+        match m {
+            Some(m) if !m.is_clear() => self.auto_muffle.insert(id, m),
+            _ => self.auto_muffle.remove(&id),
+        };
+    }
+
+    /// Occlusion imposée par une resource pour un joueur (s'ajoute aux murs).
+    pub fn set_script_muffle(&mut self, owner: &str, id: u32, m: Option<Muffle>) {
+        match m {
+            Some(m) => {
+                self.script_muffle.insert(id, (owner.to_string(), m));
+            }
+            None => {
+                self.script_muffle.remove(&id);
+            }
+        }
+    }
+
+    /// Retire tout ce qu'une resource a posé (murs, occlusions imposées).
+    pub fn remove_owner(&mut self, owner: &str) -> usize {
+        let before = self.script_muffle.len();
+        self.script_muffle.retain(|_, (o, _)| o != owner);
+        self.world.remove_owner(owner) + before - self.script_muffle.len()
+    }
+
+    /// Resources qui ont posé des murs ou des occlusions.
+    pub fn occlusion_owners(&self) -> Vec<String> {
+        let mut o = self.world.owners();
+        o.extend(self.script_muffle.values().map(|(o, _)| o.clone()));
+        o.sort();
+        o.dedup();
+        o
+    }
+
+    /// Ce que subit la voix d'un joueur en ce moment : murs (et parois
+    /// passées), plus habitacle et script. None : position inconnue.
+    pub fn occlusion(&self, id: u32) -> Option<(Muffle, usize)> {
+        let l = self.listener?;
+        let pos = self.positions.get(&id)?;
+        let (mut m, n) = self.world.between(l.pos, *pos);
+        if let Some(a) = self.auto_muffle.get(&id) {
+            m.add(*a);
+        }
+        if let Some((_, sm)) = self.script_muffle.get(&id) {
+            m.add(*sm);
+        }
+        Some((m, n))
+    }
+
     /// Le joueur est parti : on oublie son décodeur.
     pub fn forget(&mut self, id: u32) {
         if let Some(s) = self.speakers.remove(&id) {
@@ -326,6 +413,8 @@ impl Engine {
         }
         self.volumes.remove(&id);
         self.positions.remove(&id);
+        self.auto_muffle.remove(&id);
+        self.script_muffle.remove(&id);
     }
 
     /// Volume d'un orateur pour ce joueur seulement (0 à 200 %).
@@ -389,6 +478,25 @@ impl Engine {
         }
         st
     }
+}
+
+/// Occlusion entre l'auditeur et un orateur, recalculée seulement si l'un
+/// d'eux a bougé de plus de 10 cm ou si les murs ont changé.
+fn occlusion_cached(
+    world: &occlusion::World,
+    cache: &mut Option<([f32; 3], [f32; 3], u64, Muffle, usize)>,
+    a: [f32; 3],
+    b: [f32; 3],
+) -> (Muffle, usize) {
+    let near = |p: [f32; 3], q: [f32; 3]| (0..3).map(|i| (p[i] - q[i]).powi(2)).sum::<f32>() < 0.01;
+    if let Some((ca, cb, g, m, n)) = *cache {
+        if g == world.generation && near(ca, a) && near(cb, b) {
+            return (m, n);
+        }
+    }
+    let (m, n) = world.between(a, b);
+    *cache = Some((a, b, world.generation, m, n));
+    (m, n)
 }
 
 fn add(st: &mut Stats, s: &Speaker) {
@@ -647,6 +755,53 @@ mod tests {
         let audible = frames.iter().filter(|f| vad::rms(f) > 1e-6).count();
         assert!(audible >= 30 + 5, "voix + souffle : {audible} trames");
         assert!(tail > 0, "puis silence");
+    }
+
+    /// Un mur de béton entre deux joueurs : la voix perd plus de 20 dB ;
+    /// effet coupé par le joueur, ou mur retiré : elle revient. Une occlusion
+    /// imposée par un script s'ajoute.
+    #[test]
+    fn walls_muffle_proximity_voice() {
+        let mut voice = Speech::new(4);
+        let packets: Vec<(u32, Vec<u8>)> = {
+            let mut a = Engine::new();
+            a.forced = true;
+            a.capture_clean(&voice.take(FRAME * 60))
+        };
+        let hear = |setup: &dyn Fn(&mut Engine)| {
+            let mut b = Engine::new();
+            b.listener = Some(Listener { pos: [0.0; 3], heading: 0.0 });
+            b.set_position(5, [0.0, 4.0, 0.0]);
+            setup(&mut b);
+            let mut out = Vec::new();
+            for (i, (seq, p)) in packets.iter().enumerate() {
+                b.receive(5, *seq, VoiceTarget::Proximity, 255, p.clone());
+                let f = b.render();
+                if i >= 20 {
+                    out.extend(f);
+                }
+            }
+            vad::rms(&out)
+        };
+        let wall = |e: &mut Engine| {
+            e.world.add("r", Wall::segment([-5.0, 2.0], [5.0, 2.0], -1.0, 4.0, 0.3, Material::Concrete).unwrap()).unwrap();
+        };
+        let db = |x: f32, r: f32| 20.0 * (x / r).log10();
+        let free = hear(&|_| {});
+        let behind = hear(&wall);
+        assert!(db(behind, free) < -20.0, "mur : {:.1} dB", db(behind, free));
+        let off = hear(&|e: &mut Engine| {
+            wall(e);
+            e.effects.occlusion = false;
+        });
+        assert!(db(off, free).abs() < 0.5, "effet coupé : {:.1} dB", db(off, free));
+        let removed = hear(&|e: &mut Engine| {
+            wall(e);
+            assert_eq!(e.remove_owner("r"), 1);
+        });
+        assert!(db(removed, free).abs() < 0.5);
+        let scripted = hear(&|e: &mut Engine| e.set_script_muffle("s", 5, Some(Material::Vehicle.muffle())));
+        assert!(db(scripted, free) < -5.0, "habitacle : {:.1} dB", db(scripted, free));
     }
 
     /// Alice joue Bob sur ses haut-parleurs, sans casque : son micro le

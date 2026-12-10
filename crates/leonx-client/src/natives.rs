@@ -195,6 +195,19 @@ fn args<T: DeserializeOwned>(v: Value) -> Result<T, String> {
     serde_json::from_value(v).map_err(|e| format!("arguments invalides : {e}"))
 }
 
+/// Matière d'un mur : un nom (`verre`, `vehicule`, `bois`, `placo`, `beton`,
+/// ou en anglais) ou `{ "db": -15, "cutoff": 900 }`.
+fn parse_material(v: &Value) -> Result<leonx_voice::Material, String> {
+    match v {
+        Value::String(s) => leonx_voice::Material::parse(s).ok_or_else(|| format!("matière inconnue : {s}")),
+        Value::Object(o) => {
+            let get = |k: &str| o.get(k).and_then(Value::as_f64).map(|v| v as f32).ok_or(format!("`{k}` manquant"));
+            leonx_voice::Material::custom(get("db")?, get("cutoff")?)
+        }
+        _ => Err("matière : un nom ou { db, cutoff }".into()),
+    }
+}
+
 #[derive(Deserialize)]
 struct Text {
     text: String,
@@ -361,6 +374,8 @@ impl Natives for ClientNatives {
                     "noise_suppression": io.engine.processing().noise.name(),
                     "auto_gain": io.engine.processing().gain,
                     "processing_active": io.engine.processing_active(),
+                    "occlusion": io.engine.effects.occlusion,
+                    "walls": io.engine.world.len(),
                 }))
             }
             "SetVoiceInputMode" => {
@@ -398,8 +413,9 @@ impl Natives for ClientNatives {
                 struct A {
                     spatial: Option<bool>,
                     radio: Option<bool>,
+                    occlusion: Option<bool>,
                 }
-                let A { spatial, radio } = args(a)?;
+                let A { spatial, radio, occlusion } = args(a)?;
                 let mut io = s.audio.lock().unwrap();
                 if let Some(v) = spatial {
                     io.engine.effects.spatial = v;
@@ -407,7 +423,63 @@ impl Natives for ClientNatives {
                 if let Some(v) = radio {
                     io.engine.effects.radio = v;
                 }
+                if let Some(v) = occlusion {
+                    io.engine.effects.occlusion = v;
+                }
                 Ok(Value::Null)
+            }
+            // Murs de la voix (voir leonx_voice::occlusion). Chaque resource ne
+            // retire que les siens ; ils disparaissent avec elle.
+            "AddVoiceWall" => {
+                #[derive(Deserialize)]
+                struct A {
+                    center: Vec3,
+                    size: Vec3,
+                    #[serde(default)]
+                    heading: f32,
+                    material: Value,
+                }
+                let A { center, size, heading, material } = args(a)?;
+                let wall = leonx_voice::Wall::new(
+                    [center.x, center.y, center.z],
+                    [size.x, size.y, size.z],
+                    heading,
+                    parse_material(&material)?,
+                )?;
+                let id = s.audio.lock().unwrap().engine.world.add(resource, wall)?;
+                Ok(json!(id))
+            }
+            "RemoveVoiceWall" => {
+                #[derive(Deserialize)]
+                struct A {
+                    id: u32,
+                }
+                let A { id } = args(a)?;
+                Ok(json!(s.audio.lock().unwrap().engine.world.remove(resource, id)))
+            }
+            "ClearVoiceWalls" => Ok(json!(s.audio.lock().unwrap().engine.world.remove_owner(resource))),
+            "SetPlayerOcclusion" => {
+                #[derive(Deserialize)]
+                struct A {
+                    player: PlayerId,
+                    material: Option<Value>,
+                }
+                let A { player, material } = args(a)?;
+                let m = material.as_ref().map(parse_material).transpose()?.map(|m| m.muffle());
+                s.audio.lock().unwrap().engine.set_script_muffle(resource, player, m);
+                Ok(Value::Null)
+            }
+            "GetVoiceOcclusion" => {
+                #[derive(Deserialize)]
+                struct A {
+                    player: PlayerId,
+                }
+                let A { player } = args(a)?;
+                let io = s.audio.lock().unwrap();
+                Ok(match io.engine.occlusion(player) {
+                    Some((m, n)) => json!({ "db": m.db, "cutoff": m.cutoff, "walls": n }),
+                    None => Value::Null,
+                })
             }
             "SetVoiceProcessing" => {
                 #[derive(Deserialize)]
