@@ -65,6 +65,8 @@ struct Game {
     /// lieu du cercle (`!foncer`, `!stop`, `!cercle`).
     drive: Option<f32>,
     last_tick_at: Instant,
+    /// Dernier nettoyage des panneaux d'interface.
+    ui_cleanup: Instant,
 }
 
 /// Avancement des téléchargements d'assets.
@@ -103,6 +105,8 @@ pub async fn run(server: &str, name: &str, identity: &Identity, password: Option
         armor: 0,
         weapon: "unarmed".into(),
         weapons: Vec::new(),
+        ui: Default::default(),
+        ui_warned: BTreeMap::new(),
     }));
     let (ready_tx, mut ready_rx) = mpsc::unbounded_channel::<Prepared>();
     let (asset_tx, mut asset_rx) = mpsc::unbounded_channel::<AssetEvent>();
@@ -127,6 +131,7 @@ pub async fn run(server: &str, name: &str, identity: &Identity, password: Option
         brains: HashMap::new(),
         drive: None,
         last_tick_at: Instant::now(),
+        ui_cleanup: Instant::now(),
     };
 
     let mut lines = spawn_stdin();
@@ -175,6 +180,7 @@ impl Game {
     }
 
     fn on_tick(&mut self) {
+        self.cleanup_ui();
         // Déplacement simulé en cercle (remplacé par le vrai personnage dans le jeu).
         {
             let mut s = self.state.lock().unwrap();
@@ -552,6 +558,30 @@ impl Game {
         }
     }
 
+    /// Événement d'interface : livré à la seule resource propriétaire du panneau.
+    fn ui_event(&mut self, resource: &str, event: &leonx_ui::UiEvent) {
+        let data = serde_json::to_value(event).unwrap_or_default();
+        self.scripts.trigger_resource(resource, "ui", &data);
+    }
+
+    /// Ferme les panneaux des resources arrêtées ou en défaut : un script
+    /// planté ne laisse jamais un menu bloqué à l'écran.
+    fn cleanup_ui(&mut self) {
+        if self.ui_cleanup.elapsed() < leonx_ui::CLEANUP_EVERY {
+            return;
+        }
+        self.ui_cleanup = Instant::now();
+        let alive: HashSet<String> =
+            self.scripts.resources().into_iter().filter(|r| !r.faulted).map(|r| r.name).collect();
+        let mut s = self.state.lock().unwrap();
+        for r in s.ui.resources() {
+            if !alive.contains(&r) {
+                let n = s.ui.remove_resource(&r);
+                println!("[ui] {n} panneau(x) de {r} fermé(s) : resource arrêtée ou en défaut");
+            }
+        }
+    }
+
     /// Déclenche un événement local, ou le garde de côté si des scripts sont
     /// en cours de chargement (ils ne le rateront pas).
     fn emit_local(&mut self, name: &str, data: serde_json::Value) {
@@ -754,7 +784,7 @@ impl Game {
         let msg = match text {
             "!quit" => return false,
             "!help" => {
-                println!("texte → chat | /cmd → commande | !event nom {{json}} → événement serveur | !scripts | !assets | !ping | !entities | !armes | !arme <nom> | !tirer … | !rafale … | !recharger | !foncer <m/s> | !stop | !cercle | !id | !quit");
+                println!("texte → chat | /cmd → commande | !event nom {{json}} → événement serveur | !scripts | !assets | !ping | !entities | !armes | !arme <nom> | !tirer … | !rafale … | !recharger | !foncer <m/s> | !stop | !cercle | !ui | !clic <bouton> | !saisir <champ> <texte> | !echap | !id | !quit");
                 return true;
             }
             // Outil de test : envoie une fausse position, comme un tricheur. Le
@@ -796,6 +826,41 @@ impl Game {
                 let mut s = self.state.lock().unwrap();
                 s.center = Vec3::new(s.pos.x - off.x, s.pos.y - off.y, s.pos.z);
                 self.drive = None;
+                return true;
+            }
+            // Interface : affichage texte des panneaux et actions du joueur
+            // (dans le jeu : souris, clavier, touche Échap).
+            "!ui" => {
+                let s = self.state.lock().unwrap();
+                let text = s.ui.render_text();
+                print!("{}", if text.is_empty() { "Aucun panneau affiché.\n".to_string() } else { text });
+                return true;
+            }
+            "!echap" => {
+                let closed = self.state.lock().unwrap().ui.escape();
+                match closed {
+                    Some((resource, event)) => {
+                        println!("[ui] {resource}/{} fermé (Échap)", event.panel);
+                        self.ui_event(&resource, &event);
+                    }
+                    None => println!("[ui] aucun panneau n'a le focus"),
+                }
+                return true;
+            }
+            _ if text.starts_with("!clic ") => {
+                let clicked = self.state.lock().unwrap().ui.click(text[6..].trim());
+                match clicked {
+                    Ok((resource, event)) => self.ui_event(&resource, &event),
+                    Err(e) => println!("[ui] {e}"),
+                }
+                return true;
+            }
+            _ if text.starts_with("!saisir ") => {
+                let rest = text[8..].trim();
+                let (input, value) = rest.split_once(' ').unwrap_or((rest, ""));
+                if let Err(e) = self.state.lock().unwrap().ui.type_text(input, value) {
+                    println!("[ui] {e}");
+                }
                 return true;
             }
             "!armes" => {

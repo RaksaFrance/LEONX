@@ -30,7 +30,7 @@ pub mod prelude {
     pub use crate::events::*;
     pub use crate::{
         call, cancel_event, client, command, command_restricted, convar, db, debug, emit, entities, error, every, export, exports,
-        global_state, info, on, on_net, resource_name, server, warn, CommandCtx, Entity, Player, StateBag, Vec3,
+        global_state, info, on, on_net, resource_name, server, ui, warn, CommandCtx, Entity, Player, StateBag, Vec3,
     };
     pub use serde::{Deserialize, Serialize};
     pub use serde_json::{json, Value};
@@ -1396,5 +1396,51 @@ pub mod vehicles {
         pub body: u16,
         pub engine: u16,
         pub destroyed: bool,
+    }
+}
+
+// --- Interface (NUI) ------------------------------------------------------------
+
+/// Client : l'interface, équivalent de la NUI de FiveM, **sans navigateur**.
+///
+/// On décrit des panneaux en Rust ; le client les dessine. Pas de HTML : un
+/// texte (pseudo, message) reste du texte, aucune injection possible.
+///
+/// ```ignore
+/// ui::show(&Panel::new("boutique").title("Supérette").focus(true)
+///     .text("Que voulez-vous ?")
+///     .node(Node::input("quantite", "Quantité", "1"))
+///     .button("acheter:pain", "Pain — 5 $"));
+/// ui::on(|e: UiEvent| if e.kind == "click" { /* e.id, e.values */ });
+/// ```
+///
+/// - `focus(true)` : le panneau prend clavier et souris (menu) ; seul ce
+///   panneau reçoit les clics. Sans focus : affichage seul (HUD).
+/// - Échap ferme toujours le panneau qui a le focus (événement `closed`).
+/// - Montrer le même panneau le met à jour ; ce que le joueur a tapé reste.
+/// - 16 panneaux par resource, 400 éléments par panneau, 30 mises à jour par
+///   seconde (au-delà, ignorées).
+pub mod ui {
+    use super::*;
+    pub use leonx_ui::{Anchor, Node, Panel, TextStyle, UiEvent};
+
+    /// Affiche ou met à jour un panneau. Erreur si le panneau est invalide
+    /// (trop grand, identifiant mal formé, image non streamée…).
+    pub fn show(panel: &Panel) -> Result<(), String> {
+        call::<Value>("UiShow", json!({ "panel": panel })).map(|_| ())
+    }
+
+    pub fn hide(id: &str) -> bool {
+        call("UiHide", json!({ "id": id })).unwrap_or(false)
+    }
+
+    /// Panneaux de cette resource actuellement affichés.
+    pub fn panels() -> Vec<String> {
+        call("UiPanels", Value::Null).unwrap_or_default()
+    }
+
+    /// Événements des panneaux de cette resource (et d'elle seule).
+    pub fn on(f: impl FnMut(UiEvent) + 'static) {
+        crate::on("ui", f);
     }
 }

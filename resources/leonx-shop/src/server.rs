@@ -23,6 +23,12 @@ pub fn start() {
         c.reply(&format!("Supérette : {} — achat : /acheter <objet> [quantité]", list.join(", ")));
     });
 
+    // Catalogue pour le menu du client (les prix restent ceux du serveur).
+    on_net("shop:catalog", |source: Player, _: Value| {
+        let items: Vec<Value> = PRICES.iter().map(|(item, price)| json!({ "item": item, "price": price })).collect();
+        source.trigger("shop:catalog", json!({ "items": items, "max": MAX_PER_PURCHASE }));
+    });
+
     on_net("shop:buy", |source: Player, p: Purchase| {
         let reply = |ok: bool, message: String| source.trigger("shop:result", json!({ "ok": ok, "message": message }));
         let Some(&(_, price)) = PRICES.iter().find(|(item, _)| *item == p.item) else {

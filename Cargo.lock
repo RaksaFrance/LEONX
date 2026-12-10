@@ -2447,6 +2447,7 @@ dependencies = [
  "leonx-net",
  "leonx-protocol",
  "leonx-script-host",
+ "leonx-ui",
  "serde",
  "serde_json",
  "sha2",
@@ -2528,6 +2529,7 @@ dependencies = [
 name = "leonx-sdk"
 version = "0.1.0"
 dependencies = [
+ "leonx-ui",
  "serde",
  "serde_json",
 ]
@@ -2560,6 +2562,14 @@ version = "0.1.0"
 dependencies = [
  "leonx-sdk",
  "serde",
+]
+
+[[package]]
+name = "leonx-ui"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

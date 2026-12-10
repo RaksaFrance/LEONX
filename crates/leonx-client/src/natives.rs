@@ -67,6 +67,9 @@ pub struct AssetEntry {
     pub ready: bool,
 }
 
+/// Taille maximale d'un panneau d'interface (JSON).
+const MAX_PANEL_BYTES: usize = 64 * 1024;
+
 /// Taille maximale d'un fichier lu par un script (`ReadAsset`).
 const MAX_SCRIPT_READ: u64 = 1024 * 1024;
 
@@ -94,6 +97,10 @@ pub struct ClientState {
     pub armor: u16,
     pub weapon: String,
     pub weapons: Vec<WeaponSlot>,
+    /// Interface : panneaux affichés.
+    pub ui: leonx_ui::Ui,
+    /// Dernier avertissement « trop de mises à jour » par resource.
+    pub ui_warned: BTreeMap<String, Instant>,
 }
 
 /// Seau à jetons : débit moyen avec rafales.
@@ -162,7 +169,7 @@ struct Text {
 }
 
 impl Natives for ClientNatives {
-    fn call(&mut self, _resource: &str, name: &str, a: Value) -> Result<Value, String> {
+    fn call(&mut self, resource: &str, name: &str, a: Value) -> Result<Value, String> {
         let mut s = self.state.lock().map_err(|_| "état du client corrompu".to_string())?;
         match name {
             "GetLocalPlayerId" => Ok(json!(s.local_id)),
@@ -342,6 +349,48 @@ impl Natives for ClientNatives {
                 s.out.send(ClientMsg::Reload).map_err(|_| "déconnecté".to_string())?;
                 Ok(Value::Null)
             }
+            "UiShow" => {
+                if serde_json::to_vec(&a).map(|b| b.len()).unwrap_or(usize::MAX) > MAX_PANEL_BYTES {
+                    return Err(format!("panneau trop gros ({} Ko maximum)", MAX_PANEL_BYTES / 1024));
+                }
+                #[derive(Deserialize)]
+                struct A {
+                    panel: leonx_ui::Panel,
+                }
+                let A { panel } = args(a)?;
+                panel.validate(|r, n| s.assets.iter().any(|e| e.asset.resource == r && e.asset.name == n))?;
+                let (id, focus) = (panel.id.clone(), panel.focus);
+                let now = Instant::now();
+                match s.ui.show(resource, panel, now)? {
+                    leonx_ui::Shown::New => {
+                        println!("[ui] {resource}/{id} affiché{}", if focus { " (focus)" } else { "" });
+                        Ok(json!(true))
+                    }
+                    leonx_ui::Shown::Updated | leonx_ui::Shown::Unchanged => Ok(json!(true)),
+                    leonx_ui::Shown::Throttled => {
+                        // Averti au plus une fois par seconde : pas de journal noyé.
+                        let warned = s.ui_warned.get(resource).is_some_and(|t| now.duration_since(*t).as_secs() < 1);
+                        if !warned {
+                            println!("[ui] {resource} : trop de mises à jour de l'interface, certaines sont ignorées");
+                            s.ui_warned.insert(resource.to_string(), now);
+                        }
+                        Ok(json!(false))
+                    }
+                }
+            }
+            "UiHide" => {
+                #[derive(Deserialize)]
+                struct A {
+                    id: String,
+                }
+                let A { id } = args(a)?;
+                let hidden = s.ui.hide(resource, &id);
+                if hidden {
+                    println!("[ui] {resource}/{id} fermé");
+                }
+                Ok(json!(hidden))
+            }
+            "UiPanels" => Ok(json!(s.ui.ids_of(resource))),
             "GetLocalVehicle" => Ok(match s.vehicle {
                 Some((vehicle, seat)) => json!({ "vehicle": vehicle, "seat": seat }),
                 None => Value::Null,

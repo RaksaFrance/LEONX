@@ -540,6 +540,28 @@ impl<N: Natives> ScriptHost<N> {
         cancelled
     }
 
+    /// Déclenche un événement pour une seule resource (événements de ses
+    /// panneaux d'interface : les autres resources ne les voient pas).
+    pub fn trigger_resource(&mut self, resource: &str, event: &str, payload: &Value) -> bool {
+        let slots: Vec<_> = self.find(resource).into_iter().collect();
+        let bytes = serde_json::to_vec(payload).unwrap_or_else(|_| b"null".to_vec());
+        let mut cancelled = false;
+        for slot in &slots {
+            let mut r = slot.lock();
+            if r.faulted || !r.store.data().subscriptions.contains(event) {
+                continue;
+            }
+            r.store.data_mut().cancelled = false;
+            if let Err(e) = r.deliver(event, &bytes) {
+                r.fault(event, &e);
+            }
+            cancelled |= r.store.data().cancelled;
+        }
+        let all = self.slots();
+        self.pump(&all);
+        cancelled
+    }
+
     /// `true` si au moins une resource active écoute `event`.
     pub fn has_subscriber(&self, event: &str) -> bool {
         self.slots().iter().any(|r| {

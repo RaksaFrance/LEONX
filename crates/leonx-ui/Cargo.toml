@@ -1,0 +1,12 @@
+[package]
+name = "leonx-ui"
+description = "Interface LEONX (NUI sans navigateur) : panneaux décrits en Rust, validés et rendus par le client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

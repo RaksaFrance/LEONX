@@ -61,7 +61,10 @@ de leur forum et de guides d'hébergeurs (sources en fin de page). Les protectio
 | Téléchargement coupé ou corrompu | Reconnexion qui retélécharge tout, fichier abîmé chargé par le jeu | Reprise (`Range`) ; empreinte SHA-256 vérifiée avant d'entrer dans le cache et à chaque lecture | fait |
 | Cache qui grossit sans fin | Disque plein | Cache plafonné, nettoyé en commençant par les fichiers les moins récemment utilisés | fait |
 | Fichier publié par erreur (lien vers un fichier du serveur, `.exe`) | Fuite de secrets, fichiers dangereux chez les joueurs | Liens symboliques refusés, extensions autorisées seulement | fait |
-| Interface web (NUI/CEF) qui fuit | Crash « out of memory » | Plafond mémoire et limite de messages par seconde pour l'interface | avec l'interface |
+| Interface web (NUI/CEF) qui fuit | Crash « out of memory » | Pas de navigateur : panneaux décrits en Rust et dessinés par le client ; 16 panneaux par resource, 400 éléments et 64 Ko par panneau, 30 mises à jour par seconde | fait |
+| Souris bloquée à l'écran (`SetNuiFocus` jamais rendu) | Joueur coincé, obligé de quitter | Un seul panneau a le focus ; Échap le ferme toujours, quoi que fasse le script | fait |
+| Injection HTML/JavaScript dans la NUI (pseudo ou message piégé) | Code exécuté chez tous les joueurs, vol de données | Ni HTML ni JavaScript : un texte est affiché tel quel ; images limitées aux png/jpg streamés | fait |
+| Resource plantée ou arrêtée qui laisse son interface ouverte | Menu figé, focus perdu | Panneaux d'une resource arrêtée ou en défaut fermés dans la seconde ; une resource ne touche qu'à ses panneaux et ne reçoit que leurs événements | fait |
 
 ## Sources
 

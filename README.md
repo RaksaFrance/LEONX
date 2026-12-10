@@ -39,6 +39,9 @@ serveur, launcher, client et scripts.
 - **Dégâts des véhicules** décidés par le serveur. Les tirs sont vérifiés et les chocs
   sont déduits des positions. Moteur détruit : le véhicule roule au pas. Carrosserie
   détruite : il explose, et seul le serveur peut créer une explosion.
+- **Interface (NUI) sans navigateur** : panneaux décrits en Rust (HUD, menus, formulaires),
+  dessinés par le client. Pas de CEF, donc pas d'injection HTML. Échap rend toujours la
+  main, et les panneaux d'une resource plantée disparaissent.
 - **Streaming d'assets** : dossier `stream/` des resources, vérifié par le serveur,
   téléchargé en arrière-plan par les joueurs avec reprise et cache vérifié.
 - **Base de données** SQLite intégrée (`db::execute`, `db::query`), avec délai maximal par requête.
@@ -461,6 +464,64 @@ on("vehicleDestroyed", |e: VehicleDestroyed| { /* épave à retirer */ });
 retire les épaves après 30 s. Pour tester avec le client de test :
 `!tirer vehicule <id>`, `!foncer <m/s>`, `!stop` (arrêt net) et `!cercle`.
 
+### Interface (NUI)
+
+L'interface de FiveM (NUI) est une page web dans un navigateur intégré (CEF).
+C'est une des premières causes de crash : processus CEF qui grossit jusqu'au
+« out of memory ». C'est aussi la cause de la souris bloquée à l'écran quand
+un script oublie de rendre le focus, et de failles XSS : un pseudo ou un
+message de chat contenant du HTML s'exécute chez tous les joueurs.
+
+LEONX n'a **pas de navigateur**. Un script client décrit des **panneaux** en
+Rust (textes, boutons, champs de saisie, barres, images streamées), et le
+client les dessine lui-même.
+
+```rust
+use leonx_sdk::ui::{Anchor, Node, Panel, UiEvent};
+
+// HUD : affichage seul, sans focus.
+ui::show(&Panel::new("hud").anchor(Anchor::TopRight)
+    .text(format!("{} $", argent))
+    .node(Node::progress(poids, "Poids")))?;
+
+// Menu : prend clavier et souris.
+ui::show(&Panel::new("boutique").title("Supérette").focus(true)
+    .node(Node::input("quantite", "Quantité", "1"))
+    .button("acheter:pain", "Pain — 5 $")
+    .button("fermer", "Fermer"))?;
+
+ui::on(|e: UiEvent| match (e.kind.as_str(), e.id.as_deref()) {
+    ("click", Some("fermer")) => { ui::hide("boutique"); }
+    ("click", Some(id)) => { /* e.values["quantite"] : ce que le joueur a tapé */ }
+    ("closed", _) => { /* Échap */ }
+    _ => {}
+});
+```
+
+- **Pas d'injection** : il n'y a ni HTML ni JavaScript. Un texte est affiché tel quel.
+- **Focus** : un seul panneau a le clavier et la souris, et seul ce panneau
+  reçoit les clics. **Échap le ferme toujours**, quoi que fasse le script.
+  Quand il se ferme, le focus revient au panneau précédent.
+- **Isolation** : une resource ne voit et ne modifie que ses propres panneaux,
+  et reçoit seulement leurs événements.
+- **Nettoyage** : les panneaux d'une resource arrêtée ou en défaut disparaissent
+  dans la seconde. Un script planté ne laisse pas de menu bloqué.
+- **Limites** :
+  - 16 panneaux par resource ;
+  - 400 éléments et 8 niveaux d'imbrication par panneau, 64 Ko au plus ;
+  - textes de 1000 caractères au plus ;
+  - 30 mises à jour par seconde par resource, les suivantes sont ignorées avec
+    un avertissement.
+- **Mise à jour** : montrer à nouveau un panneau le met à jour, et ce que le
+  joueur a tapé est conservé. S'il n'a pas changé, rien n'est refait.
+- **Images** : seulement des fichiers png ou jpg streamés par une resource
+  (dossier `stream/`).
+
+Exemples : `leonx-core` affiche un HUD (nom, métier, argent, poids ; `/hud` pour
+le masquer). `leonx-shop` ouvre un menu d'achat avec `/boutique`, et le serveur
+garde les prix et valide chaque achat. Dans le client de test : `!ui` affiche
+les panneaux en texte, `!clic <bouton>`, `!saisir <champ> <texte>`, `!echap`.
+
 ### Streaming d'assets (dossier `stream/`)
 
 Comme sur FiveM, une resource peut fournir des fichiers au jeu : modèles,
@@ -546,6 +607,7 @@ crates/
   leonx-net           transport : QUIC sur UDP, TLS 1.3, datagrammes, empreintes
   leonx-script-host   moteur de scripts : wasmtime, ABI, watchdog, mémoire, exports
   leonx-sdk           bibliothèque des scripts (on, emit, command, Player, server…)
+  leonx-ui            interface (NUI) : panneaux, validation, focus, limites
   leonx-server        serveur dédié : boucle de jeu, natives, réseau, HTTP, console
   leonx-client        client de test : scripts client, mode interactif et bots
   leonx-launcher      launcher LEONX (binaire `leonx`)
@@ -603,6 +665,8 @@ Le futur client dans le jeu réutilisera le même moteur avec les natives de GTA
 - [x] PNJ : tâches répliquées, simulation par le joueur proche ou le serveur, santé et mort
 - [x] Combat et armes vérifiés par le serveur (dégâts, cadence, munitions, portée)
 - [x] Dégâts des véhicules (tirs, chocs, moteur, explosions) décidés par le serveur
+- [x] Interface (NUI) sans navigateur : panneaux Rust, focus, isolation, limites
+- [ ] Rendu graphique de l'interface dans le jeu (aujourd'hui : rendu texte du client de test)
 - [ ] Client dans le jeu, quand une version PC de GTA VI existera
 
 ## Licence

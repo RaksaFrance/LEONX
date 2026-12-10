@@ -7,6 +7,8 @@ use std::cell::RefCell;
 
 thread_local! {
     static DATA: RefCell<Option<PlayerData>> = const { RefCell::new(None) };
+    /// HUD affiché (`/hud` le masque ou le réaffiche).
+    static HUD: RefCell<bool> = const { RefCell::new(true) };
 }
 
 pub fn start() {
@@ -18,6 +20,7 @@ pub fn start() {
             d.bank
         ));
         DATA.with(|data| *data.borrow_mut() = Some(d));
+        refresh_hud();
     });
 
     client::on_server("leonx:playerUpdated", |d: PlayerData| {
@@ -33,21 +36,47 @@ pub fn start() {
             }
         }
         DATA.with(|data| *data.borrow_mut() = Some(d));
+        refresh_hud();
     });
 
-    // Affichage local, sans requête au serveur.
-    command("hud", |c| match DATA.with(|data| data.borrow().clone()) {
-        Some(d) => c.reply(&format!(
-            "{} | {} | {} $ liquide | {} $ banque | {:.1} kg",
-            d.name,
-            d.job_label(),
-            d.cash,
-            d.bank,
-            d.weight() as f32 / 1000.0
-        )),
-        None => c.reply("Personnage pas encore chargé."),
+    // `/hud` masque ou réaffiche le HUD.
+    command("hud", |c| {
+        let visible = HUD.with(|h| {
+            let mut h = h.borrow_mut();
+            *h = !*h;
+            *h
+        });
+        if visible {
+            refresh_hud();
+        } else {
+            ui::hide("hud");
+        }
+        c.reply(if visible { "HUD affiché." } else { "HUD masqué." });
     });
 
     // Les autres scripts client peuvent lire le personnage local.
     export("GetPlayerData", |_: Value| Ok(DATA.with(|data| data.borrow().clone())));
+}
+
+/// HUD en haut à droite : nom, métier, argent, poids porté.
+fn refresh_hud() {
+    if !HUD.with(|h| *h.borrow()) {
+        return;
+    }
+    let Some(d) = DATA.with(|data| data.borrow().clone()) else { return };
+    let load = d.weight() as f32 / MAX_WEIGHT as f32;
+    let panel = ui::Panel::new("hud")
+        .anchor(ui::Anchor::TopRight)
+        .node(ui::Node::styled(d.name.clone(), ui::TextStyle::Title))
+        .text(d.job_label())
+        .node(ui::Node::Row {
+            children: vec![
+                ui::Node::styled(format!("{} $", d.cash), ui::TextStyle::Success),
+                ui::Node::styled(format!("banque {} $", d.bank), ui::TextStyle::Muted),
+            ],
+        })
+        .node(ui::Node::progress(load, format!("{:.1} kg", d.weight() as f32 / 1000.0)));
+    if let Err(e) = ui::show(&panel) {
+        warn(&format!("HUD : {e}"));
+    }
 }
