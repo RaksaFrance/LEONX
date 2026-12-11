@@ -64,6 +64,18 @@ fn load_walls() -> Option<usize> {
             Err(e) => warn(&format!("murs.json : {e}")),
         }
     }
+    // Escaliers : la voix passe d'un étage à l'autre par eux.
+    for s in data.get("stairs").and_then(Value::as_array).into_iter().flatten() {
+        let (Some(bottom), Some(top)) = (v3(s, "bottom"), v3(s, "top")) else {
+            warn("murs.json : escalier incomplet ignoré");
+            continue;
+        };
+        let f = |k: &str| s.get(k).and_then(Value::as_f64).map(|v| v as f32);
+        match voice::add_stairs(&voice::VoiceStairs { bottom, top, width: f("width"), reflect: f("reflect") }) {
+            Ok(_) => n += 1,
+            Err(e) => warn(&format!("murs.json : {e}")),
+        }
+    }
     // Couloirs : ils guident la voix, elle en passe les angles.
     for c in data.get("corridors").and_then(Value::as_array).into_iter().flatten() {
         let points: Option<Vec<[f32; 2]>> = c.get("points").and_then(Value::as_array).map(|pts| {
@@ -252,10 +264,11 @@ pub fn start() {
         }
         let a = voice::audio();
         let mut msg = format!(
-            "Murs : {}, portes : {}, couloirs : {}, pièces : {} ; voix étouffée par les murs : {}, réverbération : {}, échos : {}. Vous êtes {}.",
+            "Murs : {}, portes : {}, couloirs : {}, escaliers : {}, pièces : {} ; voix étouffée par les murs : {}, réverbération : {}, échos : {}. Vous êtes {}.",
             a.walls,
             a.doors,
             a.corridors,
+            a.stairs,
             a.rooms,
             if a.occlusion { "oui" } else { "non" },
             if a.reverb { "oui" } else { "non" },
@@ -268,9 +281,10 @@ pub fn start() {
                 if let Some(v) = o.via {
                     let corners = v.hops.iter().filter(|h| h.corner.is_some()).count();
                     let crossings = v.hops.iter().filter(|h| h.junction.is_some()).count();
+                    let stairs = v.hops.iter().filter(|h| h.stairs.is_some()).count();
                     msg.push_str(&format!(
-                        ", par {} porte(s), {corners} angle(s) et {crossings} croisement(s) de couloirs, virages de {:.0}°",
-                        v.hops.len() - corners - crossings,
+                        ", par {} porte(s), {corners} angle(s), {crossings} croisement(s) de couloirs et {stairs} escalier(s), virages de {:.0}°",
+                        v.hops.len() - corners - crossings - stairs,
                         v.angle
                     ));
                 }

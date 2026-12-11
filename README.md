@@ -772,6 +772,29 @@ on("voiceTalking", |e: voice::VoiceTalking| { /* e.player, e.talking, e.target *
       (« porte mieux (couloir) : +4 dB »).
     - Native `AddVoiceCorridor`, SDK `voice::add_corridor`, et section
       `corridors` de `murs.json`.
+  - **Escaliers entre étages.** Un plancher est un mur plat (une dalle de
+    béton), qui coupe la voix d'un étage à l'autre. Un **escalier** se
+    décrit par ses deux paliers, au sol, et sa largeur :
+    - sa cage perce les dalles au-dessus de la volée : une voix qui passe
+      par la trémie n'est pas étouffée ;
+    - la voix va d'un étage à l'autre par l'escalier : un angle en haut, un
+      en bas, et la volée la guide comme un couloir court ;
+    - le chemin se combine avec les portes, les couloirs et les croisements
+      (jusqu'à 5 passages).
+
+    Essai (`murs.json` : dalle de 30 cm sur 20 × 20 m, escalier de 8 m qui
+    monte de 4 m) :
+
+    | Alice (à l'étage) | Voix de Bob (en bas) |
+    |---|---|
+    | à 2 m de la trémie | −1 dB, aigus à 5,9 kHz, par l'escalier (84° de virages) |
+    | à 13 m de la trémie | −4 dB, aigus à 3,3 kHz, par l'escalier (120° de virages) |
+    | sans l'escalier | étouffée par la dalle de béton (test unitaire) |
+
+    Outils : client de test `!escalier <x1> <y1> <z1> <x2> <y2> <z2> [largeur]`,
+    `!dalle <x1> <y1> <x2> <y2> <z>` et `!placer <x> <y> [cap] [z]` ; native
+    `AddVoiceStairs`, SDK `voice::add_stairs`, section `stairs` de
+    `murs.json`. `!voix` affiche « escalier #29 (vers le bas) ».
   - **Hors réseau.** Rien ne passe par le réseau, et la radio et le téléphone
     ne sont jamais étouffés.
 - **Réverbération des pièces** (proximité) : une voix dans un garage, une
@@ -1051,6 +1074,7 @@ Le futur client dans le jeu réutilisera le même moteur avec les natives de GTA
 - [x] Chemins par plusieurs portes (pièce, couloir, autre pièce : jusqu'à 3 portes)
 - [x] Propagation par les couloirs (voix guidée, angles des couloirs en L)
 - [x] Croisements de couloirs (T, X, bout à bout : trouvés tout seuls, la voix s'y partage)
+- [x] Escaliers entre étages (la cage perce les dalles, la voix passe par la volée)
 - [x] Réverbération des pièces (acoustiques décrites par les resources)
 - [x] Premières réflexions (sources images, échos des six faces de la pièce)
 - [x] Réflexions du second ordre (coins, arêtes, allers-retours : jusqu'à 24 échos)

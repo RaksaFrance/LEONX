@@ -1622,6 +1622,9 @@ pub mod voice {
         /// Croisements de couloirs trouvés.
         #[serde(default)]
         pub junctions: usize,
+        /// Escaliers connus du client.
+        #[serde(default)]
+        pub stairs: usize,
     }
 
     /// Client : une pièce qui résonne (zone de réverbération). Elle ne
@@ -1748,6 +1751,40 @@ pub mod voice {
         /// Croisement de couloirs (en T, en X, bout à bout), trouvé tout seul.
         #[serde(default)]
         pub junction: Option<u32>,
+        /// Escalier, et s'il est monté (`up`) en allant de l'auditeur vers
+        /// l'orateur.
+        #[serde(default)]
+        pub stairs: Option<u32>,
+        #[serde(default)]
+        pub up: Option<bool>,
+    }
+
+    /// Client : un escalier d'un étage à l'autre. Les paliers se donnent au
+    /// sol (la voix y passe 1 m plus haut, comme la position d'un joueur).
+    /// Sa cage perce les dalles (murs plats) au-dessus de la volée, et la voix
+    /// passe d'un étage à l'autre par lui.
+    #[derive(Serialize, Debug, Clone)]
+    pub struct VoiceStairs {
+        /// Palier du bas.
+        pub bottom: Vec3,
+        /// Palier du haut (1 à 10 m plus haut, volée de 0,5 à 30 m).
+        pub top: Vec3,
+        /// Largeur (0,6 à 10 m, 1,5 par défaut).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub width: Option<f32>,
+        /// Part du son renvoyée par la cage (0 à 0,95, 0,6 par défaut).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub reflect: Option<f32>,
+    }
+
+    /// Client : ajoute un escalier (retiré avec la resource). Renvoie son numéro.
+    pub fn add_stairs(stairs: &VoiceStairs) -> Result<u32, String> {
+        call("AddVoiceStairs", json!(stairs))
+    }
+
+    /// Client : retire un escalier de cette resource.
+    pub fn remove_stairs(id: u32) -> bool {
+        call("RemoveVoiceStairs", json!({ "id": id })).unwrap_or(false)
     }
 
     /// Client : ajoute un couloir (retiré avec la resource). Renvoie son numéro.
@@ -1820,7 +1857,7 @@ pub mod voice {
         call("RemoveVoiceWall", json!({ "id": id })).unwrap_or(false)
     }
 
-    /// Client : retire tous les murs, portes, couloirs et pièces de cette resource ;
+    /// Client : retire tous les murs, portes, couloirs, escaliers et pièces de cette resource ;
     /// renvoie leur nombre.
     pub fn clear_walls() -> usize {
         call("ClearVoiceWalls", Value::Null).unwrap_or(0)

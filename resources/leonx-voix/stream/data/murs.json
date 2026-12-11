@@ -18,7 +18,12 @@
   "doors": [
     { "name": "garage", "center": [11, 0, 0.1], "size": [1.2, 0.6, 2.2], "heading": 90, "material": "bois", "open": 1 }
   ],
+  "_stairs": "Escaliers : bottom et top, les paliers au sol (top de 1 à 10 m plus haut), width (1,5 par défaut), reflect (0,6). La cage perce les dalles (murs plats) au-dessus de la volée ; la voix passe d'un étage à l'autre par l'escalier.",
+  "stairs": [
+    { "name": "immeuble de test", "bottom": [62, -5, -1], "top": [62, 3, 3], "width": 1.5 }
+  ],
   "walls": [
+    { "name": "immeuble de test, dalle de l'étage", "center": [70, 0, 2.85], "size": [20, 20, 0.3], "heading": 0, "material": "beton" },
     { "name": "garage de test (volume fermé)", "center": [15, 0, 1], "size": [8, 8, 4], "heading": 0, "material": "beton" },
     { "name": "couloir en L, mur sud (ouest)", "center": [42.5, -1, 1], "size": [7, 0.2, 4], "heading": 0, "material": "beton" },
     { "name": "couloir en L, mur sud (est)", "center": [52, -1, 1], "size": [8, 0.2, 4], "heading": 0, "material": "beton" },

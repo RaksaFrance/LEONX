@@ -49,6 +49,14 @@
 //! Les **croisements** (en T, en X, deux couloirs bout à bout) sont trouvés
 //! tout seuls ([`Junction`]). Ce sont aussi des passages, et la voix s'y
 //! partage entre les branches : celle qui les longe tout droit y perd aussi.
+//!
+//! ## Escaliers
+//!
+//! Un **escalier** relie deux paliers, d'un étage à l'autre. Sa cage perce
+//! les dalles (boîtes plates) au-dessus de la volée : une ligne qui y passe
+//! n'est pas étouffée par la dalle. C'est aussi un passage pour la
+//! recherche de chemin : la voix tourne sur un palier, monte ou descend la
+//! volée, tourne sur l'autre palier ; la cage la guide comme un couloir.
 
 use crate::fx::{Biquad, OPEN};
 use crate::reverb::Acoustics;
@@ -66,8 +74,9 @@ pub const BEND_DB: f32 = 10.0;
 pub const BEND_CUTOFF: f32 = 1_500.0;
 /// Portes seules essayées au plus pour un chemin (les plus proches d'abord).
 const MAX_DOOR_PATHS: usize = 8;
-/// Passages au plus dans un détour (portes et angles de couloir).
-pub const MAX_CHAIN: usize = 4;
+/// Passages au plus dans un détour (portes, angles et croisements de
+/// couloir, escaliers).
+pub const MAX_CHAIN: usize = 5;
 /// Passages proches (portes, angles) retenus pour chercher les détours.
 pub const MAX_DOOR_NODES: usize = 12;
 /// Détours par plusieurs portes recalculés exactement.
@@ -85,6 +94,13 @@ pub const MIN_DB: f32 = -40.0;
 pub const MAX_GAIN_DB: f32 = 6.0;
 /// Couloirs au plus.
 pub const MAX_CORRIDORS: usize = 1_000;
+/// Escaliers au plus.
+pub const MAX_STAIRS: usize = 1_000;
+/// Hauteur de la position d'un joueur au-dessus du sol (m), comme dans GTA :
+/// un palier d'escalier se donne au sol, la voix y passe à cette hauteur.
+pub const STAND_HEIGHT: f32 = 1.0;
+/// Hauteur libre au-dessus d'une volée d'escalier, pour son guide (m).
+const STAIR_HEADROOM: f32 = 2.5;
 /// Points d'un couloir au plus.
 pub const MAX_CORRIDOR_POINTS: usize = 32;
 /// Angle de couloir : perte pour un virage de 90° (dB). Moins qu'au bord
@@ -382,6 +398,65 @@ pub enum Hop {
     Corner { corridor: u32, vertex: u8 },
     /// Un croisement de couloirs (son numéro).
     Junction(u32),
+    /// Un escalier ; `up` : la voix le monte en allant de l'auditeur vers
+    /// l'orateur (l'auditeur est en bas).
+    Stairs { stairs: u32, up: bool },
+}
+
+/// Guide d'un conduit (couloir, cage d'escalier) de section `width` ×
+/// `height` sur `len` mètres : voir [`Corridor::guide_db`].
+fn guide_db(width: f32, height: f32, reflectivity: f32, len: f32) -> f32 {
+    let l0 = (width * height).sqrt();
+    let alpha = 1.5 * (1.0 - reflectivity) / width.min(height);
+    (10.0 * (1.0 + len.max(0.0) / l0).log10() - alpha * len.max(0.0)).clamp(0.0, MAX_GAIN_DB)
+}
+
+/// Un escalier entre deux étages.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Stairs {
+    /// Palier du bas et palier du haut, au sol.
+    pub bottom: [f32; 3],
+    pub top: [f32; 3],
+    pub width: f32,
+    /// Part du son renvoyée par les parois de la cage (0 à 0,95).
+    pub reflectivity: f32,
+    /// La cage : du sol du bas à un peu au-dessus du sol du haut, sur toute
+    /// la volée (paliers compris). Elle perce les dalles qu'elle traverse.
+    well: Wall,
+}
+
+impl Stairs {
+    pub fn new(bottom: [f32; 3], top: [f32; 3], width: f32, reflectivity: f32) -> Result<Self, String> {
+        if !bottom.iter().chain(&top).chain([&width, &reflectivity]).all(|v| v.is_finite()) {
+            return Err("valeurs invalides".into());
+        }
+        let rise = top[2] - bottom[2];
+        let run = dist2([bottom[0], bottom[1]], [top[0], top[1]]);
+        if !(1.0..=10.0).contains(&rise) || !(0.5..=30.0).contains(&run) || !(0.6..=10.0).contains(&width) || !(0.0..=0.95).contains(&reflectivity) {
+            return Err("escalier invalide : de 1 à 10 m de haut, volée de 0,5 à 30 m, largeur de 0,6 à 10 m, réflectivité de 0 à 0,95 (le palier du haut plus haut que celui du bas)".into());
+        }
+        let (z0, z1) = (bottom[2] + 0.1, top[2] + 0.5);
+        let heading = (top[1] - bottom[1]).atan2(top[0] - bottom[0]).to_degrees();
+        let center = [(bottom[0] + top[0]) / 2.0, (bottom[1] + top[1]) / 2.0, (z0 + z1) / 2.0];
+        let well = Wall::new(center, [run + width, width, z1 - z0], heading, Material::Glass)?;
+        Ok(Stairs { bottom, top, width, reflectivity, well })
+    }
+
+    /// Où passe la voix sur le palier du bas ou du haut.
+    fn landing(&self, top: bool) -> [f32; 3] {
+        let p = if top { self.top } else { self.bottom };
+        [p[0], p[1], p[2] + STAND_HEIGHT]
+    }
+
+    /// Ce que la cage apporte à une voix qui y parcourt `len` mètres.
+    pub fn guide_db(&self, len: f32) -> f32 {
+        guide_db(self.width, STAIR_HEADROOM, self.reflectivity, len)
+    }
+
+    /// Le point est-il dans la cage ?
+    pub fn contains(&self, p: [f32; 3]) -> bool {
+        self.well.contains(p)
+    }
 }
 
 /// Un croisement de couloirs : en T (l'un finit dans l'autre), en X (ils se
@@ -546,9 +621,7 @@ impl Corridor {
     /// taille de la section. Mais chaque rebond perd ce que la paroi absorbe :
     /// 1,5 × (1 − réflectivité) / la plus petite dimension, en dB par mètre.
     pub fn guide_db(&self, len: f32) -> f32 {
-        let l0 = (self.width * self.height).sqrt();
-        let alpha = 1.5 * (1.0 - self.reflectivity) / self.width.min(self.height);
-        (10.0 * (1.0 + len.max(0.0) / l0).log10() - alpha * len.max(0.0)).clamp(0.0, MAX_GAIN_DB)
+        guide_db(self.width, self.height, self.reflectivity, len)
     }
 
     /// Branches du couloir à ce point : 1 s'il y finit, 2 s'il le traverse.
@@ -609,6 +682,7 @@ pub struct World {
     rooms: BTreeMap<u32, (String, Room)>,
     doors: BTreeMap<u32, (String, Door)>,
     corridors: BTreeMap<u32, (String, Corridor)>,
+    stairs: BTreeMap<u32, (String, Stairs)>,
     /// Croisements de couloirs, recalculés à chaque ajout ou retrait.
     junctions: BTreeMap<u32, Junction>,
     next_junction: u32,
@@ -625,7 +699,7 @@ pub struct World {
 impl World {
     fn next_id(&mut self) -> u32 {
         self.next = self.next.wrapping_add(1).max(1);
-        while self.walls.contains_key(&self.next) || self.rooms.contains_key(&self.next) || self.doors.contains_key(&self.next) || self.corridors.contains_key(&self.next) {
+        while self.walls.contains_key(&self.next) || self.rooms.contains_key(&self.next) || self.doors.contains_key(&self.next) || self.corridors.contains_key(&self.next) || self.stairs.contains_key(&self.next) {
             self.next = self.next.wrapping_add(1).max(1);
         }
         self.next
@@ -726,6 +800,30 @@ impl World {
         self.link(id);
         self.generation += 1;
         Ok(id)
+    }
+
+    /// Ajoute un escalier (sa cage est rangée dans la grille). Renvoie son numéro.
+    pub fn add_stairs(&mut self, owner: &str, stairs: Stairs) -> Result<u32, String> {
+        if self.stairs.len() >= MAX_STAIRS {
+            return Err(format!("trop d'escaliers ({MAX_STAIRS} au plus)"));
+        }
+        let id = self.next_id();
+        self.index(id, &stairs.well);
+        self.stairs.insert(id, (owner.to_string(), stairs));
+        self.generation += 1;
+        Ok(id)
+    }
+
+    pub fn stair(&self, id: u32) -> Option<&Stairs> {
+        self.stairs.get(&id).map(|(_, s)| s)
+    }
+
+    pub fn all_stairs(&self) -> impl Iterator<Item = (u32, &str, &Stairs)> {
+        self.stairs.iter().map(|(id, (o, s))| (*id, o.as_str(), s))
+    }
+
+    pub fn stairs_count(&self) -> usize {
+        self.stairs.len()
     }
 
     /// Cherche les croisements du couloir `id` avec les autres.
@@ -908,6 +1006,16 @@ impl World {
 
     /// Retire un mur, une porte ou une pièce, s'il appartient à `owner`.
     pub fn remove(&mut self, owner: &str, id: u32) -> bool {
+        if let Some((o, s)) = self.stairs.get(&id) {
+            if o != owner {
+                return false;
+            }
+            let well = s.well;
+            self.stairs.remove(&id);
+            self.unindex(id, &well);
+            self.generation += 1;
+            return true;
+        }
         if let Some((o, _)) = self.corridors.get(&id) {
             if o != owner {
                 return false;
@@ -954,6 +1062,7 @@ impl World {
             .chain(self.rooms.iter().map(|(id, (o, _))| (id, o)))
             .chain(self.doors.iter().map(|(id, (o, _))| (id, o)))
             .chain(self.corridors.iter().map(|(id, (o, _))| (id, o)))
+            .chain(self.stairs.iter().map(|(id, (o, _))| (id, o)))
             .filter(|(_, o)| *o == owner)
             .map(|(id, _)| *id)
             .collect();
@@ -972,6 +1081,7 @@ impl World {
             .chain(self.rooms.values().map(|(o, _)| o.clone()))
             .chain(self.doors.values().map(|(o, _)| o.clone()))
             .chain(self.corridors.values().map(|(o, _)| o.clone()))
+            .chain(self.stairs.values().map(|(o, _)| o.clone()))
             .collect();
         o.dedup();
         o.sort();
@@ -984,7 +1094,7 @@ impl World {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.walls.is_empty() && self.rooms.is_empty() && self.doors.is_empty() && self.corridors.is_empty()
+        self.walls.is_empty() && self.rooms.is_empty() && self.doors.is_empty() && self.corridors.is_empty() && self.stairs.is_empty()
     }
 
     pub fn walls(&self) -> impl Iterator<Item = (u32, &str, &Wall)> {
@@ -1004,6 +1114,7 @@ impl World {
         }
         let ids = self.near([a[0].min(b[0]), a[1].min(b[1]), a[0].max(b[0]), a[1].max(b[1])]);
         let doors: Vec<&Door> = ids.iter().filter_map(|id| self.door(*id)).collect();
+        let wells: Vec<&Stairs> = ids.iter().filter_map(|id| self.stair(*id)).collect();
         let mut n = 0;
         for id in ids {
             let Some((_, w)) = self.walls.get(&id) else { continue };
@@ -1011,10 +1122,17 @@ impl World {
             // Chaque passage de la paroi (entrée, sortie) doit tomber dans une
             // porte ; sinon, c'est le mur. La porte la plus ouverte compte
             // en un point, le passage le plus étouffé pour la paroi.
+            // Une dalle (boîte plate) passée dans la cage d'un escalier : percée.
+            let slab = w.half[2] < w.half[0].min(w.half[1]);
             let mut through: Option<Muffle> = Some(Muffle::CLEAR);
             for t in [entry, exit].into_iter().flatten() {
                 let p = lerp(a, b, t);
-                let best = doors.iter().filter(|d| d.passes(p)).map(|d| d.muffle()).max_by(|x, y| x.db.total_cmp(&y.db));
+                let best = doors
+                    .iter()
+                    .filter(|d| d.passes(p))
+                    .map(|d| d.muffle())
+                    .chain((slab && wells.iter().any(|s| s.contains(p))).then_some(Muffle::CLEAR))
+                    .max_by(|x, y| x.db.total_cmp(&y.db));
                 through = match (through, best) {
                     (Some(cur), Some(dm)) => Some(if dm.db < cur.db { dm } else { cur }),
                     _ => None,
@@ -1034,17 +1152,18 @@ impl World {
     }
 
     /// Ce que l'auditeur `a` entend de l'orateur `b` : la ligne droite à
-    /// travers les murs, ou, si c'est plus fort, un détour par des portes ou
-    /// les angles d'un couloir (diffraction).
+    /// travers les murs, ou, si c'est plus fort, un détour par des portes,
+    /// les angles et croisements des couloirs, ou un escalier (diffraction).
     ///
     /// Un détour passe par une chaîne de passages ([`MAX_CHAIN`] au plus) :
-    /// sortir d'une pièce, longer un couloir, en passer l'angle, entrer dans
-    /// une autre pièce. À chaque porte, la voix tourne : `BEND_DB` dB et des
-    /// aigus coupés vers `BEND_CUTOFF` Hz pour 90°, proportionnellement à
-    /// l'angle (au coin d'un couloir : `CORNER_DB`, `CORNER_CUTOFF`). S'y
-    /// ajoutent la distance en plus, ce que chaque porte laisse passer
-    /// (entrouverte, fermée), les murs éventuels entre deux passages, et ce
-    /// que les couloirs apportent ([`Corridor::guide_db`]).
+    /// sortir d'une pièce, longer un couloir, en passer l'angle, monter
+    /// l'escalier, entrer dans une autre pièce. À chaque porte, la voix
+    /// tourne : `BEND_DB` dB et des aigus coupés vers `BEND_CUTOFF` Hz pour
+    /// 90°, proportionnellement à l'angle (au coin d'un couloir, à un
+    /// croisement, sur un palier : `CORNER_DB`, `CORNER_CUTOFF`). S'y
+    /// ajoutent la distance en plus, ce que chaque porte laisse passer, la
+    /// part perdue aux croisements, les murs éventuels entre deux passages,
+    /// et ce que couloirs et cages d'escalier apportent (guide).
     ///
     /// La recherche :
     /// 1. une seule porte : chacune des plus proches est calculée exactement ;
@@ -1062,7 +1181,7 @@ impl World {
             join(&mut direct, self.guided(cid, a, b, d));
         }
         let mut best = Path { muffle: direct, walls: n, via: None };
-        if m.is_clear() || (self.doors.is_empty() && self.corridors.is_empty()) {
+        if m.is_clear() || (self.doors.is_empty() && self.corridors.is_empty() && self.stairs.is_empty()) {
             return best;
         }
         if d > MAX_SEGMENT || d < 0.01 {
@@ -1071,37 +1190,38 @@ impl World {
         // Passages proches, les plus près du trajet d'abord.
         let reach = (d * 0.75).clamp(4.0, 1.5 * CELL);
         let zone = [a[0].min(b[0]) - reach, a[1].min(b[1]) - reach, a[0].max(b[0]) + reach, a[1].max(b[1]) + reach];
+        let in_zone = |p: [f32; 2]| p[0] >= zone[0] && p[0] <= zone[2] && p[1] >= zone[1] && p[1] <= zone[3];
         let ear = (a[2] + b[2]) / 2.0;
-        let mut nodes: Vec<(f32, Hop, [f32; 3])> = self
-            .near(zone)
+        let mut hops: Vec<Hop> = self.near(zone).into_iter().filter(|id| self.doors.contains_key(id)).map(Hop::Door).collect();
+        for (id, (_, c)) in &self.corridors {
+            if !(c.bounds[0] <= zone[2] && c.bounds[2] >= zone[0] && c.bounds[1] <= zone[3] && c.bounds[3] >= zone[1]) {
+                continue;
+            }
+            let junctions = self.by_corridor.get(id);
+            for (i, p) in c.points.iter().enumerate() {
+                // Un angle qui est aussi un croisement : le croisement compte.
+                let crossing = junctions.into_iter().flatten().any(|j| self.junctions.get(j).is_some_and(|j| dist2(j.point, *p) < 0.5));
+                if !crossing && in_zone(*p) {
+                    hops.push(Hop::Corner { corridor: *id, vertex: i as u8 });
+                }
+            }
+        }
+        hops.extend(self.junctions.iter().filter(|(_, j)| in_zone(j.point)).map(|(id, _)| Hop::Junction(*id)));
+        for (id, (_, s)) in &self.stairs {
+            if in_zone([s.bottom[0], s.bottom[1]]) || in_zone([s.top[0], s.top[1]]) {
+                hops.push(Hop::Stairs { stairs: *id, up: true });
+                hops.push(Hop::Stairs { stairs: *id, up: false });
+            }
+        }
+        let mut nodes: Vec<(f32, Node)> = hops
             .into_iter()
-            .filter_map(|id| {
-                let w = &self.door(id)?.opening;
-                // Centre de l'ouverture, à la hauteur des deux joueurs.
-                let z = inset((w.to_local(a)[2] + w.to_local(b)[2]) / 2.0, w.half[2]);
-                Some((Hop::Door(id), w.from_local([0.0, 0.0, z])))
-            })
-            .chain(self.corridors.iter().flat_map(|(id, (_, c))| {
-                let inside = c.bounds[0] <= zone[2] && c.bounds[2] >= zone[0] && c.bounds[1] <= zone[3] && c.bounds[3] >= zone[1];
-                let junctions = self.by_corridor.get(id);
-                (0..if inside { c.points.len() } else { 0 }).filter_map(move |i| {
-                    let p = c.points[i];
-                    // Un angle qui est aussi un croisement : le croisement compte.
-                    let crossing = junctions.into_iter().flatten().any(|j| self.junctions.get(j).is_some_and(|j| dist2(j.point, p) < 0.5));
-                    (!crossing && p[0] >= zone[0] && p[0] <= zone[2] && p[1] >= zone[1] && p[1] <= zone[3])
-                        .then(|| (Hop::Corner { corridor: *id, vertex: i as u8 }, c.vertex(i, ear)))
-                })
-            }))
-            .chain(self.junctions.iter().filter_map(|(id, j)| {
-                let p = j.point;
-                (p[0] >= zone[0] && p[0] <= zone[2] && p[1] >= zone[1] && p[1] <= zone[3]).then(|| (Hop::Junction(*id), j.at(ear)))
-            }))
-            .map(|(h, c)| (dist(a, c) + dist(c, b), h, c))
-            .filter(|(len, _, _)| *len <= MAX_SEGMENT)
+            .filter_map(|h| self.node(h, a, b, ear))
+            .map(|n| (dist(a, n.enter) + dist(n.enter, n.exit) + dist(n.exit, b), n))
+            .filter(|(len, _)| *len <= MAX_SEGMENT)
             .collect();
         nodes.sort_by(|x, y| x.0.total_cmp(&y.0));
         nodes.truncate(MAX_DOOR_NODES);
-        let nodes: Vec<(Hop, [f32; 3])> = nodes.into_iter().map(|(_, h, c)| (h, c)).collect();
+        let nodes: Vec<Node> = nodes.into_iter().map(|(_, n)| n).collect();
         let consider = |p: Option<Path>, best: &mut Path| {
             if let Some(p) = p.filter(|p| p.muffle.db > best.muffle.db) {
                 *best = p;
@@ -1109,13 +1229,13 @@ impl World {
         };
         // 1. Une porte.
         let mut singles = 0;
-        for (hop, _) in &nodes {
-            let Hop::Door(id) = hop else { continue };
-            let w = &self.door(*id).expect("présente").opening;
+        for n in &nodes {
+            let Hop::Door(id) = n.hop else { continue };
+            let w = &self.door(id).expect("présente").opening;
             if w.to_local(a)[1] * w.to_local(b)[1] >= 0.0 {
                 continue;
             }
-            consider(self.chain_path(a, b, &[*hop]), &mut best);
+            consider(self.chain_path(a, b, &[n.hop]), &mut best);
             singles += 1;
             if singles == MAX_DOOR_PATHS {
                 break;
@@ -1123,6 +1243,7 @@ impl World {
         }
         // 2. Le reste : estimation par les centres, puis 3. calcul exact.
         if !nodes.is_empty() {
+            let gains = !self.corridors.is_empty() || !self.stairs.is_empty();
             let mut s = Search {
                 world: self,
                 a,
@@ -1130,8 +1251,8 @@ impl World {
                 nodes: &nodes,
                 legs: HashMap::new(),
                 found: Vec::new(),
-                // Les couloirs peuvent encore rapporter : marge en plus.
-                floor: best.muffle.db - SEARCH_SLACK_DB - if self.corridors.is_empty() { 0.0 } else { MAX_GAIN_DB },
+                // Couloirs et escaliers peuvent encore rapporter : marge en plus.
+                floor: best.muffle.db - SEARCH_SLACK_DB - if gains { MAX_GAIN_DB } else { 0.0 },
             };
             for i in 0..nodes.len() {
                 let mut m = s.leg(Search::A, i);
@@ -1143,78 +1264,96 @@ impl World {
             let mut found = s.found;
             found.sort_by(|x, y| y.0.total_cmp(&x.0));
             for (_, chain) in found.into_iter().take(MAX_EXACT_CHAINS) {
-                let hops: Vec<Hop> = chain.iter().map(|i| nodes[*i].0).collect();
+                let hops: Vec<Hop> = chain.iter().map(|i| nodes[*i].hop).collect();
                 consider(self.chain_path(a, b, &hops), &mut best);
             }
         }
         best
     }
 
+    /// Un passage et ses points (au centre d'une porte, à la hauteur des
+    /// deux joueurs). None : il n'existe plus.
+    fn node(&self, hop: Hop, a: [f32; 3], b: [f32; 3], ear: f32) -> Option<Node> {
+        let one = |p: [f32; 3]| Node { hop, enter: p, exit: p };
+        Some(match hop {
+            Hop::Door(id) => {
+                let w = &self.door(id)?.opening;
+                one(w.from_local([0.0, 0.0, inset((w.to_local(a)[2] + w.to_local(b)[2]) / 2.0, w.half[2])]))
+            }
+            Hop::Corner { corridor, vertex } => {
+                let c = self.corridor(corridor)?;
+                one(c.vertex((vertex as usize).min(c.points.len() - 1), ear))
+            }
+            Hop::Junction(j) => one(self.junctions.get(&j)?.at(ear)),
+            Hop::Stairs { stairs, up } => {
+                let s = self.stair(stairs)?;
+                let (lo, hi) = (s.landing(false), s.landing(true));
+                if up {
+                    Node { hop, enter: lo, exit: hi }
+                } else {
+                    Node { hop, enter: hi, exit: lo }
+                }
+            }
+        })
+    }
+
     /// Le chemin exact de `a` à `b` par ces passages, dans l'ordre (le
     /// premier du côté de `a`). None : la chaîne ne tient pas (deux voisins
-    /// du même côté d'une porte, passage inconnu).
+    /// du même côté d'une porte, passage inconnu, escalier pris deux fois).
     fn chain_path(&self, a: [f32; 3], b: [f32; 3], hops: &[Hop]) -> Option<Path> {
         let k = hops.len();
         if k == 0 || k > MAX_CHAIN {
             return None;
         }
+        let stairs_ids: Vec<u32> = hops.iter().filter_map(|h| if let Hop::Stairs { stairs, .. } = h { Some(*stairs) } else { None }).collect();
+        if (1..stairs_ids.len()).any(|i| stairs_ids[..i].contains(&stairs_ids[i])) {
+            return None;
+        }
         let ear = (a[2] + b[2]) / 2.0;
-        // Une porte : sa boîte ; un angle : son point, fixe.
-        let doors: Vec<Option<&Wall>> = hops
-            .iter()
-            .map(|h| match h {
-                Hop::Door(id) => self.door(*id).map(|d| Some(&d.opening)),
-                Hop::Corner { corridor, vertex } => self.corridor(*corridor).filter(|c| (*vertex as usize) < c.points.len()).map(|_| None),
-                Hop::Junction(j) => self.junctions.get(j).map(|_| None),
-            })
-            .collect::<Option<_>>()?;
-        let mut pts: Vec<[f32; 3]> = hops
-            .iter()
-            .zip(&doors)
-            .map(|(h, w)| match (h, w) {
-                (_, Some(w)) => w.from_local([0.0, 0.0, inset((w.to_local(a)[2] + w.to_local(b)[2]) / 2.0, w.half[2])]),
-                (Hop::Corner { corridor, vertex }, None) => self.corridor(*corridor).expect("vérifié").vertex(*vertex as usize, ear),
-                (Hop::Junction(j), None) => self.junctions[j].at(ear),
-                (Hop::Door(_), None) => unreachable!(),
-            })
-            .collect();
+        let mut nodes: Vec<Node> = hops.iter().map(|h| self.node(*h, a, b, ear)).collect::<Option<_>>()?;
+        let doors: Vec<Option<&Wall>> = hops.iter().map(|h| if let Hop::Door(id) = h { self.door(*id).map(|d| &d.opening) } else { None }).collect();
         // Points de passage des portes : du centre vers là où la voix tourne.
         for _ in 0..if k == 1 { 1 } else { 4 } {
             for i in 0..k {
                 let Some(w) = doors[i] else { continue };
-                let prev = if i == 0 { a } else { pts[i - 1] };
-                let next = if i + 1 == k { b } else { pts[i + 1] };
+                let prev = if i == 0 { a } else { nodes[i - 1].exit };
+                let next = if i + 1 == k { b } else { nodes[i + 1].enter };
                 let (p, q) = (w.to_local(prev), w.to_local(next));
                 if p[1] * q[1] >= 0.0 {
                     return None;
                 }
                 let t = p[1] / (p[1] - q[1]);
-                pts[i] = w.from_local([inset(p[0] + (q[0] - p[0]) * t, w.half[0]), 0.0, inset(p[2] + (q[2] - p[2]) * t, w.half[2])]);
+                let pt = w.from_local([inset(p[0] + (q[0] - p[0]) * t, w.half[0]), 0.0, inset(p[2] + (q[2] - p[2]) * t, w.half[2])]);
+                nodes[i].enter = pt;
+                nodes[i].exit = pt;
             }
         }
-        let at = |i: usize| if i == 0 { a } else if i == k + 1 { b } else { pts[i - 1] };
-        let len: f32 = (0..=k).map(|i| dist(at(i), at(i + 1))).sum();
+        let before = |i: usize| if i == 0 { a } else { nodes[i - 1].exit };
+        let after = |i: usize| if i + 1 == k { b } else { nodes[i + 1].enter };
+        let len: f32 = dist(a, nodes[0].enter) + (0..k).map(|i| dist(nodes[i].enter, nodes[i].exit) + dist(nodes[i].exit, after(i))).sum::<f32>();
         if len > MAX_SEGMENT {
             return None;
         }
         // Juste devant ou derrière une porte, du côté d'un point : le mur qui
-        // la porte n'est compté qu'une fois, par la porte. Un angle : le
-        // point lui-même.
-        let side = |i: usize, toward: [f32; 3]| match doors[i] {
+        // la porte n'est compté qu'une fois, par la porte. Ailleurs : le
+        // point d'entrée ou de sortie lui-même.
+        let side = |i: usize, toward: [f32; 3], out: bool| match doors[i] {
             Some(w) => {
-                let l = w.to_local(pts[i]);
+                let l = w.to_local(nodes[i].enter);
                 w.from_local([l[0], w.to_local(toward)[1].signum() * (w.half[1] + 0.05), l[2]])
             }
-            None => pts[i],
+            None if out => nodes[i].exit,
+            None => nodes[i].enter,
         };
         let mut m = Muffle::CLEAR;
         let (mut n, mut angle) = (0, 0.0);
-        // Longueur parcourue dans chaque couloir, et couloir de chaque morceau.
+        // Gains : longueur parcourue dans chaque couloir, et cages d'escalier.
         let mut guided: Vec<(u32, f32)> = Vec::new();
+        let mut gain = 0.0;
         let mut leg_corridor: Vec<Option<u32>> = Vec::new();
         for i in 0..=k {
-            let from = if i == 0 { a } else { side(i - 1, at(i + 1)) };
-            let to = if i == k { b } else { side(i, at(i)) };
+            let from = if i == 0 { a } else { side(i - 1, if i == k { b } else { nodes[i].enter }, true) };
+            let to = if i == k { b } else { side(i, before(i), false) };
             let (lm, ln) = self.between(from, to);
             join(&mut m, lm);
             n += ln;
@@ -1229,32 +1368,57 @@ impl World {
             }
             leg_corridor.push(cid);
         }
-        for i in 1..=k {
-            let deg = bend_angle(at(i - 1), at(i), at(i + 1));
-            angle += deg;
-            match hops[i - 1] {
+        for i in 0..k {
+            let (prev, next, node) = (before(i), after(i), nodes[i]);
+            let deg = match hops[i] {
                 Hop::Door(id) => {
+                    let deg = bend_angle(prev, node.enter, next);
                     join(&mut m, bend(deg));
                     join(&mut m, self.door(id).expect("vérifiée").muffle());
+                    deg
                 }
-                Hop::Corner { .. } => join(&mut m, corner(deg)),
-                Hop::Junction(j) => {
+                Hop::Corner { .. } => {
+                    let deg = bend_angle(prev, node.enter, next);
                     join(&mut m, corner(deg));
-                    if let (Some(cin), Some(cout)) = (leg_corridor[i - 1], leg_corridor[i]) {
+                    deg
+                }
+                Hop::Junction(j) => {
+                    let deg = bend_angle(prev, node.enter, next);
+                    join(&mut m, corner(deg));
+                    if let (Some(cin), Some(cout)) = (leg_corridor[i], leg_corridor[i + 1]) {
                         join(&mut m, Muffle { db: self.junctions[&j].split_db(cin, cout), cutoff: OPEN });
                     }
+                    deg
                 }
-            }
+                Hop::Stairs { stairs, .. } => {
+                    // Un virage sur chaque palier ; la cage guide la voix.
+                    let (d1, d2) = (bend_angle(prev, node.enter, node.exit), bend_angle(node.enter, node.exit, next));
+                    join(&mut m, corner(d1));
+                    join(&mut m, corner(d2));
+                    gain += self.stair(stairs).expect("vérifié").guide_db(dist(node.enter, node.exit));
+                    d1 + d2
+                }
+            };
+            angle += deg;
         }
         join(&mut m, Muffle { db: 20.0 * (dist(a, b) / len).log10(), cutoff: OPEN });
-        let gain: f32 = guided.iter().map(|(id, l)| self.corridor(*id).expect("présent").guide_db(*l)).sum();
+        gain += guided.iter().map(|(id, l)| self.corridor(*id).expect("présent").guide_db(*l)).sum::<f32>();
         join(&mut m, Muffle { db: gain.min(MAX_GAIN_DB), cutoff: OPEN });
         let mut chain = [None; MAX_CHAIN];
         for (c, h) in chain.iter_mut().zip(hops) {
             *c = Some(*h);
         }
-        Some(Path { muffle: m, walls: n, via: Some(Via { point: pts[0], angle, extra: len - dist(a, b), chain }) })
+        Some(Path { muffle: m, walls: n, via: Some(Via { point: nodes[0].enter, angle, extra: len - dist(a, b), chain }) })
     }
+}
+
+/// Un passage, avec où la voix y entre et d'où elle en sort : le même point,
+/// sauf pour un escalier (ses deux paliers).
+#[derive(Debug, Clone, Copy)]
+struct Node {
+    hop: Hop,
+    enter: [f32; 3],
+    exit: [f32; 3],
 }
 
 /// Un point dans l'ouverture d'une porte, un peu en retrait du bord.
@@ -1279,7 +1443,7 @@ fn bend(deg: f32) -> Muffle {
     Muffle { db: -BEND_DB * k, cutoff: OPEN * (BEND_CUTOFF / OPEN).powf(k.min(2.0)) }
 }
 
-/// Ce que coûte un virage à l'angle d'un couloir.
+/// Ce que coûte un virage à l'angle d'un couloir (croisement, palier).
 fn corner(deg: f32) -> Muffle {
     let k = deg / 90.0;
     Muffle { db: -CORNER_DB * k, cutoff: OPEN * (CORNER_CUTOFF / OPEN).powf(k.min(2.0)) }
@@ -1305,8 +1469,8 @@ struct Search<'w> {
     world: &'w World,
     a: [f32; 3],
     b: [f32; 3],
-    nodes: &'w [(Hop, [f32; 3])],
-    /// Morceaux déjà calculés, entre deux points (passages, ou `a`, `b`).
+    nodes: &'w [Node],
+    /// Morceaux déjà calculés, d'un point à un autre (passages, ou `a`, `b`).
     legs: HashMap<(usize, usize), Muffle>,
     /// Chaînes complètes et leur estimation (dB).
     found: Vec<(f32, Vec<usize>)>,
@@ -1318,78 +1482,109 @@ impl Search<'_> {
     const A: usize = usize::MAX - 1;
     const B: usize = usize::MAX;
 
-    fn point(&self, i: usize) -> [f32; 3] {
+    /// Où la voix entre dans le passage `i`.
+    fn enter(&self, i: usize) -> [f32; 3] {
         match i {
             Self::A => self.a,
             Self::B => self.b,
-            i => self.nodes[i].1,
+            i => self.nodes[i].enter,
+        }
+    }
+
+    /// D'où elle en sort.
+    fn exit(&self, i: usize) -> [f32; 3] {
+        match i {
+            Self::A => self.a,
+            Self::B => self.b,
+            i => self.nodes[i].exit,
         }
     }
 
     fn door(&self, i: usize) -> Option<&Wall> {
-        match self.nodes.get(i)?.0 {
+        match self.nodes.get(i)?.hop {
             Hop::Door(id) => self.world.door(id).map(|d| &d.opening),
             _ => None,
         }
     }
 
-    /// Ce que coûte le passage lui-même (une porte entrouverte, fermée).
+    fn stairs_id(&self, i: usize) -> Option<u32> {
+        match self.nodes.get(i)?.hop {
+            Hop::Stairs { stairs, .. } => Some(stairs),
+            _ => None,
+        }
+    }
+
+    /// Ce que coûte (ou rapporte) le passage lui-même : une porte
+    /// entrouverte, fermée ; la cage d'un escalier.
     fn hop_muffle(&self, i: usize) -> Muffle {
-        match self.nodes[i].0 {
+        let n = self.nodes[i];
+        match n.hop {
             Hop::Door(id) => self.world.door(id).map_or(Muffle::CLEAR, |d| d.muffle()),
+            Hop::Stairs { stairs, .. } => {
+                Muffle { db: self.world.stair(stairs).map_or(0.0, |s| s.guide_db(dist(n.enter, n.exit))), cutoff: OPEN }
+            }
             _ => Muffle::CLEAR,
         }
     }
 
-    /// Le virage au passage `i`, de `p` vers `q`.
+    /// Le virage au passage `i`, en venant de `p` et en allant vers `q`.
     fn turn(&self, i: usize, p: usize, q: usize) -> Muffle {
-        let deg = bend_angle(self.point(p), self.point(i), self.point(q));
-        match self.nodes[i].0 {
-            Hop::Door(_) => bend(deg),
-            Hop::Corner { .. } => corner(deg),
+        let (from, to, n) = (self.exit(p), self.enter(q), self.nodes[i]);
+        match n.hop {
+            Hop::Door(_) => bend(bend_angle(from, n.enter, to)),
+            Hop::Corner { .. } => corner(bend_angle(from, n.enter, to)),
             Hop::Junction(j) => {
-                let mut m = corner(deg);
-                let cin = self.world.corridor_with(self.point(p), self.point(i)).map(|c| c.0);
-                let cout = self.world.corridor_with(self.point(i), self.point(q)).map(|c| c.0);
+                let mut m = corner(bend_angle(from, n.enter, to));
+                let cin = self.world.corridor_with(from, n.enter).map(|c| c.0);
+                let cout = self.world.corridor_with(n.exit, to).map(|c| c.0);
                 if let (Some(cin), Some(cout), Some(j)) = (cin, cout, self.world.junction(j)) {
                     join(&mut m, Muffle { db: j.split_db(cin, cout), cutoff: OPEN });
                 }
                 m
             }
+            Hop::Stairs { .. } => {
+                let mut m = corner(bend_angle(from, n.enter, n.exit));
+                join(&mut m, corner(bend_angle(n.enter, n.exit, to)));
+                m
+            }
         }
     }
 
-    /// Côté du passage `i` tourné vers le point `j`.
-    fn side(&self, i: usize, j: usize) -> [f32; 3] {
+    /// Côté du passage `i` tourné vers `toward` (une porte), ou son point
+    /// de sortie (`out`) ou d'entrée.
+    fn side(&self, i: usize, toward: [f32; 3], out: bool) -> [f32; 3] {
         match self.door(i) {
             Some(w) => {
-                let c = w.to_local(self.nodes[i].1);
-                w.from_local([c[0], w.to_local(self.point(j))[1].signum() * (w.half[1] + 0.05), c[2]])
+                let c = w.to_local(self.nodes[i].enter);
+                w.from_local([c[0], w.to_local(toward)[1].signum() * (w.half[1] + 0.05), c[2]])
             }
-            None => self.point(i),
+            None if out => self.exit(i),
+            None => self.enter(i),
         }
     }
 
-    /// Ce que perd le morceau de `i` à `j` (murs passés), moins ce qu'y
-    /// apporte un couloir (estimé morceau par morceau).
+    /// Ce que perd le morceau qui va du passage `i` au passage `j` (murs
+    /// passés), moins ce qu'y apporte un couloir (estimé morceau par
+    /// morceau), croisements passés tout droit compris.
     fn leg(&mut self, i: usize, j: usize) -> Muffle {
-        let key = (i.min(j), i.max(j));
-        if let Some(m) = self.legs.get(&key) {
+        if let Some(m) = self.legs.get(&(i, j)) {
             return *m;
         }
-        let (p, q) = (self.side(i, j), self.side(j, i));
+        let p = if i == Self::A { self.a } else { self.side(i, self.enter(j), true) };
+        let q = if j == Self::B { self.b } else { self.side(j, self.exit(i), false) };
         let mut m = self.world.between(p, q).0;
         if let Some((cid, _)) = self.world.corridor_with(p, q) {
             join(&mut m, self.world.guided(cid, p, q, dist(p, q)));
         }
-        self.legs.insert(key, m);
+        self.legs.insert((i, j), m);
         m
     }
 
-    /// Le passage `i` sépare-t-il `p` de `q` ? (Un angle : toujours.)
+    /// Le passage `i` sépare-t-il `p` (d'où l'on vient) de `q` (où l'on
+    /// va) ? Une porte : chacun de son côté ; le reste : toujours.
     fn separates(&self, i: usize, p: usize, q: usize) -> bool {
         match self.door(i) {
-            Some(w) => w.to_local(self.point(p))[1] * w.to_local(self.point(q))[1] < 0.0,
+            Some(w) => w.to_local(self.exit(p))[1] * w.to_local(self.enter(q))[1] < 0.0,
             None => true,
         }
     }
@@ -1406,13 +1601,11 @@ impl Search<'_> {
             join(&mut t, self.turn(last, prev, Self::B));
             let leg = self.leg(last, Self::B);
             join(&mut t, leg);
-            let len: f32 = std::iter::once(Self::A)
-                .chain(chain.iter().copied())
-                .chain(std::iter::once(Self::B))
-                .collect::<Vec<_>>()
-                .windows(2)
-                .map(|w| dist(self.point(w[0]), self.point(w[1])))
-                .sum();
+            let mut len = dist(self.a, self.enter(chain[0])) + dist(self.exit(last), self.b);
+            for w in chain.windows(2) {
+                len += dist(self.exit(w[0]), self.enter(w[1]));
+            }
+            len += chain.iter().map(|i| dist(self.enter(*i), self.exit(*i))).sum::<f32>();
             join(&mut t, Muffle { db: 20.0 * (dist(self.a, self.b) / len).log10(), cutoff: OPEN });
             if t.db > self.floor {
                 self.found.push((t.db, chain.clone()));
@@ -1424,6 +1617,12 @@ impl Search<'_> {
         for j in 0..self.nodes.len() {
             if chain.contains(&j) || !self.separates(last, prev, j) {
                 continue;
+            }
+            // Un escalier ne se prend qu'une fois (dans un sens ou l'autre).
+            if let Some(s) = self.stairs_id(j) {
+                if chain.iter().any(|c| self.stairs_id(*c) == Some(s)) {
+                    continue;
+                }
             }
             let mut t = m;
             join(&mut t, self.turn(last, prev, j));
@@ -2046,6 +2245,80 @@ mod tests {
         // commun de 6 dB) ; l'angle et la distance sont les mêmes.
         assert!(p.muffle.db >= q.muffle.db - 0.01 && p.muffle.db <= q.muffle.db + MAX_GAIN_DB, "{p:?} {q:?}");
         assert_eq!(p.muffle.cutoff, q.muffle.cutoff);
+    }
+
+    /// Deux étages : rez-de-chaussée au sol (z = 0), dalle de béton de 30 cm
+    /// sous l'étage (z = 3). Escalier de (2, -5) en bas à (2, 3) en haut,
+    /// 1,5 m de large. Joueurs à 1 m au-dessus de leur sol.
+    fn two_floors(with_stairs: bool) -> (World, Option<u32>) {
+        let mut w = World::default();
+        w.add("r", Wall::new([10.0, 0.0, 2.85], [30.0, 20.0, 0.3], 0.0, Material::Concrete).unwrap()).unwrap();
+        let id = with_stairs.then(|| w.add_stairs("r", Stairs::new([2.0, -5.0, 0.0], [2.0, 3.0, 3.0], 1.5, 0.6).unwrap()).unwrap());
+        (w, id)
+    }
+
+    #[test]
+    fn stairs_shape() {
+        assert!(Stairs::new([0.0, 0.0, 0.0], [0.0, 5.0, 0.5], 1.5, 0.6).is_err(), "trop bas");
+        assert!(Stairs::new([0.0, 0.0, 3.0], [0.0, 5.0, 0.0], 1.5, 0.6).is_err(), "à l'envers");
+        assert!(Stairs::new([0.0, 0.0, 0.0], [0.0, 0.1, 3.0], 1.5, 0.6).is_err(), "volée trop courte");
+        assert!(Stairs::new([0.0, 0.0, 0.0], [0.0, 5.0, 3.0], 0.2, 0.6).is_err(), "trop étroit");
+        assert!(Stairs::new([0.0, f32::NAN, 0.0], [0.0, 5.0, 3.0], 1.5, 0.6).is_err());
+        let s = Stairs::new([2.0, -5.0, 0.0], [2.0, 3.0, 3.0], 1.5, 0.6).unwrap();
+        // La cage couvre la volée et la dalle du haut, pas le sol du bas.
+        assert!(s.contains([2.0, -1.0, 2.9]) && s.contains([2.5, 3.5, 2.9]) && !s.contains([4.0, -1.0, 2.9]) && !s.contains([2.0, -1.0, -0.1]));
+        assert_eq!(s.landing(true), [2.0, 3.0, 4.0]);
+        let mut w = World::default();
+        let id = w.add_stairs("r", s).unwrap();
+        assert_eq!(w.stairs_count(), 1);
+        assert!(!w.remove("autre", id) && w.remove("r", id));
+        assert!(w.is_empty() && w.grid.is_empty());
+    }
+
+    /// La cage perce la dalle : on se voit (et s'entend) par la trémie. Un
+    /// mur vertical dans la cage, lui, compte toujours.
+    #[test]
+    fn stairwell_pierces_the_slab() {
+        let (w, _) = two_floors(true);
+        let (up, down) = ([2.0, 2.0, 4.0], [2.0, -4.0, 1.0]);
+        assert_eq!(w.between(up, down), (Muffle::CLEAR, 0), "par la trémie");
+        let (bare, _) = two_floors(false);
+        assert_eq!(bare.between(up, down).0, Material::Concrete.muffle(), "sans escalier : la dalle");
+        // À côté de la cage : la dalle.
+        assert_eq!(w.between([6.0, 2.0, 4.0], [6.0, -4.0, 1.0]).0, Material::Concrete.muffle());
+        let mut v = w;
+        v.add("r", Wall::segment([1.0, -1.0], [3.0, -1.0], 0.0, 6.0, 0.2, Material::Drywall).unwrap()).unwrap();
+        assert_eq!(v.between(up, down).0, Material::Drywall.muffle(), "un mur dans la cage compte");
+    }
+
+    /// Alice à l'étage, Bob au rez-de-chaussée, la dalle entre eux : la voix
+    /// monte par l'escalier, et semble venir du palier du haut.
+    #[test]
+    fn voice_climbs_the_stairs() {
+        let (alice, bob) = ([4.0, 6.0, 4.0], [4.0, -8.0, 1.0]);
+        let (bare, _) = two_floors(false);
+        assert_eq!(bare.hear(alice, bob).muffle, Material::Concrete.muffle(), "sans escalier : la dalle");
+        let (w, id) = two_floors(true);
+        let id = id.unwrap();
+        let p = w.hear(alice, bob);
+        let v = p.via.expect("par l'escalier");
+        assert_eq!(v.hops().collect::<Vec<_>>(), [Hop::Stairs { stairs: id, up: false }], "{p:?}");
+        assert_eq!(v.point, [2.0, 3.0, 4.0], "palier du haut");
+        // Deux paliers à ~39° : -3,5 dB ; 1,4 m de plus : -0,8 dB ; la cage
+        // sur 8,5 m : +3,9 dB.
+        assert!((v.angle - 77.6).abs() < 1.0, "{v:?}");
+        assert!((p.muffle.db + 0.4).abs() < 0.5, "{p:?}");
+        assert!(p.muffle.cutoff > 5_000.0 && p.muffle.cutoff < 7_000.0, "{p:?}");
+        assert_eq!(p.walls, 0);
+        // Dans l'autre sens : le même chemin, monté.
+        let q = w.hear(bob, alice);
+        assert_eq!(q.via.unwrap().hops().collect::<Vec<_>>(), [Hop::Stairs { stairs: id, up: true }]);
+        assert!((q.muffle.db - p.muffle.db).abs() < 0.05);
+        // Plus loin de l'escalier (8 m) : plus faible, mais toujours mieux
+        // que la dalle. (Au-delà de la zone de recherche, environ les trois
+        // quarts de la distance entre les joueurs, il n'est plus trouvé.)
+        let far = w.hear([10.0, 6.0, 4.0], [10.0, -8.0, 1.0]);
+        assert!(far.muffle.db < p.muffle.db - 3.0 && far.muffle.db > Material::Concrete.muffle().db, "{far:?}");
     }
 
     /// Un garage (volume fermé en béton) avec une porte : on entend par la

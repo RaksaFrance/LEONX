@@ -398,6 +398,7 @@ impl Natives for ClientNatives {
                     "doors": io.engine.world.door_count(),
                     "corridors": io.engine.world.corridor_count(),
                     "junctions": io.engine.world.junction_count(),
+                    "stairs": io.engine.world.stairs_count(),
                 }))
             }
             "SetVoiceInputMode" => {
@@ -525,6 +526,25 @@ impl Natives for ClientNatives {
                 let id = s.audio.lock().unwrap().engine.world.add_corridor(resource, c)?;
                 Ok(json!(id))
             }
+            // Escaliers : paliers au sol, la cage perce les dalles.
+            "AddVoiceStairs" => {
+                #[derive(Deserialize)]
+                struct A {
+                    bottom: Vec3,
+                    top: Vec3,
+                    width: Option<f32>,
+                    reflect: Option<f32>,
+                }
+                let A { bottom, top, width, reflect } = args(a)?;
+                let st = leonx_voice::occlusion::Stairs::new(
+                    [bottom.x, bottom.y, bottom.z],
+                    [top.x, top.y, top.z],
+                    width.unwrap_or(1.5),
+                    reflect.unwrap_or(0.6),
+                )?;
+                let id = s.audio.lock().unwrap().engine.world.add_stairs(resource, st)?;
+                Ok(json!(id))
+            }
             "SetVoiceDoor" => {
                 #[derive(Deserialize)]
                 struct A {
@@ -561,7 +581,7 @@ impl Natives for ClientNatives {
                     None => Value::Null,
                 })
             }
-            "RemoveVoiceRoom" | "RemoveVoiceWall" | "RemoveVoiceDoor" | "RemoveVoiceCorridor" => {
+            "RemoveVoiceRoom" | "RemoveVoiceWall" | "RemoveVoiceDoor" | "RemoveVoiceCorridor" | "RemoveVoiceStairs" => {
                 #[derive(Deserialize)]
                 struct A {
                     id: u32,
@@ -600,6 +620,7 @@ impl Natives for ClientNatives {
                                 leonx_voice::occlusion::Hop::Door(d) => json!({ "door": d }),
                                 leonx_voice::occlusion::Hop::Corner { corridor, vertex } => json!({ "corridor": corridor, "corner": vertex }),
                                 leonx_voice::occlusion::Hop::Junction(j) => json!({ "junction": j }),
+                                leonx_voice::occlusion::Hop::Stairs { stairs, up } => json!({ "stairs": stairs, "up": up }),
                             }).collect::<Vec<Value>>(),
                             "point": { "x": v.point[0], "y": v.point[1], "z": v.point[2] },
                             "angle": v.angle,
