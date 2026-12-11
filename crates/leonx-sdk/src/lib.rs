@@ -1616,6 +1616,9 @@ pub mod voice {
         /// Portes connues du client (toutes resources).
         #[serde(default)]
         pub doors: usize,
+        /// Couloirs connus du client (toutes resources).
+        #[serde(default)]
+        pub corridors: usize,
     }
 
     /// Client : une pièce qui résonne (zone de réverbération). Elle ne
@@ -1708,12 +1711,58 @@ pub mod voice {
         pub open: f32,
     }
 
-    /// Le détour d'une voix par une porte.
+    /// Client : un couloir, ligne brisée au sol. Il ne bloque rien (ses murs
+    /// se décrivent à part, avec [`add_wall`]) ; il guide la voix (elle y
+    /// porte mieux, jusqu'à +6 dB) et elle passe ses angles plus facilement
+    /// que le bord d'une porte.
+    #[derive(Serialize, Debug, Clone)]
+    pub struct VoiceCorridor {
+        /// Points au sol (x, y), de 2 à 32, tronçons de 0,5 m au moins.
+        pub points: Vec<[f32; 2]>,
+        /// Altitude du sol.
+        pub z: f32,
+        /// Largeur (0,5 à 20 m).
+        pub width: f32,
+        /// Hauteur (1 à 20 m, 3 par défaut).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub height: Option<f32>,
+        /// Part du son renvoyée par les parois (0 à 0,95, 0,65 par défaut).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub reflect: Option<f32>,
+    }
+
+    /// Un passage sur le détour d'une voix : une porte, ou l'angle d'un couloir.
+    #[derive(Deserialize, Debug, Clone, Copy, Default)]
+    pub struct VoiceHop {
+        #[serde(default)]
+        pub door: Option<u32>,
+        #[serde(default)]
+        pub corridor: Option<u32>,
+        /// Indice du point du couloir.
+        #[serde(default)]
+        pub corner: Option<u8>,
+    }
+
+    /// Client : ajoute un couloir (retiré avec la resource). Renvoie son numéro.
+    pub fn add_corridor(corridor: &VoiceCorridor) -> Result<u32, String> {
+        call("AddVoiceCorridor", json!(corridor))
+    }
+
+    /// Client : retire un couloir de cette resource.
+    pub fn remove_corridor(id: u32) -> bool {
+        call("RemoveVoiceCorridor", json!({ "id": id })).unwrap_or(false)
+    }
+
+    /// Le détour d'une voix par des portes ou les angles d'un couloir.
     #[derive(Deserialize, Debug, Clone)]
     pub struct VoiceVia {
-        /// La porte par où la voix arrive.
-        pub door: u32,
-        /// Toutes les portes passées, de l'auditeur vers l'orateur (3 au plus).
+        /// La porte par où la voix arrive (None : par l'angle d'un couloir).
+        #[serde(default)]
+        pub door: Option<u32>,
+        /// Les passages, de l'auditeur vers l'orateur (4 au plus).
+        #[serde(default)]
+        pub hops: Vec<VoiceHop>,
+        /// Les portes passées, de l'auditeur vers l'orateur.
         #[serde(default)]
         pub doors: Vec<u32>,
         /// D'où la voix semble venir (le bord de la porte).
@@ -1727,7 +1776,8 @@ pub mod voice {
     /// Effet subi par la voix d'un joueur.
     #[derive(Deserialize, Debug, Clone, Default)]
     pub struct Occlusion {
-        /// Baisse de volume, en dB (0 : aucune).
+        /// Baisse de volume, en dB (0 : aucune ; positif : un couloir la
+        /// fait porter plus loin).
         pub db: f32,
         /// Coupure des aigus, en Hz.
         pub cutoff: f32,
@@ -1763,7 +1813,7 @@ pub mod voice {
         call("RemoveVoiceWall", json!({ "id": id })).unwrap_or(false)
     }
 
-    /// Client : retire tous les murs, portes et pièces de cette resource ;
+    /// Client : retire tous les murs, portes, couloirs et pièces de cette resource ;
     /// renvoie leur nombre.
     pub fn clear_walls() -> usize {
         call("ClearVoiceWalls", Value::Null).unwrap_or(0)

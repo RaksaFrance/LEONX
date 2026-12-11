@@ -1108,6 +1108,42 @@ mod tests {
         assert!(louder > 6.0 && (louder - expected).abs() < 4.0, "{louder:.1} dB de plus (prévu {expected:.1})");
     }
 
+    /// Dans un couloir, la voix porte mieux : le gain du couloir s'entend
+    /// (au-dessus de 0 dB), sans saturer.
+    #[test]
+    fn corridor_voice_carries() {
+        let mut voice = Speech::new(13);
+        let packets: Vec<(u32, Vec<u8>)> = {
+            let mut a = Engine::new();
+            a.forced = true;
+            a.capture_clean(&voice.take(FRAME * 40))
+        };
+        let run = |corridor: bool| {
+            let mut b = Engine::new();
+            b.effects.reverb = false;
+            b.listener = Some(Listener { pos: [1.0, 0.0, 1.6], heading: 0.0 });
+            b.set_position(5, [11.0, 0.0, 1.6]);
+            if corridor {
+                b.world.add_corridor("r", occlusion::Corridor::new(vec![[0.0, 0.0], [30.0, 0.0]], 0.0, 2.0, 3.0, 0.65).unwrap()).unwrap();
+            }
+            let mut out = Vec::new();
+            for (i, (seq, p)) in packets.iter().enumerate() {
+                b.receive(5, *seq, VoiceTarget::Proximity, 255, p.clone());
+                let f = b.render();
+                if i >= 15 {
+                    out.extend(f);
+                }
+            }
+            (vad::rms(&out), out.iter().fold(0.0f32, |m, v| m.max(v.abs())), b.occlusion(5).unwrap())
+        };
+        let (open, _, _) = run(false);
+        let (guided, peak, path) = run(true);
+        let db = 20.0 * (guided / open).log10();
+        assert!(path.muffle.db > 3.0, "{path:?}");
+        assert!((db - path.muffle.db).abs() < 1.0, "{db:.1} dB entendus pour {:.1} prévus", path.muffle.db);
+        assert!(peak <= 1.0);
+    }
+
     /// Alice joue Bob sur ses haut-parleurs, sans casque : son micro le
     /// capte 60 ms plus tard. Sans nettoyage, Bob s'entend en écho ; avec,
     /// l'écho disparaît, et la voix d'Alice passe toujours.

@@ -954,7 +954,7 @@ impl Game {
         let msg = match text {
             "!quit" => return false,
             "!help" => {
-                println!("texte → chat | /cmd → commande | !event nom {{json}} → événement serveur | !scripts | !assets | !ping | !entities | !armes | !arme <nom> | !tirer … | !rafale … | !recharger | !foncer <m/s> | !stop | !cercle | !ui | !clic <bouton> | !saisir <champ> <texte> | !echap | !parler <s> [radio|appel] [Hz|voix] | !parler-wav <f> | !micro-simule <s> [voix|rien] [bruit] [écho] | !traitement [on|off] | !echo on|off | !bruit <niveau> | !gain on|off | !enregistrer <f> <s> | !micro on|off|liste|ptt|vad | !ptt [canal] | !perte <%> | !volume <id> <%> | !placer <x> <y> [cap] | !effets 3d|radio|murs|reverb|reflexions on|off | !effets ordre 1|2 | !mur <x1> <y1> <x2> <y2> [matière] | !porte <x1> <y1> <x2> <y2> [ouverture %] [matière] | !porte <id> <ouverture %> | !piece <x1> <y1> <x2> <y2> <acoustique> | !murs [effacer] | !volradio <%> | !portee <n> | !voix | !id | !quit");
+                println!("texte → chat | /cmd → commande | !event nom {{json}} → événement serveur | !scripts | !assets | !ping | !entities | !armes | !arme <nom> | !tirer … | !rafale … | !recharger | !foncer <m/s> | !stop | !cercle | !ui | !clic <bouton> | !saisir <champ> <texte> | !echap | !parler <s> [radio|appel] [Hz|voix] | !parler-wav <f> | !micro-simule <s> [voix|rien] [bruit] [écho] | !traitement [on|off] | !echo on|off | !bruit <niveau> | !gain on|off | !enregistrer <f> <s> | !micro on|off|liste|ptt|vad | !ptt [canal] | !perte <%> | !volume <id> <%> | !placer <x> <y> [cap] | !effets 3d|radio|murs|reverb|reflexions on|off | !effets ordre 1|2 | !mur <x1> <y1> <x2> <y2> [matière] | !porte <x1> <y1> <x2> <y2> [ouverture %] [matière] | !porte <id> <ouverture %> | !couloir <largeur> <x1> <y1> <x2> <y2> [<x3> <y3> …] | !piece <x1> <y1> <x2> <y2> <acoustique> | !murs [effacer] | !volradio <%> | !portee <n> | !voix | !id | !quit");
                 return true;
             }
             // Outil de test : envoie une fausse position, comme un tricheur. Le
@@ -1271,6 +1271,24 @@ impl Game {
                 }
                 return true;
             }
+            // Outil de test : couloir (ligne brisée), sol 1,5 m sous les pieds
+            // du joueur local comme !mur, 4 m de haut.
+            _ if text.starts_with("!couloir ") => {
+                let n: Vec<f32> = text.split_whitespace().skip(1).filter_map(|a| a.parse().ok()).collect();
+                if n.len() < 5 || n.len() % 2 == 0 || n.len() != text.split_whitespace().count() - 1 {
+                    println!("usage : !couloir <largeur> <x1> <y1> <x2> <y2> [<x3> <y3> …]");
+                    return true;
+                }
+                let points: Vec<[f32; 2]> = n[1..].chunks_exact(2).map(|c| [c[0], c[1]]).collect();
+                let s = self.state.lock().unwrap();
+                let r = leonx_voice::occlusion::Corridor::new(points.clone(), s.pos.z - 1.5, n[0], 4.0, 0.65)
+                    .and_then(|c| s.audio.lock().unwrap().engine.world.add_corridor(CONSOLE, c));
+                match r {
+                    Ok(id) => println!("[voix] couloir #{id} de {} m de large, {} points", n[0], points.len()),
+                    Err(e) => println!("[voix] {e}"),
+                }
+                return true;
+            }
             // Outil de test : pièce rectangulaire de (x1, y1) à (x2, y2), 4 m de
             // haut sous les pieds du joueur local, avec une acoustique.
             _ if text.starts_with("!piece ") => {
@@ -1315,6 +1333,11 @@ impl Game {
                         "  #{id} ({owner}) centre ({:.1}, {:.1}, {:.1}), taille {:.1} × {:.1} × {:.1}, cap {:.0}, {}",
                         w.center[0], w.center[1], w.center[2], w.half[0] * 2.0, w.half[1] * 2.0, w.half[2] * 2.0, w.heading, w.material.name()
                     );
+                }
+                println!("[voix] {} couloir(s) :", io.engine.world.corridor_count());
+                for (id, owner, c) in io.engine.world.corridors().take(30) {
+                    let pts: Vec<String> = c.points.iter().map(|p| format!("({:.1}, {:.1})", p[0], p[1])).collect();
+                    println!("  #{id} ({owner}) {} m de large, {} m de haut, réflectivité {:.2} : {}", c.width, c.height, c.reflectivity, pts.join(" → "));
                 }
                 println!("[voix] {} porte(s) :", io.engine.world.door_count());
                 for (id, owner, d) in io.engine.world.doors().take(30) {
@@ -1448,7 +1471,13 @@ impl Game {
                     let (errors, underruns) = d.problems();
                     println!("  haut-parleur : {} ms en attente, {underruns} trous, {errors} erreurs", d.queued_ms());
                 }
-                println!("  murs : {}, portes : {} ({})", io.engine.world.len(), io.engine.world.door_count(), on_off(io.engine.effects.occlusion));
+                println!(
+                    "  murs : {}, portes : {}, couloirs : {} ({})",
+                    io.engine.world.len(),
+                    io.engine.world.door_count(),
+                    io.engine.world.corridor_count(),
+                    on_off(io.engine.effects.occlusion)
+                );
                 let room = io.engine.listener_room().and_then(|id| io.engine.world.room(id)).map(|r| r.acoustics.name.clone());
                 println!(
                     "  réverbération : {} ; pièces : {}, je suis {}, {} pièce(s) qui sonnent",
@@ -1459,12 +1488,17 @@ impl Game {
                 );
                 for (id, t) in &s.talking {
                     let occl = match io.engine.occlusion(*id) {
-                        Some(p) if !p.muffle.is_clear() => {
+                        Some(p) if !p.muffle.is_clear() || p.via.is_some() => {
                             let via = p.via.map_or(String::new(), |v| {
-                                let chain: Vec<String> = v.doors().map(|d| format!("#{d}")).collect();
+                                let chain: Vec<String> = v
+                                    .hops()
+                                    .map(|h| match h {
+                                        leonx_voice::occlusion::Hop::Door(d) => format!("porte #{d}"),
+                                        leonx_voice::occlusion::Hop::Corner { corridor, vertex } => format!("angle {vertex} du couloir #{corridor}"),
+                                    })
+                                    .collect();
                                 format!(
-                                    ", par {} {} (arrive par ({:.1}, {:.1})) : virages de {:.0}° en tout, {:.1} m de plus",
-                                    if chain.len() > 1 { "les portes" } else { "la porte" },
+                                    ", par {} (arrive par ({:.1}, {:.1})) : virages de {:.0}° en tout, {:.1} m de plus",
                                     chain.join(" ← "),
                                     v.point[0],
                                     v.point[1],
@@ -1472,9 +1506,9 @@ impl Game {
                                     v.extra
                                 )
                             });
-                            format!(", étouffé : {:.0} dB, aigus coupés à {:.0} Hz, {} paroi(s){via}", p.muffle.db, p.muffle.cutoff, p.walls)
+                            let what = if p.muffle.db > 0.0 { "porte mieux (couloir)" } else { "étouffé" };
+                            format!(", {what} : {:+.0} dB, aigus coupés à {:.0} Hz, {} paroi(s){via}", p.muffle.db, p.muffle.cutoff, p.walls)
                         }
-                        Some(p) if p.via.is_some() => format!(", par la porte #{}", p.via.unwrap().door),
                         Some(_) => ", à l'air libre".into(),
                         None => String::new(),
                     };

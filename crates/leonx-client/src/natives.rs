@@ -396,6 +396,7 @@ impl Natives for ClientNatives {
                     "reflection_order": io.engine.effects.reflection_order,
                     "rooms": io.engine.world.room_count(),
                     "doors": io.engine.world.door_count(),
+                    "corridors": io.engine.world.corridor_count(),
                 }))
             }
             "SetVoiceInputMode" => {
@@ -508,6 +509,21 @@ impl Natives for ClientNatives {
                 let id = s.audio.lock().unwrap().engine.world.add_door(resource, door)?;
                 Ok(json!(id))
             }
+            // Couloirs : ils guident la voix, et elle en passe les angles.
+            "AddVoiceCorridor" => {
+                #[derive(Deserialize)]
+                struct A {
+                    points: Vec<[f32; 2]>,
+                    z: f32,
+                    width: f32,
+                    height: Option<f32>,
+                    reflect: Option<f32>,
+                }
+                let A { points, z, width, height, reflect } = args(a)?;
+                let c = leonx_voice::occlusion::Corridor::new(points, z, width, height.unwrap_or(3.0), reflect.unwrap_or(0.65))?;
+                let id = s.audio.lock().unwrap().engine.world.add_corridor(resource, c)?;
+                Ok(json!(id))
+            }
             "SetVoiceDoor" => {
                 #[derive(Deserialize)]
                 struct A {
@@ -544,7 +560,7 @@ impl Natives for ClientNatives {
                     None => Value::Null,
                 })
             }
-            "RemoveVoiceRoom" | "RemoveVoiceWall" | "RemoveVoiceDoor" => {
+            "RemoveVoiceRoom" | "RemoveVoiceWall" | "RemoveVoiceDoor" | "RemoveVoiceCorridor" => {
                 #[derive(Deserialize)]
                 struct A {
                     id: u32,
@@ -577,8 +593,12 @@ impl Natives for ClientNatives {
                         "cutoff": p.muffle.cutoff,
                         "walls": p.walls,
                         "via": p.via.map(|v| json!({
-                            "door": v.door,
+                            "door": v.door(),
                             "doors": v.doors().collect::<Vec<u32>>(),
+                            "hops": v.hops().map(|h| match h {
+                                leonx_voice::occlusion::Hop::Door(d) => json!({ "door": d }),
+                                leonx_voice::occlusion::Hop::Corner { corridor, vertex } => json!({ "corridor": corridor, "corner": vertex }),
+                            }).collect::<Vec<Value>>(),
                             "point": { "x": v.point[0], "y": v.point[1], "z": v.point[2] },
                             "angle": v.angle,
                             "extra": v.extra,

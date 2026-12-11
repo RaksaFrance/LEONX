@@ -665,7 +665,7 @@ on("voiceTalking", |e: voice::VoiceTalking| { /* e.player, e.talking, e.target *
     - même endroit, porte fermée : −12 dB ;
     - même endroit, effet coupé : environ 2,5 dB plus fort que par la porte.
   - **Par plusieurs portes.** La voix peut aussi passer par une chaîne de
-    portes, trois au plus : sortir d'une pièce, longer le couloir, entrer
+    portes (avec les angles de couloir, quatre passages au plus) : sortir d'une pièce, longer le couloir, entrer
     dans une autre. Chaque porte ajoute son virage et ce qu'elle laisse
     passer, et chaque coupure des aigus s'ajoute à la précédente. La voix
     semble venir de la dernière porte, celle de l'auditeur.
@@ -693,13 +693,54 @@ on("voiceTalking", |e: voice::VoiceTalking| { /* e.player, e.talking, e.target *
     seulement quand quelqu'un bouge de 10 cm. Au plus 4000 portes.
     - 10 000 recherches parmi 5000 murs et 4000 portes : moins de 1,5 s en
       debug.
-    - Un étage de 20 bureaux et 20 portes : 0,15 ms par recherche en release.
+    - Un étage de 20 bureaux, 20 portes et leur couloir : 0,16 ms par
+      recherche en release.
   - **Outils.**
     - Client de test : `!porte <x1> <y1> <x2> <y2> [ouverture %] [matière]`
       dans un mur posé par `!mur`, et `!porte <id> <%>` pour l'ouvrir.
     - `!voix` affiche par quelles portes passe chaque voix.
     - `leonx-voix` : section `doors` de `murs.json`, et
       `/porte garage ouvrir|fermer|<%>` en jeu.
+- **Couloirs** : un couloir est une ligne brisée au sol (2 à 32 points),
+  d'une largeur et d'une hauteur. Il ne bloque rien, ses murs se décrivent à
+  part, mais il change le chemin de la voix de deux façons.
+  - **Il la guide.** En plein air, la voix s'étale dans toutes les
+    directions. Dans un couloir, les parois la renvoient : elle porte mieux,
+    d'autant plus que le chemin y est long, moins ce que les parois
+    absorbent.
+    - Gain : +10·log10(1 + L / l0) dB, où L est la longueur parcourue dans le
+      couloir et l0 la taille de sa section (√(largeur × hauteur)).
+    - Absorption : 1,5 × (1 − réflectivité) / la plus petite dimension, en
+      dB par mètre.
+    - Plafond : +6 dB.
+    - Exemple : 2 m × 3 m, réflectivité 0,65 → +4,5 dB sur 10 m, +3,4 dB sur
+      30 m.
+  - **On en passe les angles.** Chaque point du couloir est un passage pour
+    la recherche de chemin, comme une porte, mais moins coûteux : −4 dB et
+    aigus coupés vers 4000 Hz pour 90° (contre −10 dB et 1500 Hz au bord
+    d'une porte), car le mur d'en face renvoie la voix dans l'autre branche.
+    Une chaîne peut mêler portes et angles : sortir d'un bureau, longer le
+    couloir, en passer l'angle.
+  - **Mesuré** dans le couloir en L de `leonx-voix` (2 m × 4 m, branches de
+    15 m, murs de béton ; Bob au bout de la première branche) :
+
+    | Alice | Voix de Bob |
+    |---|---|
+    | même branche, à 8 m | +4 dB sur la voix directe |
+    | autre branche, à 10 m de l'angle | −3 dB par l'angle, aigus coupés à 4000 Hz, au lieu de −40 dB à travers deux murs de béton ; elle vient de l'angle, derrière Alice |
+    | derrière le mur extérieur du couloir | −22 dB : le béton, pas de raccourci par l'angle |
+
+    Dans la même branche, l'enregistrement complet ne monte que de 1,1 dB :
+    les échos des parois, déjà forts dans un couloir étroit, ne passent pas
+    par ce gain.
+  - **Réverbération.** Elle reste à part : pour que le couloir sonne,
+    ajoutez une pièce `couloir` par branche, comme dans `murs.json`.
+  - **Outils.**
+    - Client de test : `!couloir <largeur> <x1> <y1> <x2> <y2> […]`.
+    - `!voix` montre le passage (« angle 1 du couloir #21 ») et le gain
+      (« porte mieux (couloir) : +4 dB »).
+    - Native `AddVoiceCorridor`, SDK `voice::add_corridor`, et section
+      `corridors` de `murs.json`.
   - **Hors réseau.** Rien ne passe par le réseau, et la radio et le téléphone
     ne sont jamais étouffés.
 - **Réverbération des pièces** (proximité) : une voix dans un garage, une
@@ -977,6 +1018,7 @@ Le futur client dans le jeu réutilisera le même moteur avec les natives de GTA
 - [x] Occlusion de la voix par les murs (géométrie décrite par les resources, habitacles de véhicules)
 - [x] Portes et diffraction (la voix contourne le bord d'une porte et semble en venir)
 - [x] Chemins par plusieurs portes (pièce, couloir, autre pièce : jusqu'à 3 portes)
+- [x] Propagation par les couloirs (voix guidée, angles des couloirs en L)
 - [x] Réverbération des pièces (acoustiques décrites par les resources)
 - [x] Premières réflexions (sources images, échos des six faces de la pièce)
 - [x] Réflexions du second ordre (coins, arêtes, allers-retours : jusqu'à 24 échos)

@@ -64,6 +64,26 @@ fn load_walls() -> Option<usize> {
             Err(e) => warn(&format!("murs.json : {e}")),
         }
     }
+    // Couloirs : ils guident la voix, elle en passe les angles.
+    for c in data.get("corridors").and_then(Value::as_array).into_iter().flatten() {
+        let points: Option<Vec<[f32; 2]>> = c.get("points").and_then(Value::as_array).map(|pts| {
+            pts.iter()
+                .filter_map(|p| {
+                    let p = p.as_array()?;
+                    Some([p.first()?.as_f64()? as f32, p.get(1)?.as_f64()? as f32])
+                })
+                .collect()
+        });
+        let f = |k: &str| c.get(k).and_then(Value::as_f64).map(|v| v as f32);
+        let (Some(points), Some(z), Some(width)) = (points, f("z"), f("width")) else {
+            warn("murs.json : couloir incomplet ignoré");
+            continue;
+        };
+        match voice::add_corridor(&voice::VoiceCorridor { points, z, width, height: f("height"), reflect: f("reflect") }) {
+            Ok(_) => n += 1,
+            Err(e) => warn(&format!("murs.json : {e}")),
+        }
+    }
     for w in data.get("walls")?.as_array()? {
         let v3 = |k: &str| v3(w, k);
         let (Some(center), Some(size), Some(material)) = (v3("center"), v3("size"), w.get("material")) else {
@@ -232,9 +252,10 @@ pub fn start() {
         }
         let a = voice::audio();
         let mut msg = format!(
-            "Murs : {}, portes : {}, pièces : {} ; voix étouffée par les murs : {}, réverbération : {}, échos : {}. Vous êtes {}.",
+            "Murs : {}, portes : {}, couloirs : {}, pièces : {} ; voix étouffée par les murs : {}, réverbération : {}, échos : {}. Vous êtes {}.",
             a.walls,
             a.doors,
+            a.corridors,
             a.rooms,
             if a.occlusion { "oui" } else { "non" },
             if a.reverb { "oui" } else { "non" },
@@ -242,11 +263,15 @@ pub fn start() {
             voice::current_room().map_or("dehors".to_string(), |r| format!("dans : {} (RT60 {:.1} s)", r.name, r.rt60))
         );
         for (id, _) in TALKING.with(|t| t.borrow().clone()) {
-            if let Some(o) = voice::occlusion(id).filter(|o| o.db < 0.0) {
-                msg.push_str(&format!(" #{id} : {:.0} dB ({} paroi(s)", o.db, o.walls));
+            if let Some(o) = voice::occlusion(id).filter(|o| o.db.abs() >= 0.5 || o.via.is_some()) {
+                msg.push_str(&format!(" #{id} : {:+.0} dB ({} paroi(s)", o.db, o.walls));
                 if let Some(v) = o.via {
-                    let n = v.doors.len().max(1);
-                    msg.push_str(&format!(", par {n} porte(s), virages de {:.0}°", v.angle));
+                    let corners = v.hops.iter().filter(|h| h.corner.is_some()).count();
+                    msg.push_str(&format!(
+                        ", par {} porte(s) et {corners} angle(s) de couloir, virages de {:.0}°",
+                        v.hops.len() - corners,
+                        v.angle
+                    ));
                 }
                 msg.push_str(").");
             }
