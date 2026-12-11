@@ -1613,6 +1613,9 @@ pub mod voice {
         /// coins et allers-retours compris).
         #[serde(default)]
         pub reflection_order: u8,
+        /// Portes connues du client (toutes resources).
+        #[serde(default)]
+        pub doors: usize,
     }
 
     /// Client : une pièce qui résonne (zone de réverbération). Elle ne
@@ -1686,6 +1689,37 @@ pub mod voice {
         pub material: Value,
     }
 
+    /// Client : une porte, une ouverture dans un mur. La boîte couvre le
+    /// trou et toute l'épaisseur du mur (un peu plus épaisse, c'est bien) :
+    /// `size` = (largeur, épaisseur, hauteur), avec le cap du mur.
+    ///
+    /// Ouverte, la voix la passe tout droit ; cachée par le mur, elle en
+    /// contourne le bord (plus faible et plus sourde, et elle semble venir de
+    /// la porte). Fermée, elle étouffe selon sa matière (`bois` par défaut).
+    #[derive(Serialize, Debug, Clone)]
+    pub struct VoiceDoor {
+        pub center: Vec3,
+        pub size: Vec3,
+        pub heading: f32,
+        /// Matière de la porte fermée (None : `bois`).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub material: Option<Value>,
+        /// 0 : fermée, 1 : grande ouverte (par défaut).
+        pub open: f32,
+    }
+
+    /// Le détour d'une voix par une porte.
+    #[derive(Deserialize, Debug, Clone, Copy)]
+    pub struct VoiceVia {
+        pub door: u32,
+        /// D'où la voix semble venir (le bord de la porte).
+        pub point: Vec3,
+        /// Virage, en degrés.
+        pub angle: f32,
+        /// Mètres de plus que la ligne droite.
+        pub extra: f32,
+    }
+
     /// Effet subi par la voix d'un joueur.
     #[derive(Deserialize, Debug, Clone, Copy, Default)]
     pub struct Occlusion {
@@ -1693,8 +1727,26 @@ pub mod voice {
         pub db: f32,
         /// Coupure des aigus, en Hz.
         pub cutoff: f32,
-        /// Parois passées par la ligne entre les deux joueurs.
+        /// Parois passées (par la ligne droite, ou par le détour).
         pub walls: usize,
+        /// Si la voix contourne un mur par une porte : par où.
+        #[serde(default)]
+        pub via: Option<VoiceVia>,
+    }
+
+    /// Client : ajoute une porte (retirée avec la resource). Renvoie son numéro.
+    pub fn add_door(door: &VoiceDoor) -> Result<u32, String> {
+        call("AddVoiceDoor", json!(door))
+    }
+
+    /// Client : ouvre (1), ferme (0) ou entrouvre une porte de cette resource.
+    pub fn set_door_open(id: u32, open: f32) -> bool {
+        call("SetVoiceDoor", json!({ "id": id, "open": open })).unwrap_or(false)
+    }
+
+    /// Client : retire une porte de cette resource.
+    pub fn remove_door(id: u32) -> bool {
+        call("RemoveVoiceDoor", json!({ "id": id })).unwrap_or(false)
     }
 
     /// Client : ajoute un mur (retiré avec la resource). Renvoie son numéro.
@@ -1707,7 +1759,8 @@ pub mod voice {
         call("RemoveVoiceWall", json!({ "id": id })).unwrap_or(false)
     }
 
-    /// Client : retire tous les murs et pièces de cette resource ; renvoie leur nombre.
+    /// Client : retire tous les murs, portes et pièces de cette resource ;
+    /// renvoie leur nombre.
     pub fn clear_walls() -> usize {
         call("ClearVoiceWalls", Value::Null).unwrap_or(0)
     }

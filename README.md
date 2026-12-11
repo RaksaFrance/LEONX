@@ -638,6 +638,42 @@ on("voiceTalking", |e: voice::VoiceTalking| { /* e.player, e.talking, e.target *
     ni si son state bag `windowsOpen` vaut `true` (vitres baissées, moto).
   - **Transitions.** Volume et aigus glissent en environ 100 ms : une porte
     qui se ferme ne fait pas de clic.
+- **Portes et diffraction** : une porte est une boîte posée dans l'épaisseur
+  d'un mur ou d'un volume, ouverte de 0 (fermée) à 1 (grande ouverte).
+  - **Tout droit.** Une ligne qui passe le mur par une porte ouverte n'est
+    pas étouffée. Par une porte fermée, elle l'est selon la matière de la
+    porte (`bois` : −9 dB), pas celle du mur (`beton` : −22 dB). Entrouverte,
+    c'est entre les deux.
+  - **Diffraction.** Quand le mur cache l'orateur, sa voix contourne le bord
+    de la porte. Le détour passe par le point de l'ouverture le plus proche de
+    la ligne droite. Il coûte :
+    - le virage : −10 dB et des aigus coupés vers 1500 Hz pour 90°, en
+      proportion de l'angle (les graves tournent mieux que les aigus) ;
+    - la distance en plus ;
+    - ce que laisse passer la porte (fermée, elle compte), et les murs
+      éventuels de part et d'autre.
+  - **Le plus fort l'emporte.** Si le détour s'entend mieux que la voix à
+    travers le mur, c'est lui qu'on entend, et la voix 3D la place **à la
+    porte** : on entend d'où vient vraiment le son. La traîne d'une pièce
+    voisine sort aussi par sa porte.
+  - **Continuité.** Face à l'ouverture, le virage est nul : on passe sans
+    saut du détour à la ligne droite.
+  - **Mesuré** (garage de `leonx-voix`, Bob dedans à 2 m de la porte) :
+    - Alice dans l'axe de la porte : à l'air libre ;
+    - Alice de biais, cachée par le béton : −3 dB (virage de 26°), au lieu
+      de −22 ;
+    - même endroit, porte fermée : −12 dB ;
+    - même endroit, effet coupé : environ 2,5 dB plus fort que par la porte.
+  - **Coût.** Au plus 8 portes essayées par voix, les détours les plus courts
+    d'abord, prises dans la même grille que les murs, et calculées seulement
+    quand quelqu'un bouge. Au plus 4000 portes. 10 000 recherches parmi 5000
+    murs et 4000 portes prennent moins de 1,5 s en debug.
+  - **Outils.**
+    - Client de test : `!porte <x1> <y1> <x2> <y2> [ouverture %] [matière]`
+      dans un mur posé par `!mur`, et `!porte <id> <%>` pour l'ouvrir.
+    - `!voix` affiche par quelle porte passe chaque voix.
+    - `leonx-voix` : section `doors` de `murs.json`, et
+      `/porte garage ouvrir|fermer|<%>` en jeu.
   - **Hors réseau.** Rien ne passe par le réseau, et la radio et le téléphone
     ne sont jamais étouffés.
 - **Réverbération des pièces** (proximité) : une voix dans un garage, une
@@ -719,7 +755,12 @@ voice::add_wall(&voice::VoiceWall {          // un garage : volume fermé en bé
     heading: 0.0, material: json!("beton"),
 })?;
 voice::set_player_occlusion(12, Some(json!({ "db": -15, "cutoff": 900 })))?; // intérieur connu du script
-let o = voice::occlusion(12);               // Some(Occlusion { db, cutoff, walls })
+let o = voice::occlusion(12);               // Some(Occlusion { db, cutoff, walls, via })
+let porte = voice::add_door(&voice::VoiceDoor { // une porte dans le mur ouest du garage
+    center: Vec3::new(11.0, 0.0, 0.1), size: Vec3::new(1.2, 0.6, 2.2), // largeur, épaisseur, hauteur
+    heading: 90.0, material: None, open: 1.0,  // bois quand elle est fermée
+})?;
+voice::set_door_open(porte, 0.0);           // on la ferme
 voice::add_room(&voice::VoiceRoom {          // le même garage résonne
     center: Vec3::new(15.0, 0.0, 1.0), size: Vec3::new(8.0, 8.0, 4.0),
     heading: 0.0, acoustics: json!("garage"),
@@ -908,6 +949,7 @@ Le futur client dans le jeu réutilisera le même moteur avec les natives de GTA
 - [x] Voix 3D (panoramique, écran de la tête, voix de dos), effets radio et téléphone
 - [x] Suppression d'écho et de bruit, gain automatique du micro
 - [x] Occlusion de la voix par les murs (géométrie décrite par les resources, habitacles de véhicules)
+- [x] Portes et diffraction (la voix contourne le bord d'une porte et semble en venir)
 - [x] Réverbération des pièces (acoustiques décrites par les resources)
 - [x] Premières réflexions (sources images, échos des six faces de la pièce)
 - [x] Réflexions du second ordre (coins, arêtes, allers-retours : jusqu'à 24 échos)

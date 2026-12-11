@@ -5,6 +5,8 @@ use std::cell::RefCell;
 thread_local! {
     /// Joueurs qui parlent : (id, canal).
     static TALKING: RefCell<Vec<(u32, String)>> = const { RefCell::new(Vec::new()) };
+    /// Portes chargées : (nom, numéro).
+    static DOORS: RefCell<Vec<(String, u32)>> = const { RefCell::new(Vec::new()) };
 }
 
 fn label(target: &str) -> &'static str {
@@ -36,6 +38,29 @@ fn load_walls() -> Option<usize> {
         let heading = r.get("heading").and_then(Value::as_f64).unwrap_or(0.0) as f32;
         match voice::add_room(&voice::VoiceRoom { center, size, heading, acoustics: acoustics.clone() }) {
             Ok(_) => n += 1,
+            Err(e) => warn(&format!("murs.json : {e}")),
+        }
+    }
+    // Portes, avec leur nom (pour /porte).
+    DOORS.with(|d| d.borrow_mut().clear());
+    for d in data.get("doors").and_then(Value::as_array).into_iter().flatten() {
+        let (Some(center), Some(size)) = (v3(d, "center"), v3(d, "size")) else {
+            warn("murs.json : porte incomplète ignorée");
+            continue;
+        };
+        let door = voice::VoiceDoor {
+            center,
+            size,
+            heading: d.get("heading").and_then(Value::as_f64).unwrap_or(0.0) as f32,
+            material: d.get("material").cloned(),
+            open: d.get("open").and_then(Value::as_f64).unwrap_or(1.0) as f32,
+        };
+        match voice::add_door(&door) {
+            Ok(id) => {
+                n += 1;
+                let name = d.get("name").and_then(Value::as_str).unwrap_or("porte").to_string();
+                DOORS.with(|d| d.borrow_mut().push((name, id)));
+            }
             Err(e) => warn(&format!("murs.json : {e}")),
         }
     }
@@ -207,8 +232,9 @@ pub fn start() {
         }
         let a = voice::audio();
         let mut msg = format!(
-            "Murs : {}, pièces : {} ; voix étouffée par les murs : {}, réverbération : {}, échos : {}. Vous êtes {}.",
+            "Murs : {}, portes : {}, pièces : {} ; voix étouffée par les murs : {}, réverbération : {}, échos : {}. Vous êtes {}.",
             a.walls,
+            a.doors,
             a.rooms,
             if a.occlusion { "oui" } else { "non" },
             if a.reverb { "oui" } else { "non" },
@@ -217,10 +243,40 @@ pub fn start() {
         );
         for (id, _) in TALKING.with(|t| t.borrow().clone()) {
             if let Some(o) = voice::occlusion(id).filter(|o| o.db < 0.0) {
-                msg.push_str(&format!(" #{id} : {:.0} dB ({} paroi(s)).", o.db, o.walls));
+                msg.push_str(&format!(" #{id} : {:.0} dB ({} paroi(s)", o.db, o.walls));
+                if let Some(v) = o.via {
+                    msg.push_str(&format!(", par la porte, virage de {:.0}°", v.angle));
+                }
+                msg.push_str(").");
             }
         }
         c.reply(&msg);
+    });
+
+    // `/porte <nom> ouvrir|fermer|<%>` : ouvre ou ferme une porte de
+    // murs.json ; `/porte` les liste.
+    command("porte", |c| {
+        let doors = DOORS.with(|d| d.borrow().clone());
+        let names: Vec<&str> = doors.iter().map(|(n, _)| n.as_str()).collect();
+        let (Some(name), Some(how)) = (c.args.first(), c.args.get(1)) else {
+            return c.reply(&format!("Portes : {}. /porte <nom> ouvrir|fermer|<%>", names.join(", ")));
+        };
+        let Some((_, id)) = doors.iter().find(|(n, _)| n == name) else {
+            return c.reply(&format!("Pas de porte « {name} » ({}).", names.join(", ")));
+        };
+        let open = match how.as_str() {
+            "ouvrir" => 1.0,
+            "fermer" => 0.0,
+            v => match v.trim_end_matches('%').parse::<f32>() {
+                Ok(p) => (p / 100.0).clamp(0.0, 1.0),
+                Err(_) => return c.reply("/porte <nom> ouvrir|fermer|<%>"),
+            },
+        };
+        if voice::set_door_open(*id, open) {
+            c.reply(&format!("Porte {name} ouverte à {:.0} %.", open * 100.0));
+        } else {
+            c.reply("Porte introuvable (murs rechargés ?).");
+        }
     });
 
     on("voiceConfig", |_: LocalVoice| refresh());

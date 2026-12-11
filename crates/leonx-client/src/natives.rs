@@ -395,6 +395,7 @@ impl Natives for ClientNatives {
                     "reflections": io.engine.effects.reflections,
                     "reflection_order": io.engine.effects.reflection_order,
                     "rooms": io.engine.world.room_count(),
+                    "doors": io.engine.world.door_count(),
                 }))
             }
             "SetVoiceInputMode" => {
@@ -485,6 +486,37 @@ impl Natives for ClientNatives {
                 let id = s.audio.lock().unwrap().engine.world.add(resource, wall)?;
                 Ok(json!(id))
             }
+            // Portes : une ouverture dans un mur, plus ou moins ouverte (la voix
+            // passe tout droit, ou contourne le bord).
+            "AddVoiceDoor" => {
+                #[derive(Deserialize)]
+                struct A {
+                    center: Vec3,
+                    size: Vec3,
+                    #[serde(default)]
+                    heading: f32,
+                    material: Option<Value>,
+                    open: Option<f32>,
+                }
+                let A { center, size, heading, material, open } = args(a)?;
+                let material = match material {
+                    Some(m) => parse_material(&m)?,
+                    None => leonx_voice::Material::Wood,
+                };
+                let wall = leonx_voice::Wall::new([center.x, center.y, center.z], [size.x, size.y, size.z], heading, material)?;
+                let door = leonx_voice::Door::new(wall, open.unwrap_or(1.0))?;
+                let id = s.audio.lock().unwrap().engine.world.add_door(resource, door)?;
+                Ok(json!(id))
+            }
+            "SetVoiceDoor" => {
+                #[derive(Deserialize)]
+                struct A {
+                    id: u32,
+                    open: f32,
+                }
+                let A { id, open } = args(a)?;
+                Ok(json!(s.audio.lock().unwrap().engine.world.set_door_open(resource, id, open)))
+            }
             // Pièces : zones de réverbération (ne bloquent pas le son).
             "AddVoiceRoom" => {
                 #[derive(Deserialize)]
@@ -512,7 +544,7 @@ impl Natives for ClientNatives {
                     None => Value::Null,
                 })
             }
-            "RemoveVoiceRoom" | "RemoveVoiceWall" => {
+            "RemoveVoiceRoom" | "RemoveVoiceWall" | "RemoveVoiceDoor" => {
                 #[derive(Deserialize)]
                 struct A {
                     id: u32,
@@ -540,7 +572,17 @@ impl Natives for ClientNatives {
                 let A { player } = args(a)?;
                 let io = s.audio.lock().unwrap();
                 Ok(match io.engine.occlusion(player) {
-                    Some((m, n)) => json!({ "db": m.db, "cutoff": m.cutoff, "walls": n }),
+                    Some(p) => json!({
+                        "db": p.muffle.db,
+                        "cutoff": p.muffle.cutoff,
+                        "walls": p.walls,
+                        "via": p.via.map(|v| json!({
+                            "door": v.door,
+                            "point": { "x": v.point[0], "y": v.point[1], "z": v.point[2] },
+                            "angle": v.angle,
+                            "extra": v.extra,
+                        })),
+                    }),
                     None => Value::Null,
                 })
             }

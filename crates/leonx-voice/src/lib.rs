@@ -32,7 +32,7 @@ pub mod wav;
 pub use apm::{NoiseLevel, Settings as Processing};
 use codec::{Decoder, Encoder};
 pub use fx::Listener;
-pub use occlusion::{Material, Muffle, Room, Wall};
+pub use occlusion::{Door, Material, Muffle, Room, Wall};
 pub use reverb::Acoustics;
 use leonx_protocol::VoiceTarget;
 use jitter::{JitterBuffer, Pull};
@@ -95,8 +95,8 @@ struct Speaker {
     radio: fx::Radio,
     phone: fx::Phone,
     occluder: occlusion::Occluder,
-    /// Dernier calcul d'occlusion : (auditeur, orateur, génération du monde, résultat, parois).
-    occlusion: Option<([f32; 3], [f32; 3], u64, Muffle, usize)>,
+    /// Dernier calcul d'occlusion : (auditeur, orateur, génération du monde, chemin).
+    occlusion: Option<([f32; 3], [f32; 3], u64, occlusion::Path)>,
     /// Pièce où il se trouve : (position, génération du monde, pièce).
     room: Option<([f32; 3], u64, Option<u32>)>,
     early: early::Early,
@@ -369,11 +369,18 @@ impl Engine {
                         *o = x * k;
                     }
                     s.early.process(&self.scratch, taps, damping, &mut mix);
+                    // D'où la voix semble venir : de l'orateur, ou de la porte
+                    // qu'elle contourne.
+                    let mut from = self.positions.get(id).copied();
                     if fx.occlusion {
-                        let mut m = match (&listener, self.positions.get(id)) {
-                            (Some(l), Some(pos)) => occlusion_cached(world, &mut s.occlusion, l.pos, *pos).0,
-                            _ => Muffle::CLEAR,
+                        let path = match (&listener, self.positions.get(id)) {
+                            (Some(l), Some(pos)) => occlusion_cached(world, &mut s.occlusion, l.pos, *pos),
+                            _ => occlusion::Path::CLEAR,
                         };
+                        if let Some(v) = path.via {
+                            from = Some(v.point);
+                        }
+                        let mut m = path.muffle;
                         if let Some(a) = self.auto_muffle.get(id) {
                             m.add(*a);
                         }
@@ -388,9 +395,9 @@ impl Engine {
                             send(&mut self.rooms_fx, world, r, &self.frame, k);
                         }
                     }
-                    match (fx.spatial, &listener, self.positions.get(id)) {
+                    match (fx.spatial, &listener, from) {
                     (true, Some(l), Some(pos)) => {
-                        let (pan, front) = fx::direction(l, *pos);
+                        let (pan, front) = fx::direction(l, pos);
                         s.spatial.process(&self.frame, pan, front, k, &mut mix);
                     }
                     _ => fx::center(&self.frame, k, &mut mix),
@@ -407,7 +414,7 @@ impl Engine {
             r.reverb.process(&r.input, &mut wet);
             r.idle = if r.sent { 0 } else { r.idle + 1 };
             let muffle = match (world.room(*rid), &listener) {
-                (Some(room), Some(l)) if Some(*rid) != lroom && fx.occlusion => world.between(l.pos, room.area.center).0,
+                (Some(room), Some(l)) if Some(*rid) != lroom && fx.occlusion => world.hear(l.pos, room.area.center).muffle,
                 _ => Muffle::CLEAR,
             };
             for (ch, occl) in r.occluders.iter_mut().enumerate() {
@@ -484,18 +491,19 @@ impl Engine {
     }
 
     /// Ce que subit la voix d'un joueur en ce moment : murs (et parois
-    /// passées), plus habitacle et script. None : position inconnue.
-    pub fn occlusion(&self, id: u32) -> Option<(Muffle, usize)> {
+    /// passées, porte contournée), plus habitacle et script. None : position
+    /// inconnue.
+    pub fn occlusion(&self, id: u32) -> Option<occlusion::Path> {
         let l = self.listener?;
         let pos = self.positions.get(&id)?;
-        let (mut m, n) = self.world.between(l.pos, *pos);
+        let mut p = self.world.hear(l.pos, *pos);
         if let Some(a) = self.auto_muffle.get(&id) {
-            m.add(*a);
+            p.muffle.add(*a);
         }
         if let Some((_, sm)) = self.script_muffle.get(&id) {
-            m.add(*sm);
+            p.muffle.add(*sm);
         }
-        Some((m, n))
+        Some(p)
     }
 
     /// Le joueur est parti : on oublie son décodeur.
@@ -627,19 +635,19 @@ fn room_cached(world: &occlusion::World, cache: &mut Option<([f32; 3], u64, Opti
 /// d'eux a bougé de plus de 10 cm ou si les murs ont changé.
 fn occlusion_cached(
     world: &occlusion::World,
-    cache: &mut Option<([f32; 3], [f32; 3], u64, Muffle, usize)>,
+    cache: &mut Option<([f32; 3], [f32; 3], u64, occlusion::Path)>,
     a: [f32; 3],
     b: [f32; 3],
-) -> (Muffle, usize) {
+) -> occlusion::Path {
     let near = |p: [f32; 3], q: [f32; 3]| (0..3).map(|i| (p[i] - q[i]).powi(2)).sum::<f32>() < 0.01;
-    if let Some((ca, cb, g, m, n)) = *cache {
+    if let Some((ca, cb, g, p)) = *cache {
         if g == world.generation && near(ca, a) && near(cb, b) {
-            return (m, n);
+            return p;
         }
     }
-    let (m, n) = world.between(a, b);
-    *cache = Some((a, b, world.generation, m, n));
-    (m, n)
+    let p = world.hear(a, b);
+    *cache = Some((a, b, world.generation, p));
+    p
 }
 
 fn add(st: &mut Stats, s: &Speaker) {
@@ -1055,6 +1063,49 @@ mod tests {
         // Orateur dehors (hors de la salle de bain) : aucun écho.
         let (_, outside) = run([10.0, 0.0, 1.0], true, 2);
         assert!(outside.is_empty());
+    }
+
+    /// Bob parle derrière un mur de béton, une porte ouverte un peu plus
+    /// loin. Alice regarde vers l'ouest : Bob est sur sa droite, la porte
+    /// sur sa gauche. On l'entend par la porte : plus fort qu'à travers le
+    /// béton, et à gauche.
+    #[test]
+    fn voice_goes_around_the_door() {
+        let mut voice = Speech::new(11);
+        let packets: Vec<(u32, Vec<u8>)> = {
+            let mut a = Engine::new();
+            a.forced = true;
+            a.capture_clean(&voice.take(FRAME * 40))
+        };
+        let run = |door: bool| {
+            let mut b = Engine::new();
+            b.effects.reverb = false;
+            b.listener = Some(Listener { pos: [3.0, 2.0, 1.6], heading: 90.0 });
+            b.set_position(5, [-3.0, 6.0, 1.6]);
+            b.world.add("r", Wall::segment([0.0, -5.0], [0.0, 10.0], 0.0, 3.0, 0.3, Material::Concrete).unwrap()).unwrap();
+            if door {
+                let d = Wall::segment([0.0, -0.5], [0.0, 0.5], 0.0, 2.2, 0.5, Material::Wood).unwrap();
+                b.world.add_door("r", Door::new(d, 1.0).unwrap()).unwrap();
+            }
+            let mut out = Vec::new();
+            for (i, (seq, p)) in packets.iter().enumerate() {
+                b.receive(5, *seq, VoiceTarget::Proximity, 255, p.clone());
+                let f = b.render();
+                if i >= 15 {
+                    out.extend(f);
+                }
+            }
+            let (l, r): (Vec<f32>, Vec<f32>) = out.chunks_exact(2).map(|c| (c[0], c[1])).unzip();
+            (vad::rms(&l), vad::rms(&r), b.occlusion(5).unwrap())
+        };
+        let (wl, wr, wall) = run(false);
+        let (dl, dr, door) = run(true);
+        assert!(wall.via.is_none() && door.via.is_some(), "{door:?}");
+        assert!(wr > wl, "à travers le mur : à droite, vers Bob");
+        assert!(dl > dr, "par la porte : à gauche");
+        let louder = 20.0 * ((dl * dl + dr * dr).sqrt() / (wl * wl + wr * wr).sqrt()).log10();
+        let expected = door.muffle.db - wall.muffle.db;
+        assert!(louder > 6.0 && (louder - expected).abs() < 4.0, "{louder:.1} dB de plus (prévu {expected:.1})");
     }
 
     /// Alice joue Bob sur ses haut-parleurs, sans casque : son micro le
