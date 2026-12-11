@@ -57,6 +57,15 @@
 //! n'est pas étouffée par la dalle. C'est aussi un passage pour la
 //! recherche de chemin : la voix tourne sur un palier, monte ou descend la
 //! volée, tourne sur l'autre palier ; la cage la guide comme un couloir.
+//!
+//! Une **cage d'escalier** dessert plusieurs étages : un puits vertical
+//! (une boîte au sol) et la liste des niveaux des sols. Elle perce toutes les
+//! dalles qu'elle traverse. La voix y entre au palier de l'étage de
+//! l'auditeur, monte ou descend le puits, en sort au palier de l'étage de
+//! l'orateur : un virage à chaque palier, une perte par étage passé (les
+//! volées et paliers masquent en partie le jour de l'escalier), et le puits
+//! la guide comme un couloir. Les escaliers et cages sont cherchés jusqu'à
+//! 24 m autour des joueurs.
 
 use crate::fx::{Biquad, OPEN};
 use crate::reverb::Acoustics;
@@ -101,6 +110,14 @@ pub const MAX_STAIRS: usize = 1_000;
 pub const STAND_HEIGHT: f32 = 1.0;
 /// Hauteur libre au-dessus d'une volée d'escalier, pour son guide (m).
 const STAIR_HEADROOM: f32 = 2.5;
+/// Cages d'escalier au plus, et étages d'une cage.
+pub const MAX_STAIRWELLS: usize = 1_000;
+pub const MAX_WELL_FLOORS: usize = 100;
+/// Par étage passé dans une cage : perte (dB) et part des aigus gardée.
+pub const WELL_FLOOR_DB: f32 = 1.5;
+pub const WELL_FLOOR_CUTOFF: f32 = 0.85;
+/// Escaliers et cages : cherchés jusqu'à cette distance des joueurs.
+const STAIR_REACH: f32 = 24.0;
 /// Points d'un couloir au plus.
 pub const MAX_CORRIDOR_POINTS: usize = 32;
 /// Angle de couloir : perte pour un virage de 90° (dB). Moins qu'au bord
@@ -401,6 +418,20 @@ pub enum Hop {
     /// Un escalier ; `up` : la voix le monte en allant de l'auditeur vers
     /// l'orateur (l'auditeur est en bas).
     Stairs { stairs: u32, up: bool },
+    /// Une cage d'escalier, de l'étage `from` (celui de l'auditeur) à
+    /// l'étage `to` (celui de l'orateur), comptés depuis le plus bas (0).
+    Well { well: u32, from: u8, to: u8 },
+}
+
+impl Hop {
+    /// Escalier ou cage : on ne le prend qu'une fois par chemin.
+    fn vertical(self) -> Option<u32> {
+        match self {
+            Hop::Stairs { stairs, .. } => Some(stairs),
+            Hop::Well { well, .. } => Some(well),
+            _ => None,
+        }
+    }
 }
 
 /// Guide d'un conduit (couloir, cage d'escalier) de section `width` ×
@@ -456,6 +487,77 @@ impl Stairs {
     /// Le point est-il dans la cage ?
     pub fn contains(&self, p: [f32; 3]) -> bool {
         self.well.contains(p)
+    }
+}
+
+/// Une cage d'escalier sur plusieurs étages : un puits vertical posé au sol
+/// (centre, taille, cap) et les niveaux des sols qu'il dessert.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Stairwell {
+    pub center: [f32; 2],
+    pub size: [f32; 2],
+    pub heading: f32,
+    /// Niveau du sol de chaque étage desservi, du plus bas au plus haut.
+    pub floors: Vec<f32>,
+    pub reflectivity: f32,
+    /// Le puits : du sol du bas à une hauteur de plafond au-dessus du sol du
+    /// haut. Il perce les dalles qu'il traverse.
+    shaft: Wall,
+}
+
+impl Stairwell {
+    pub fn new(center: [f32; 2], size: [f32; 2], heading: f32, floors: Vec<f32>, reflectivity: f32) -> Result<Self, String> {
+        if !center.iter().chain(&size).chain(&floors).chain([&heading, &reflectivity]).all(|v| v.is_finite()) {
+            return Err("valeurs invalides".into());
+        }
+        if !(2..=MAX_WELL_FLOORS).contains(&floors.len())
+            || floors.windows(2).any(|f| !(2.0..=10.0).contains(&(f[1] - f[0])))
+            || !size.iter().all(|s| (1.5..=20.0).contains(s))
+            || !(0.0..=0.95).contains(&reflectivity)
+        {
+            return Err(format!(
+                "cage d'escalier invalide : de 2 à {MAX_WELL_FLOORS} étages, de 2 à 10 m l'un au-dessus de l'autre (du plus bas au plus haut), puits de 1,5 à 20 m de côté, réflectivité de 0 à 0,95"
+            ));
+        }
+        let (z0, z1) = (floors[0] + 0.1, floors[floors.len() - 1] + STAIR_HEADROOM);
+        let shaft = Wall::new([center[0], center[1], (z0 + z1) / 2.0], [size[0], size[1], z1 - z0], heading, Material::Glass)?;
+        Ok(Stairwell { center, size, heading, floors, reflectivity, shaft })
+    }
+
+    /// L'étage où l'on se tient, pour une oreille à l'altitude `z` (à
+    /// [`STAND_HEIGHT`] au-dessus du sol, un peu de marge pour un joueur
+    /// accroupi ou dans les marches). None : sous le plus bas, ou bien
+    /// au-dessus du toit de la cage.
+    pub fn floor_of(&self, z: f32) -> Option<usize> {
+        let feet = z - STAND_HEIGHT + 0.6;
+        if !z.is_finite() || z > self.floors[self.floors.len() - 1] + STAIR_HEADROOM + 2.0 {
+            return None;
+        }
+        self.floors.iter().rposition(|f| *f <= feet)
+    }
+
+    /// Où passe la voix sur le palier de l'étage `k` (au milieu du puits).
+    fn landing(&self, k: usize) -> [f32; 3] {
+        let k = k.min(self.floors.len() - 1);
+        [self.center[0], self.center[1], self.floors[k] + STAND_HEIGHT]
+    }
+
+    /// Ce que le puits apporte à une voix qui y parcourt `len` mètres.
+    pub fn guide_db(&self, len: f32) -> f32 {
+        guide_db(self.size[0].min(self.size[1]), self.size[0].max(self.size[1]), self.reflectivity, len)
+    }
+
+    /// Ce que coûtent `n` étages passés.
+    pub fn floors_muffle(n: usize) -> Muffle {
+        if n == 0 {
+            return Muffle::CLEAR;
+        }
+        Muffle { db: -WELL_FLOOR_DB * n as f32, cutoff: OPEN * WELL_FLOOR_CUTOFF.powi(n.min(30) as i32) }
+    }
+
+    /// Le point est-il dans le puits ?
+    pub fn contains(&self, p: [f32; 3]) -> bool {
+        self.shaft.contains(p)
     }
 }
 
@@ -683,6 +785,7 @@ pub struct World {
     doors: BTreeMap<u32, (String, Door)>,
     corridors: BTreeMap<u32, (String, Corridor)>,
     stairs: BTreeMap<u32, (String, Stairs)>,
+    wells: BTreeMap<u32, (String, Stairwell)>,
     /// Croisements de couloirs, recalculés à chaque ajout ou retrait.
     junctions: BTreeMap<u32, Junction>,
     next_junction: u32,
@@ -699,7 +802,7 @@ pub struct World {
 impl World {
     fn next_id(&mut self) -> u32 {
         self.next = self.next.wrapping_add(1).max(1);
-        while self.walls.contains_key(&self.next) || self.rooms.contains_key(&self.next) || self.doors.contains_key(&self.next) || self.corridors.contains_key(&self.next) || self.stairs.contains_key(&self.next) {
+        while self.walls.contains_key(&self.next) || self.rooms.contains_key(&self.next) || self.doors.contains_key(&self.next) || self.corridors.contains_key(&self.next) || self.stairs.contains_key(&self.next) || self.wells.contains_key(&self.next) {
             self.next = self.next.wrapping_add(1).max(1);
         }
         self.next
@@ -824,6 +927,31 @@ impl World {
 
     pub fn stairs_count(&self) -> usize {
         self.stairs.len()
+    }
+
+    /// Ajoute une cage d'escalier (son puits est rangé dans la grille).
+    /// Renvoie son numéro.
+    pub fn add_stairwell(&mut self, owner: &str, well: Stairwell) -> Result<u32, String> {
+        if self.wells.len() >= MAX_STAIRWELLS {
+            return Err(format!("trop de cages d'escalier ({MAX_STAIRWELLS} au plus)"));
+        }
+        let id = self.next_id();
+        self.index(id, &well.shaft);
+        self.wells.insert(id, (owner.to_string(), well));
+        self.generation += 1;
+        Ok(id)
+    }
+
+    pub fn stairwell(&self, id: u32) -> Option<&Stairwell> {
+        self.wells.get(&id).map(|(_, s)| s)
+    }
+
+    pub fn stairwells(&self) -> impl Iterator<Item = (u32, &str, &Stairwell)> {
+        self.wells.iter().map(|(id, (o, s))| (*id, o.as_str(), s))
+    }
+
+    pub fn stairwell_count(&self) -> usize {
+        self.wells.len()
     }
 
     /// Cherche les croisements du couloir `id` avec les autres.
@@ -1006,6 +1134,16 @@ impl World {
 
     /// Retire un mur, une porte ou une pièce, s'il appartient à `owner`.
     pub fn remove(&mut self, owner: &str, id: u32) -> bool {
+        if let Some((o, s)) = self.wells.get(&id) {
+            if o != owner {
+                return false;
+            }
+            let shaft = s.shaft;
+            self.wells.remove(&id);
+            self.unindex(id, &shaft);
+            self.generation += 1;
+            return true;
+        }
         if let Some((o, s)) = self.stairs.get(&id) {
             if o != owner {
                 return false;
@@ -1063,6 +1201,7 @@ impl World {
             .chain(self.doors.iter().map(|(id, (o, _))| (id, o)))
             .chain(self.corridors.iter().map(|(id, (o, _))| (id, o)))
             .chain(self.stairs.iter().map(|(id, (o, _))| (id, o)))
+            .chain(self.wells.iter().map(|(id, (o, _))| (id, o)))
             .filter(|(_, o)| *o == owner)
             .map(|(id, _)| *id)
             .collect();
@@ -1082,6 +1221,7 @@ impl World {
             .chain(self.doors.values().map(|(o, _)| o.clone()))
             .chain(self.corridors.values().map(|(o, _)| o.clone()))
             .chain(self.stairs.values().map(|(o, _)| o.clone()))
+            .chain(self.wells.values().map(|(o, _)| o.clone()))
             .collect();
         o.dedup();
         o.sort();
@@ -1094,7 +1234,7 @@ impl World {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.walls.is_empty() && self.rooms.is_empty() && self.doors.is_empty() && self.corridors.is_empty() && self.stairs.is_empty()
+        self.walls.is_empty() && self.rooms.is_empty() && self.doors.is_empty() && self.corridors.is_empty() && self.stairs.is_empty() && self.wells.is_empty()
     }
 
     pub fn walls(&self) -> impl Iterator<Item = (u32, &str, &Wall)> {
@@ -1114,7 +1254,7 @@ impl World {
         }
         let ids = self.near([a[0].min(b[0]), a[1].min(b[1]), a[0].max(b[0]), a[1].max(b[1])]);
         let doors: Vec<&Door> = ids.iter().filter_map(|id| self.door(*id)).collect();
-        let wells: Vec<&Stairs> = ids.iter().filter_map(|id| self.stair(*id)).collect();
+        let wells: Vec<&Wall> = ids.iter().filter_map(|id| self.stair(*id).map(|s| &s.well).or_else(|| self.stairwell(*id).map(|w| &w.shaft))).collect();
         let mut n = 0;
         for id in ids {
             let Some((_, w)) = self.walls.get(&id) else { continue };
@@ -1122,7 +1262,8 @@ impl World {
             // Chaque passage de la paroi (entrée, sortie) doit tomber dans une
             // porte ; sinon, c'est le mur. La porte la plus ouverte compte
             // en un point, le passage le plus étouffé pour la paroi.
-            // Une dalle (boîte plate) passée dans la cage d'un escalier : percée.
+            // Une dalle (boîte plate) passée dans la cage d'un escalier ou
+            // dans le puits d'une cage : percée.
             let slab = w.half[2] < w.half[0].min(w.half[1]);
             let mut through: Option<Muffle> = Some(Muffle::CLEAR);
             for t in [entry, exit].into_iter().flatten() {
@@ -1181,7 +1322,7 @@ impl World {
             join(&mut direct, self.guided(cid, a, b, d));
         }
         let mut best = Path { muffle: direct, walls: n, via: None };
-        if m.is_clear() || (self.doors.is_empty() && self.corridors.is_empty() && self.stairs.is_empty()) {
+        if m.is_clear() || (self.doors.is_empty() && self.corridors.is_empty() && self.stairs.is_empty() && self.wells.is_empty()) {
             return best;
         }
         if d > MAX_SEGMENT || d < 0.01 {
@@ -1207,8 +1348,18 @@ impl World {
             }
         }
         hops.extend(self.junctions.iter().filter(|(_, j)| in_zone(j.point)).map(|(id, _)| Hop::Junction(*id)));
+        // Escaliers et cages : plus rares, cherchés plus loin.
+        let wide = [a[0].min(b[0]) - STAIR_REACH, a[1].min(b[1]) - STAIR_REACH, a[0].max(b[0]) + STAIR_REACH, a[1].max(b[1]) + STAIR_REACH];
+        let in_wide = |p: [f32; 2]| p[0] >= wide[0] && p[0] <= wide[2] && p[1] >= wide[1] && p[1] <= wide[3];
+        for (id, (_, w)) in &self.wells {
+            if let (true, Some(from), Some(to)) = (in_wide(w.center), w.floor_of(a[2]), w.floor_of(b[2])) {
+                if from != to {
+                    hops.push(Hop::Well { well: *id, from: from as u8, to: to as u8 });
+                }
+            }
+        }
         for (id, (_, s)) in &self.stairs {
-            if in_zone([s.bottom[0], s.bottom[1]]) || in_zone([s.top[0], s.top[1]]) {
+            if in_wide([s.bottom[0], s.bottom[1]]) || in_wide([s.top[0], s.top[1]]) {
                 hops.push(Hop::Stairs { stairs: *id, up: true });
                 hops.push(Hop::Stairs { stairs: *id, up: false });
             }
@@ -1243,7 +1394,7 @@ impl World {
         }
         // 2. Le reste : estimation par les centres, puis 3. calcul exact.
         if !nodes.is_empty() {
-            let gains = !self.corridors.is_empty() || !self.stairs.is_empty();
+            let gains = !self.corridors.is_empty() || !self.stairs.is_empty() || !self.wells.is_empty();
             let mut s = Search {
                 world: self,
                 a,
@@ -1294,6 +1445,10 @@ impl World {
                     Node { hop, enter: hi, exit: lo }
                 }
             }
+            Hop::Well { well, from, to } => {
+                let w = self.stairwell(well)?;
+                Node { hop, enter: w.landing(from as usize), exit: w.landing(to as usize) }
+            }
         })
     }
 
@@ -1305,7 +1460,7 @@ impl World {
         if k == 0 || k > MAX_CHAIN {
             return None;
         }
-        let stairs_ids: Vec<u32> = hops.iter().filter_map(|h| if let Hop::Stairs { stairs, .. } = h { Some(*stairs) } else { None }).collect();
+        let stairs_ids: Vec<u32> = hops.iter().filter_map(|h| h.vertical()).collect();
         if (1..stairs_ids.len()).any(|i| stairs_ids[..i].contains(&stairs_ids[i])) {
             return None;
         }
@@ -1396,6 +1551,16 @@ impl World {
                     join(&mut m, corner(d1));
                     join(&mut m, corner(d2));
                     gain += self.stair(stairs).expect("vérifié").guide_db(dist(node.enter, node.exit));
+                    d1 + d2
+                }
+                Hop::Well { well, from, to } => {
+                    // Un virage sur chaque palier, une perte par étage passé ;
+                    // le puits guide la voix.
+                    let (d1, d2) = (bend_angle(prev, node.enter, node.exit), bend_angle(node.enter, node.exit, next));
+                    join(&mut m, corner(d1));
+                    join(&mut m, corner(d2));
+                    join(&mut m, Stairwell::floors_muffle(from.abs_diff(to) as usize));
+                    gain += self.stairwell(well).expect("vérifiée").guide_db(dist(node.enter, node.exit));
                     d1 + d2
                 }
             };
@@ -1508,10 +1673,7 @@ impl Search<'_> {
     }
 
     fn stairs_id(&self, i: usize) -> Option<u32> {
-        match self.nodes.get(i)?.hop {
-            Hop::Stairs { stairs, .. } => Some(stairs),
-            _ => None,
-        }
+        self.nodes.get(i)?.hop.vertical()
     }
 
     /// Ce que coûte (ou rapporte) le passage lui-même : une porte
@@ -1522,6 +1684,11 @@ impl Search<'_> {
             Hop::Door(id) => self.world.door(id).map_or(Muffle::CLEAR, |d| d.muffle()),
             Hop::Stairs { stairs, .. } => {
                 Muffle { db: self.world.stair(stairs).map_or(0.0, |s| s.guide_db(dist(n.enter, n.exit))), cutoff: OPEN }
+            }
+            Hop::Well { well, from, to } => {
+                let mut m = Stairwell::floors_muffle(from.abs_diff(to) as usize);
+                join(&mut m, Muffle { db: self.world.stairwell(well).map_or(0.0, |w| w.guide_db(dist(n.enter, n.exit))), cutoff: OPEN });
+                m
             }
             _ => Muffle::CLEAR,
         }
@@ -1542,7 +1709,7 @@ impl Search<'_> {
                 }
                 m
             }
-            Hop::Stairs { .. } => {
+            Hop::Stairs { .. } | Hop::Well { .. } => {
                 let mut m = corner(bend_angle(from, n.enter, n.exit));
                 join(&mut m, corner(bend_angle(n.enter, n.exit, to)));
                 m
@@ -2319,6 +2486,104 @@ mod tests {
         // quarts de la distance entre les joueurs, il n'est plus trouvé.)
         let far = w.hear([10.0, 6.0, 4.0], [10.0, -8.0, 1.0]);
         assert!(far.muffle.db < p.muffle.db - 3.0 && far.muffle.db > Material::Concrete.muffle().db, "{far:?}");
+    }
+
+    /// Tour de quatre niveaux (sols à 0, 4, 8, 12 m), dalles de béton de
+    /// 30 cm sur 30 × 20 m ; cage d'escalier de 4 × 6 m au bord (x = 0).
+    fn tower(with_well: bool) -> (World, Option<u32>) {
+        let mut w = World::default();
+        for f in [4.0, 8.0, 12.0] {
+            w.add("r", Wall::new([10.0, 0.0, f - 0.15], [30.0, 20.0, 0.3], 0.0, Material::Concrete).unwrap()).unwrap();
+        }
+        let id = with_well.then(|| w.add_stairwell("r", Stairwell::new([0.0, 0.0], [4.0, 6.0], 0.0, vec![0.0, 4.0, 8.0, 12.0], 0.6).unwrap()).unwrap());
+        (w, id)
+    }
+
+    #[test]
+    fn stairwell_shape() {
+        let ok = |f: Vec<f32>| Stairwell::new([0.0, 0.0], [4.0, 6.0], 0.0, f, 0.6);
+        assert!(ok(vec![0.0]).is_err(), "un seul étage");
+        assert!(ok(vec![0.0, 4.0, 3.0]).is_err(), "dans le désordre");
+        assert!(ok(vec![0.0, 1.0]).is_err(), "étages trop serrés");
+        assert!(ok(vec![0.0, f32::NAN]).is_err());
+        assert!(Stairwell::new([0.0, 0.0], [0.5, 6.0], 0.0, vec![0.0, 4.0], 0.6).is_err(), "trop étroite");
+        assert!(ok((0..MAX_WELL_FLOORS).map(|i| i as f32 * 3.0).collect()).is_ok());
+        assert!(ok((0..=MAX_WELL_FLOORS).map(|i| i as f32 * 3.0).collect()).is_err());
+        let s = ok(vec![0.0, 4.0, 8.0, 12.0]).unwrap();
+        // Étage d'une oreille : sol + 1 m, avec un peu de marge.
+        assert_eq!([s.floor_of(1.0), s.floor_of(0.5), s.floor_of(4.3), s.floor_of(5.0), s.floor_of(13.0)], [Some(0), Some(0), Some(0), Some(1), Some(3)]);
+        assert_eq!([s.floor_of(-1.0), s.floor_of(17.0)], [None, None], "sous la cage, au-dessus du toit");
+        assert_eq!(s.landing(2), [0.0, 0.0, 9.0]);
+        assert!(s.contains([1.5, 2.5, 7.9]) && s.contains([0.0, 0.0, 14.0]) && !s.contains([2.5, 0.0, 7.9]) && !s.contains([0.0, 0.0, -0.1]));
+        assert_eq!(Stairwell::floors_muffle(0), Muffle::CLEAR);
+        let m = Stairwell::floors_muffle(2);
+        assert!((m.db + 3.0).abs() < 1e-4 && m.cutoff < OPEN);
+        let mut w = World::default();
+        let id = w.add_stairwell("r", s).unwrap();
+        assert_eq!(w.stairwell_count(), 1);
+        assert!(!w.remove("autre", id) && w.remove("r", id));
+        assert!(w.is_empty() && w.grid.is_empty());
+        w.add_stairwell("r", ok(vec![0.0, 4.0]).unwrap()).unwrap();
+        assert_eq!(w.remove_owner("r"), 1);
+    }
+
+    /// Le puits perce toutes les dalles : on s'entend d'un bout à l'autre
+    /// par le jour de l'escalier ; à côté, trois dalles.
+    #[test]
+    fn stairwell_pierces_every_slab() {
+        let (w, _) = tower(true);
+        assert_eq!(w.between([0.5, 0.5, 1.0], [-0.5, -0.5, 13.0]), (Muffle::CLEAR, 0));
+        // (Au-delà de deux dalles, le plancher de -40 dB est atteint.)
+        let (m, n) = w.between([5.0, 0.0, 1.0], [5.0, 0.0, 13.0]);
+        assert!(n >= 2 && m.db <= MIN_DB + 0.01, "{m:?} {n}");
+    }
+
+    /// Bob au rez-de-chaussée, Alice au 1er, au 2e puis au 3e, à 6 m de la
+    /// cage : la voix passe par le puits.
+    #[test]
+    fn voice_travels_up_the_stairwell() {
+        let bob = [6.0, 0.0, 1.0];
+        let (bare, _) = tower(false);
+        let (w, id) = tower(true);
+        let id = id.unwrap();
+        for (floor, z) in [(1u8, 5.0), (2, 9.0), (3, 13.0)] {
+            let alice = [6.0, 0.0, z];
+            let p = w.hear(alice, bob);
+            let v = p.via.expect("par la cage");
+            assert_eq!(v.hops().collect::<Vec<_>>(), [Hop::Well { well: id, from: floor, to: 0 }], "{p:?}");
+            assert_eq!(v.point, [0.0, 0.0, z], "palier de l'étage d'Alice");
+            assert!((v.angle - 180.0).abs() < 1.0, "{v:?}");
+            assert!(p.muffle.db > bare.hear(alice, bob).muffle.db + 2.0, "mieux que les dalles : {p:?}");
+            assert!(p.muffle.cutoff < 4_000.0, "{p:?}");
+            // Dans l'autre sens : le même chemin, monté.
+            let q = w.hear(bob, alice);
+            assert_eq!(q.via.unwrap().hops().collect::<Vec<_>>(), [Hop::Well { well: id, from: 0, to: floor }]);
+            assert!((q.muffle.db - p.muffle.db).abs() < 0.05, "{p:?} {q:?}");
+        }
+        // Au 3e : deux virages de 90° (-8 dB), trois étages (-4,5 dB), 24 m
+        // au lieu de 12 (-6 dB), le puits sur 12 m (+3,6 dB).
+        let p = w.hear([6.0, 0.0, 13.0], bob);
+        assert!((p.muffle.db + 14.9).abs() < 0.3, "{p:?}");
+        // Même étage : la cage ne sert à rien.
+        assert!(w.hear([6.0, 5.0, 1.0], bob).via.is_none());
+        // Au 1er, à 12 m de la cage : 28 m de détour pour 4 m, la dalle seule
+        // (-22 dB) l'emporte.
+        let p = w.hear([12.0, 0.0, 5.0], [12.0, 0.0, 1.0]);
+        assert!(p.via.is_none() && p.muffle == Material::Concrete.muffle(), "{p:?}");
+    }
+
+    /// Une cage fermée de murs, avec une porte au rez-de-chaussée : la voix
+    /// sort par la porte, puis monte.
+    #[test]
+    fn door_then_stairwell() {
+        let (mut w, id) = tower(true);
+        // Mur du puits côté Bob (x = 2), du sol au plafond du rez-de-chaussée.
+        w.add("r", Wall::segment([2.1, -3.0], [2.1, 3.0], 0.0, 3.7, 0.2, Material::Concrete).unwrap()).unwrap();
+        let door = w.add_door("r", Door::new(Wall::segment([2.1, -0.5], [2.1, 0.5], 0.0, 2.2, 0.5, Material::Wood).unwrap(), 1.0).unwrap()).unwrap();
+        let p = w.hear([6.0, 3.0, 1.0], [6.0, 0.0, 9.0]);
+        let v = p.via.expect("par la porte puis la cage");
+        assert_eq!(v.hops().collect::<Vec<_>>(), [Hop::Door(door), Hop::Well { well: id.unwrap(), from: 0, to: 2 }], "{p:?}");
+        assert_eq!(p.walls, 0);
     }
 
     /// Un garage (volume fermé en béton) avec une porte : on entend par la

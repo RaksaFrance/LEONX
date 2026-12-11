@@ -22,7 +22,14 @@
   "stairs": [
     { "name": "immeuble de test", "bottom": [62, -5, -1], "top": [62, 3, 3], "width": 1.5 }
   ],
+  "_stairwells": "Cages d'escalier sur plusieurs étages : center et size du puits au sol, heading, floors (niveau du sol de chaque étage, du plus bas au plus haut), reflect (0,6). Le puits perce toutes les dalles qu'il traverse ; la voix passe d'un étage à l'autre par lui.",
+  "stairwells": [
+    { "name": "tour de test", "center": [85, 0], "size": [4, 6], "heading": 0, "floors": [-1, 3, 7, 11] }
+  ],
   "walls": [
+    { "name": "tour de test, dalle du 1er", "center": [95, 0, 2.85], "size": [24, 20, 0.3], "heading": 0, "material": "beton" },
+    { "name": "tour de test, dalle du 2e", "center": [95, 0, 6.85], "size": [24, 20, 0.3], "heading": 0, "material": "beton" },
+    { "name": "tour de test, dalle du 3e", "center": [95, 0, 10.85], "size": [24, 20, 0.3], "heading": 0, "material": "beton" },
     { "name": "immeuble de test, dalle de l'étage", "center": [70, 0, 2.85], "size": [20, 20, 0.3], "heading": 0, "material": "beton" },
     { "name": "garage de test (volume fermé)", "center": [15, 0, 1], "size": [8, 8, 4], "heading": 0, "material": "beton" },
     { "name": "couloir en L, mur sud (ouest)", "center": [42.5, -1, 1], "size": [7, 0.2, 4], "heading": 0, "material": "beton" },

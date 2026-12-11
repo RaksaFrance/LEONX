@@ -399,6 +399,7 @@ impl Natives for ClientNatives {
                     "corridors": io.engine.world.corridor_count(),
                     "junctions": io.engine.world.junction_count(),
                     "stairs": io.engine.world.stairs_count(),
+                    "stairwells": io.engine.world.stairwell_count(),
                 }))
             }
             "SetVoiceInputMode" => {
@@ -545,6 +546,24 @@ impl Natives for ClientNatives {
                 let id = s.audio.lock().unwrap().engine.world.add_stairs(resource, st)?;
                 Ok(json!(id))
             }
+            // Cage d'escalier : un puits au sol et les niveaux des étages.
+            "AddVoiceStairwell" => {
+                #[derive(Deserialize)]
+                struct A {
+                    center: [f32; 2],
+                    size: [f32; 2],
+                    heading: Option<f32>,
+                    floors: Vec<f32>,
+                    reflect: Option<f32>,
+                }
+                let A { center, size, heading, floors, reflect } = args(a)?;
+                if floors.len() > leonx_voice::occlusion::MAX_WELL_FLOORS {
+                    return Err("trop d'étages".into());
+                }
+                let w = leonx_voice::occlusion::Stairwell::new(center, size, heading.unwrap_or(0.0), floors, reflect.unwrap_or(0.6))?;
+                let id = s.audio.lock().unwrap().engine.world.add_stairwell(resource, w)?;
+                Ok(json!(id))
+            }
             "SetVoiceDoor" => {
                 #[derive(Deserialize)]
                 struct A {
@@ -581,7 +600,7 @@ impl Natives for ClientNatives {
                     None => Value::Null,
                 })
             }
-            "RemoveVoiceRoom" | "RemoveVoiceWall" | "RemoveVoiceDoor" | "RemoveVoiceCorridor" | "RemoveVoiceStairs" => {
+            "RemoveVoiceRoom" | "RemoveVoiceWall" | "RemoveVoiceDoor" | "RemoveVoiceCorridor" | "RemoveVoiceStairs" | "RemoveVoiceStairwell" => {
                 #[derive(Deserialize)]
                 struct A {
                     id: u32,
@@ -621,6 +640,7 @@ impl Natives for ClientNatives {
                                 leonx_voice::occlusion::Hop::Corner { corridor, vertex } => json!({ "corridor": corridor, "corner": vertex }),
                                 leonx_voice::occlusion::Hop::Junction(j) => json!({ "junction": j }),
                                 leonx_voice::occlusion::Hop::Stairs { stairs, up } => json!({ "stairs": stairs, "up": up }),
+                                leonx_voice::occlusion::Hop::Well { well, from, to } => json!({ "stairwell": well, "from": from, "to": to }),
                             }).collect::<Vec<Value>>(),
                             "point": { "x": v.point[0], "y": v.point[1], "z": v.point[2] },
                             "angle": v.angle,

@@ -1625,6 +1625,9 @@ pub mod voice {
         /// Escaliers connus du client.
         #[serde(default)]
         pub stairs: usize,
+        /// Cages d'escalier connues du client.
+        #[serde(default)]
+        pub stairwells: usize,
     }
 
     /// Client : une pièce qui résonne (zone de réverbération). Elle ne
@@ -1757,6 +1760,14 @@ pub mod voice {
         pub stairs: Option<u32>,
         #[serde(default)]
         pub up: Option<bool>,
+        /// Cage d'escalier, de l'étage `from` (celui de l'auditeur) à l'étage
+        /// `to` (celui de l'orateur), comptés depuis le plus bas (0).
+        #[serde(default)]
+        pub stairwell: Option<u32>,
+        #[serde(default)]
+        pub from: Option<u8>,
+        #[serde(default)]
+        pub to: Option<u8>,
     }
 
     /// Client : un escalier d'un étage à l'autre. Les paliers se donnent au
@@ -1775,6 +1786,38 @@ pub mod voice {
         /// Part du son renvoyée par la cage (0 à 0,95, 0,6 par défaut).
         #[serde(skip_serializing_if = "Option::is_none")]
         pub reflect: Option<f32>,
+    }
+
+    /// Client : une cage d'escalier sur plusieurs étages. Le puits se donne
+    /// au sol (centre, taille, cap) avec le niveau du sol de chaque étage
+    /// desservi ; il perce les dalles qu'il traverse, et la voix passe par
+    /// lui d'un étage à l'autre.
+    #[derive(Serialize, Debug, Clone)]
+    pub struct VoiceStairwell {
+        /// Centre du puits (x, y).
+        pub center: [f32; 2],
+        /// Taille du puits (1,5 à 20 m de côté).
+        pub size: [f32; 2],
+        /// Cap, en degrés (0 par défaut).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub heading: Option<f32>,
+        /// Niveau du sol de chaque étage, du plus bas au plus haut (2 à 100
+        /// étages, de 2 à 10 m l'un au-dessus de l'autre).
+        pub floors: Vec<f32>,
+        /// Part du son renvoyée par le puits (0 à 0,95, 0,6 par défaut).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub reflect: Option<f32>,
+    }
+
+    /// Client : ajoute une cage d'escalier (retirée avec la resource).
+    /// Renvoie son numéro.
+    pub fn add_stairwell(well: &VoiceStairwell) -> Result<u32, String> {
+        call("AddVoiceStairwell", json!(well))
+    }
+
+    /// Client : retire une cage d'escalier de cette resource.
+    pub fn remove_stairwell(id: u32) -> bool {
+        call("RemoveVoiceStairwell", json!({ "id": id })).unwrap_or(false)
     }
 
     /// Client : ajoute un escalier (retiré avec la resource). Renvoie son numéro.
@@ -1857,7 +1900,7 @@ pub mod voice {
         call("RemoveVoiceWall", json!({ "id": id })).unwrap_or(false)
     }
 
-    /// Client : retire tous les murs, portes, couloirs, escaliers et pièces de cette resource ;
+    /// Client : retire tous les murs, portes, couloirs, escaliers, cages et pièces de cette resource ;
     /// renvoie leur nombre.
     pub fn clear_walls() -> usize {
         call("ClearVoiceWalls", Value::Null).unwrap_or(0)

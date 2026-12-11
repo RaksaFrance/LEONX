@@ -795,6 +795,37 @@ on("voiceTalking", |e: voice::VoiceTalking| { /* e.player, e.talking, e.target *
     `!dalle <x1> <y1> <x2> <y2> <z>` et `!placer <x> <y> [cap] [z]` ; native
     `AddVoiceStairs`, SDK `voice::add_stairs`, section `stairs` de
     `murs.json`. `!voix` affiche « escalier #29 (vers le bas) ».
+  - **Cages d'escalier sur plusieurs étages.** Une **cage** est un puits
+    vertical, décrit au sol (centre, taille, cap), avec le niveau du sol de
+    chaque étage qu'il dessert (de 2 à 100 étages) :
+    - le puits perce toutes les dalles qu'il traverse : par le jour de
+      l'escalier, on s'entend d'un bout à l'autre ;
+    - la voix entre au palier de l'étage de l'auditeur, monte ou descend le
+      puits, et sort au palier de l'étage de l'orateur. Elle prend un virage
+      à chaque palier, perd 1,5 dB et un peu d'aigus par étage passé (les
+      volées masquent en partie le jour), et le puits la guide comme un
+      couloir ;
+    - l'étage d'un joueur se déduit de son altitude (oreille à 1 m du sol) ;
+    - escaliers et cages sont cherchés jusqu'à 24 m autour des joueurs.
+
+    Essai (`murs.json` : tour de 4 niveaux, dalles de béton, cage de 4 × 6 m ;
+    Bob au rez-de-chaussée, à 6 m de la cage) :
+
+    | Alice | Voix de Bob |
+    |---|---|
+    | au 1er, au-dessus de Bob | −20 dB par la cage, contre −22 dB à travers la dalle |
+    | au 2e | −16 dB par la cage (deux dalles : −40 dB) |
+    | au 3e | −15 dB par la cage (test unitaire) ; l'enregistrement est 9 dB sous celui sans murs |
+    | au 3e, à 15 m de la cage | −16 dB |
+
+    La perte suit le détour par rapport à la ligne droite : au 1er, juste
+    au-dessus, le détour coûte presque autant que la dalle ; plus loin de
+    la cage, la dalle l'emporte.
+
+    Outils : client de test `!cage <x> <y> <largeur> <longueur> <cap> <sol1> <sol2> […]` ;
+    native `AddVoiceStairwell`, SDK `voice::add_stairwell`, section
+    `stairwells` de `murs.json`. `!voix` affiche « cage d'escalier #33 (de
+    l'étage 3 à l'étage 0) ».
   - **Hors réseau.** Rien ne passe par le réseau, et la radio et le téléphone
     ne sont jamais étouffés.
 - **Réverbération des pièces** (proximité) : une voix dans un garage, une
@@ -1075,6 +1106,7 @@ Le futur client dans le jeu réutilisera le même moteur avec les natives de GTA
 - [x] Propagation par les couloirs (voix guidée, angles des couloirs en L)
 - [x] Croisements de couloirs (T, X, bout à bout : trouvés tout seuls, la voix s'y partage)
 - [x] Escaliers entre étages (la cage perce les dalles, la voix passe par la volée)
+- [x] Cages d'escalier sur plusieurs étages (puits qui perce toutes les dalles, perte par étage passé)
 - [x] Réverbération des pièces (acoustiques décrites par les resources)
 - [x] Premières réflexions (sources images, échos des six faces de la pièce)
 - [x] Réflexions du second ordre (coins, arêtes, allers-retours : jusqu'à 24 échos)

@@ -64,6 +64,23 @@ fn load_walls() -> Option<usize> {
             Err(e) => warn(&format!("murs.json : {e}")),
         }
     }
+    // Cages d'escalier : un puits sur plusieurs étages.
+    for s in data.get("stairwells").and_then(Value::as_array).into_iter().flatten() {
+        let pair = |k: &str| {
+            let a = s.get(k)?.as_array()?;
+            Some([a.first()?.as_f64()? as f32, a.get(1)?.as_f64()? as f32])
+        };
+        let floors: Option<Vec<f32>> = s.get("floors").and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_f64().map(|v| v as f32)).collect());
+        let (Some(center), Some(size), Some(floors)) = (pair("center"), pair("size"), floors) else {
+            warn("murs.json : cage d'escalier incomplète ignorée");
+            continue;
+        };
+        let f = |k: &str| s.get(k).and_then(Value::as_f64).map(|v| v as f32);
+        match voice::add_stairwell(&voice::VoiceStairwell { center, size, heading: f("heading"), floors, reflect: f("reflect") }) {
+            Ok(_) => n += 1,
+            Err(e) => warn(&format!("murs.json : {e}")),
+        }
+    }
     // Escaliers : la voix passe d'un étage à l'autre par eux.
     for s in data.get("stairs").and_then(Value::as_array).into_iter().flatten() {
         let (Some(bottom), Some(top)) = (v3(s, "bottom"), v3(s, "top")) else {
@@ -264,11 +281,12 @@ pub fn start() {
         }
         let a = voice::audio();
         let mut msg = format!(
-            "Murs : {}, portes : {}, couloirs : {}, escaliers : {}, pièces : {} ; voix étouffée par les murs : {}, réverbération : {}, échos : {}. Vous êtes {}.",
+            "Murs : {}, portes : {}, couloirs : {}, escaliers : {}, cages d'escalier : {}, pièces : {} ; voix étouffée par les murs : {}, réverbération : {}, échos : {}. Vous êtes {}.",
             a.walls,
             a.doors,
             a.corridors,
             a.stairs,
+            a.stairwells,
             a.rooms,
             if a.occlusion { "oui" } else { "non" },
             if a.reverb { "oui" } else { "non" },
@@ -281,7 +299,7 @@ pub fn start() {
                 if let Some(v) = o.via {
                     let corners = v.hops.iter().filter(|h| h.corner.is_some()).count();
                     let crossings = v.hops.iter().filter(|h| h.junction.is_some()).count();
-                    let stairs = v.hops.iter().filter(|h| h.stairs.is_some()).count();
+                    let stairs = v.hops.iter().filter(|h| h.stairs.is_some() || h.stairwell.is_some()).count();
                     msg.push_str(&format!(
                         ", par {} porte(s), {corners} angle(s), {crossings} croisement(s) de couloirs et {stairs} escalier(s), virages de {:.0}°",
                         v.hops.len() - corners - crossings - stairs,

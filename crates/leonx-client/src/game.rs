@@ -954,7 +954,7 @@ impl Game {
         let msg = match text {
             "!quit" => return false,
             "!help" => {
-                println!("texte → chat | /cmd → commande | !event nom {{json}} → événement serveur | !scripts | !assets | !ping | !entities | !armes | !arme <nom> | !tirer … | !rafale … | !recharger | !foncer <m/s> | !stop | !cercle | !ui | !clic <bouton> | !saisir <champ> <texte> | !echap | !parler <s> [radio|appel] [Hz|voix] | !parler-wav <f> | !micro-simule <s> [voix|rien] [bruit] [écho] | !traitement [on|off] | !echo on|off | !bruit <niveau> | !gain on|off | !enregistrer <f> <s> | !micro on|off|liste|ptt|vad | !ptt [canal] | !perte <%> | !volume <id> <%> | !placer <x> <y> [cap] [z] | !effets 3d|radio|murs|reverb|reflexions on|off | !effets ordre 1|2 | !mur <x1> <y1> <x2> <y2> [matière] | !porte <x1> <y1> <x2> <y2> [ouverture %] [matière] | !porte <id> <ouverture %> | !couloir <largeur> <x1> <y1> <x2> <y2> [<x3> <y3> …] | !escalier <x1> <y1> <z1> <x2> <y2> <z2> [largeur] | !dalle <x1> <y1> <x2> <y2> <z> | !piece <x1> <y1> <x2> <y2> <acoustique> | !murs [effacer] | !volradio <%> | !portee <n> | !voix | !id | !quit");
+                println!("texte → chat | /cmd → commande | !event nom {{json}} → événement serveur | !scripts | !assets | !ping | !entities | !armes | !arme <nom> | !tirer … | !rafale … | !recharger | !foncer <m/s> | !stop | !cercle | !ui | !clic <bouton> | !saisir <champ> <texte> | !echap | !parler <s> [radio|appel] [Hz|voix] | !parler-wav <f> | !micro-simule <s> [voix|rien] [bruit] [écho] | !traitement [on|off] | !echo on|off | !bruit <niveau> | !gain on|off | !enregistrer <f> <s> | !micro on|off|liste|ptt|vad | !ptt [canal] | !perte <%> | !volume <id> <%> | !placer <x> <y> [cap] [z] | !effets 3d|radio|murs|reverb|reflexions on|off | !effets ordre 1|2 | !mur <x1> <y1> <x2> <y2> [matière] | !porte <x1> <y1> <x2> <y2> [ouverture %] [matière] | !porte <id> <ouverture %> | !couloir <largeur> <x1> <y1> <x2> <y2> [<x3> <y3> …] | !escalier <x1> <y1> <z1> <x2> <y2> <z2> [largeur] | !dalle <x1> <y1> <x2> <y2> <z> | !cage <x> <y> <largeur> <longueur> <cap> <sol1> <sol2> [<sol3> …] | !piece <x1> <y1> <x2> <y2> <acoustique> | !murs [effacer] | !volradio <%> | !portee <n> | !voix | !id | !quit");
                 return true;
             }
             // Outil de test : envoie une fausse position, comme un tricheur. Le
@@ -1288,6 +1288,22 @@ impl Game {
                 }
                 return true;
             }
+            // Outil de test : cage d'escalier sur plusieurs étages.
+            _ if text.starts_with("!cage ") => {
+                let n: Vec<f32> = text.split_whitespace().skip(1).filter_map(|a| a.parse().ok()).collect();
+                if n.len() < 7 {
+                    println!("usage : !cage <x> <y> <largeur> <longueur> <cap> <sol1> <sol2> [<sol3> …] (niveaux des sols, du plus bas au plus haut)");
+                    return true;
+                }
+                let s = self.state.lock().unwrap();
+                let r = leonx_voice::occlusion::Stairwell::new([n[0], n[1]], [n[2], n[3]], n[4], n[5..].to_vec(), 0.6)
+                    .and_then(|w| s.audio.lock().unwrap().engine.world.add_stairwell(CONSOLE, w));
+                match r {
+                    Ok(id) => println!("[voix] cage d'escalier #{id} en ({}, {}), {} étages", n[0], n[1], n.len() - 5),
+                    Err(e) => println!("[voix] {e}"),
+                }
+                return true;
+            }
             // Outil de test : dalle de béton de 30 cm, de (x1, y1) à (x2, y2),
             // dessus à l'altitude z (le sol de l'étage).
             _ if text.starts_with("!dalle ") => {
@@ -1377,6 +1393,13 @@ impl Game {
                     println!(
                         "  #{id} ({owner}) de ({:.1}, {:.1}, {:.1}) à ({:.1}, {:.1}, {:.1}), {} m de large",
                         st.bottom[0], st.bottom[1], st.bottom[2], st.top[0], st.top[1], st.top[2], st.width
+                    );
+                }
+                println!("[voix] {} cage(s) d'escalier :", io.engine.world.stairwell_count());
+                for (id, owner, w) in io.engine.world.stairwells().take(30) {
+                    println!(
+                        "  #{id} ({owner}) en ({:.1}, {:.1}), {:.1} × {:.1} m, cap {:.0}, sols : {:?}",
+                        w.center[0], w.center[1], w.size[0], w.size[1], w.heading, w.floors
                     );
                 }
                 println!("[voix] {} croisement(s) de couloirs :", io.engine.world.junction_count());
@@ -1517,11 +1540,12 @@ impl Game {
                     println!("  haut-parleur : {} ms en attente, {underruns} trous, {errors} erreurs", d.queued_ms());
                 }
                 println!(
-                    "  murs : {}, portes : {}, couloirs : {}, escaliers : {} ({})",
+                    "  murs : {}, portes : {}, couloirs : {}, escaliers : {}, cages : {} ({})",
                     io.engine.world.len(),
                     io.engine.world.door_count(),
                     io.engine.world.corridor_count(),
                     io.engine.world.stairs_count(),
+                    io.engine.world.stairwell_count(),
                     on_off(io.engine.effects.occlusion)
                 );
                 let room = io.engine.listener_room().and_then(|id| io.engine.world.room(id)).map(|r| r.acoustics.name.clone());
@@ -1542,6 +1566,9 @@ impl Game {
                                         leonx_voice::occlusion::Hop::Door(d) => format!("porte #{d}"),
                                         leonx_voice::occlusion::Hop::Corner { corridor, vertex } => format!("angle {vertex} du couloir #{corridor}"),
                                         leonx_voice::occlusion::Hop::Junction(j) => format!("croisement #{j}"),
+                                        leonx_voice::occlusion::Hop::Well { well, from, to } => {
+                                            format!("cage d'escalier #{well} (de l'étage {from} à l'étage {to})")
+                                        }
                                         leonx_voice::occlusion::Hop::Stairs { stairs, up } => {
                                             format!("escalier #{stairs} ({})", if up { "vers le haut" } else { "vers le bas" })
                                         }
