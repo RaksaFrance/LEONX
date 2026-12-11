@@ -733,11 +733,42 @@ on("voiceTalking", |e: voice::VoiceTalking| { /* e.player, e.talking, e.target *
     Dans la même branche, l'enregistrement complet ne monte que de 1,1 dB :
     les échos des parois, déjà forts dans un couloir étroit, ne passent pas
     par ce gain.
+  - **Croisements.** Les croisements entre couloirs sont trouvés tout seuls,
+    à l'ajout ou au retrait d'un couloir (au même étage seulement) :
+    - **en T** : le bout de l'un tombe dans l'autre, même s'il s'arrête à
+      son mur ;
+    - **en X** : leurs axes se coupent ;
+    - **bout à bout** : un L fait de deux couloirs.
+
+    Un croisement est un passage pour la recherche de chemin. La voix s'y
+    partage entre les branches, celle qui passe tout droit comme celle qui
+    tourne. C'est le modèle classique des ondes guidées : la part qui va de
+    la branche i à la branche j vaut 4·Si·Sj / (ΣS)², S étant la section de
+    chaque branche.
+
+    | Croisement (branches égales) | Chaque sortie |
+    |---|---|
+    | bout à bout (L) | 0 dB |
+    | T | −3,5 dB (4/9) |
+    | X | −6 dB (1/4) |
+
+    Tourner y coûte en plus le virage d'un angle de couloir (−4 dB et
+    4000 Hz pour 90°).
+  - **Mesuré** : le L de `leonx-voix` a maintenant une branche sud, ce qui
+    fait un T. Bob est dans le couloir principal, avant le croisement.
+
+    | Alice | Voix de Bob |
+    |---|---|
+    | dans la branche sud | −4 dB par le croisement, au lieu du béton |
+    | dans le couloir principal, après le croisement | +0 dB : le gain du couloir (+3,7 dB) moins la part partie dans la branche (−3,5 dB) |
+    | dans la branche nord, après l'angle | −7 dB, contre −3 dB sans la branche sud |
+  - **Coût.** Un quadrillage de 25 × 25 couloirs (625 croisements en X) se
+    construit en 25 ms en debug, 1 ms en release.
   - **Réverbération.** Elle reste à part : pour que le couloir sonne,
     ajoutez une pièce `couloir` par branche, comme dans `murs.json`.
   - **Outils.**
     - Client de test : `!couloir <largeur> <x1> <y1> <x2> <y2> […]`.
-    - `!voix` montre le passage (« angle 1 du couloir #21 ») et le gain
+    - `!murs` liste les croisements, et `!voix` montre le passage (« angle 1 du couloir #21 », « croisement #2 ») et le gain
       (« porte mieux (couloir) : +4 dB »).
     - Native `AddVoiceCorridor`, SDK `voice::add_corridor`, et section
       `corridors` de `murs.json`.
@@ -1019,6 +1050,7 @@ Le futur client dans le jeu réutilisera le même moteur avec les natives de GTA
 - [x] Portes et diffraction (la voix contourne le bord d'une porte et semble en venir)
 - [x] Chemins par plusieurs portes (pièce, couloir, autre pièce : jusqu'à 3 portes)
 - [x] Propagation par les couloirs (voix guidée, angles des couloirs en L)
+- [x] Croisements de couloirs (T, X, bout à bout : trouvés tout seuls, la voix s'y partage)
 - [x] Réverbération des pièces (acoustiques décrites par les resources)
 - [x] Premières réflexions (sources images, échos des six faces de la pièce)
 - [x] Réflexions du second ordre (coins, arêtes, allers-retours : jusqu'à 24 échos)

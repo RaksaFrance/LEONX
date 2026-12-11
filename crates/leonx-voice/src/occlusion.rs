@@ -45,6 +45,10 @@
 //! - **ses angles sont des passages** : la voix tourne au coin d'un couloir
 //!   en L, plus facilement qu'au bord d'une porte (le mur d'en face la
 //!   renvoie dans l'autre branche).
+//!
+//! Les **croisements** (en T, en X, deux couloirs bout à bout) sont trouvés
+//! tout seuls ([`Junction`]). Ce sont aussi des passages, et la voix s'y
+//! partage entre les branches : celle qui les longe tout droit y perd aussi.
 
 use crate::fx::{Biquad, OPEN};
 use crate::reverb::Acoustics;
@@ -376,6 +380,71 @@ pub enum Hop {
     Door(u32),
     /// L'angle `vertex` (indice de son point) du couloir `corridor`.
     Corner { corridor: u32, vertex: u8 },
+    /// Un croisement de couloirs (son numéro).
+    Junction(u32),
+}
+
+/// Un croisement de couloirs : en T (l'un finit dans l'autre), en X (ils se
+/// traversent), ou deux couloirs bout à bout.
+///
+/// La voix qui arrive par une branche s'y partage entre toutes les autres.
+/// Pour des ondes guidées, la part qui passe de la branche i à la branche j
+/// vaut 4·Si·Sj / (ΣS)², S étant la section de chaque branche : 4/9
+/// (-3,5 dB) dans chaque sortie d'un T de branches égales, 1/4 (-6 dB) dans
+/// un X, tout (0 dB) entre deux couloirs bout à bout.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Junction {
+    /// Au sol (x, y).
+    pub point: [f32; 2],
+    /// Sol et plafond communs.
+    pub floor: f32,
+    pub top: f32,
+    /// Couloirs qui s'y rejoignent : (numéro, branches (1 : il y finit,
+    /// 2 : il le traverse), section en m²).
+    pub arms: Vec<(u32, u8, f32)>,
+}
+
+impl Junction {
+    /// Ce qui passe d'une branche du couloir `from` à une branche du
+    /// couloir `to` (le même : tout droit), en dB.
+    pub fn split_db(&self, from: u32, to: u32) -> f32 {
+        let total: f32 = self.arms.iter().map(|(_, n, s)| *n as f32 * s).sum();
+        let s = |c: u32| self.arms.iter().find(|(id, _, _)| *id == c).map(|a| a.2);
+        match (s(from), s(to)) {
+            (Some(si), Some(so)) if total > 0.0 => (10.0 * (4.0 * si * so / (total * total)).log10()).min(0.0),
+            _ => 0.0,
+        }
+    }
+
+    /// Le croisement à la hauteur `ear` (ramenée entre sol et plafond).
+    fn at(&self, ear: f32) -> [f32; 3] {
+        [self.point[0], self.point[1], ear.clamp(self.floor + 0.1, (self.top - 0.1).max(self.floor + 0.1))]
+    }
+}
+
+fn dist2(a: [f32; 2], b: [f32; 2]) -> f32 {
+    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt()
+}
+
+/// Le point du segment `a`–`b` le plus proche de `p` (au sol).
+fn closest_on_segment(a: [f32; 2], b: [f32; 2], p: [f32; 2]) -> [f32; 2] {
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    let l2 = dx * dx + dy * dy;
+    let t = if l2 < 1e-9 { 0.0 } else { (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / l2).clamp(0.0, 1.0) };
+    [a[0] + dx * t, a[1] + dy * t]
+}
+
+/// Où les segments `a`–`b` et `c`–`d` se coupent (au sol), s'ils se coupent.
+fn segments_cross(a: [f32; 2], b: [f32; 2], c: [f32; 2], d: [f32; 2]) -> Option<[f32; 2]> {
+    let (r, s) = ([b[0] - a[0], b[1] - a[1]], [d[0] - c[0], d[1] - c[1]]);
+    let den = r[0] * s[1] - r[1] * s[0];
+    if den.abs() < 1e-9 {
+        return None;
+    }
+    let (qx, qy) = (c[0] - a[0], c[1] - a[1]);
+    let t = (qx * s[1] - qy * s[0]) / den;
+    let u = (qx * r[1] - qy * r[0]) / den;
+    ((0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u)).then(|| [a[0] + r[0] * t, a[1] + r[1] * t])
 }
 
 /// Le chemin d'une voix qui contourne les murs, par des portes ou les
@@ -403,7 +472,7 @@ impl Via {
     pub fn doors(&self) -> impl Iterator<Item = u32> + '_ {
         self.hops().filter_map(|h| match h {
             Hop::Door(d) => Some(d),
-            Hop::Corner { .. } => None,
+            _ => None,
         })
     }
 
@@ -482,6 +551,28 @@ impl Corridor {
         (10.0 * (1.0 + len.max(0.0) / l0).log10() - alpha * len.max(0.0)).clamp(0.0, MAX_GAIN_DB)
     }
 
+    /// Branches du couloir à ce point : 1 s'il y finit, 2 s'il le traverse.
+    fn arms_at(&self, p: [f32; 2]) -> u8 {
+        let near = |q: [f32; 2]| dist2(p, q) <= self.width / 2.0 + 0.05;
+        if near(self.points[0]) || near(*self.points.last().expect("2 points au moins")) {
+            1
+        } else {
+            2
+        }
+    }
+
+    /// Le point (au sol) est-il dans la boîte du tronçon `k` ?
+    fn in_segment(&self, k: usize, p: [f32; 2]) -> bool {
+        let s = &self.segments[k];
+        let q = s.to_local([p[0], p[1], s.center[2]]);
+        q[0].abs() <= s.half[0] + 0.01 && q[1].abs() <= s.half[1] + 0.01
+    }
+
+    /// Le point de l'axe du tronçon `k` le plus proche de `p`.
+    fn project(&self, k: usize, p: [f32; 2]) -> [f32; 2] {
+        closest_on_segment(self.points[k], self.points[k + 1], p)
+    }
+
     /// Un angle (ou un bout) du couloir, à la hauteur `ear` (ramenée dans
     /// le couloir).
     fn vertex(&self, i: usize, ear: f32) -> [f32; 3] {
@@ -518,6 +609,11 @@ pub struct World {
     rooms: BTreeMap<u32, (String, Room)>,
     doors: BTreeMap<u32, (String, Door)>,
     corridors: BTreeMap<u32, (String, Corridor)>,
+    /// Croisements de couloirs, recalculés à chaque ajout ou retrait.
+    junctions: BTreeMap<u32, Junction>,
+    next_junction: u32,
+    /// Croisements de chaque couloir.
+    by_corridor: HashMap<u32, Vec<u32>>,
     grid: HashMap<(i64, i64), Vec<u32>>,
     /// Boîtes trop grandes pour la grille.
     large: Vec<u32>,
@@ -627,8 +723,124 @@ impl World {
         }
         let id = self.next_id();
         self.corridors.insert(id, (owner.to_string(), corridor));
+        self.link(id);
         self.generation += 1;
         Ok(id)
+    }
+
+    /// Cherche les croisements du couloir `id` avec les autres.
+    fn link(&mut self, id: u32) {
+        let c = self.corridors[&id].1.clone();
+        let others: Vec<(u32, Corridor)> = self
+            .corridors
+            .iter()
+            .filter(|(o, (_, x))| {
+                **o != id && x.bounds[0] <= c.bounds[2] && x.bounds[2] >= c.bounds[0] && x.bounds[1] <= c.bounds[3] && x.bounds[3] >= c.bounds[1]
+            })
+            .map(|(o, (_, x))| (*o, x.clone()))
+            .collect();
+        for (oid, o) in others {
+            let (floor, top) = (c.z.max(o.z), (c.z + c.height).min(o.z + o.height));
+            if top - floor < 1.0 {
+                continue; // pas au même étage
+            }
+            let mut found: Vec<[f32; 2]> = Vec::new();
+            let (lc, lo) = (c.points.len() - 1, o.points.len() - 1);
+            for i in 0..lc {
+                for k in 0..lo {
+                    // En X : les axes se coupent.
+                    if let Some(p) = segments_cross(c.points[i], c.points[i + 1], o.points[k], o.points[k + 1]) {
+                        found.push(p);
+                    }
+                    // En T ou bout à bout : un bout de l'un dans l'autre.
+                    for (end, is_end) in [(c.points[i], i == 0), (c.points[i + 1], i + 1 == lc)] {
+                        if is_end && o.in_segment(k, end) {
+                            found.push(o.project(k, end));
+                        }
+                    }
+                    for (end, is_end) in [(o.points[k], k == 0), (o.points[k + 1], k + 1 == lo)] {
+                        if is_end && c.in_segment(i, end) {
+                            found.push(c.project(i, end));
+                        }
+                    }
+                }
+            }
+            for p in found {
+                // Un croisement déjà connu à moins de 50 cm : le même.
+                let jid = match self.junctions.iter().find(|(_, j)| dist2(j.point, p) < 0.5 && (j.floor - floor).abs() < 1.0) {
+                    Some((j, _)) => *j,
+                    None => {
+                        self.next_junction = self.next_junction.wrapping_add(1).max(1);
+                        let j = self.next_junction;
+                        self.junctions.insert(j, Junction { point: p, floor, top, arms: Vec::new() });
+                        j
+                    }
+                };
+                let j = self.junctions.get_mut(&jid).expect("présent");
+                for (cid, x) in [(id, &c), (oid, &o)] {
+                    if !j.arms.iter().any(|a| a.0 == cid) {
+                        j.arms.push((cid, x.arms_at(j.point), x.width * x.height));
+                        self.by_corridor.entry(cid).or_default().push(jid);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Retire le couloir `id` de ses croisements.
+    fn unlink(&mut self, id: u32) {
+        for jid in self.by_corridor.remove(&id).unwrap_or_default() {
+            let Some(j) = self.junctions.get_mut(&jid) else { continue };
+            j.arms.retain(|a| a.0 != id);
+            if j.arms.len() < 2 {
+                let rest: Vec<u32> = j.arms.iter().map(|a| a.0).collect();
+                self.junctions.remove(&jid);
+                for r in rest {
+                    if let Some(v) = self.by_corridor.get_mut(&r) {
+                        v.retain(|x| *x != jid);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn junction(&self, id: u32) -> Option<&Junction> {
+        self.junctions.get(&id)
+    }
+
+    pub fn junctions(&self) -> impl Iterator<Item = (u32, &Junction)> {
+        self.junctions.iter().map(|(id, j)| (*id, j))
+    }
+
+    pub fn junction_count(&self) -> usize {
+        self.junctions.len()
+    }
+
+    /// Ce que perd une voix qui longe le couloir `cid` de `from` à `to` en
+    /// passant tout droit des croisements (sa part qui part dans les autres
+    /// branches), en dB.
+    fn passed_db(&self, cid: u32, from: [f32; 3], to: [f32; 3]) -> f32 {
+        let (Some(ids), Some(c)) = (self.by_corridor.get(&cid), self.corridor(cid)) else { return 0.0 };
+        let (f, t) = ([from[0], from[1]], [to[0], to[1]]);
+        ids.iter()
+            .filter_map(|j| self.junctions.get(j))
+            .filter(|j| {
+                // Entre les deux bouts (pas derrière l'un d'eux), assez près de
+                // la ligne, et pas l'un des bouts lui-même.
+                let (dx, dy) = (t[0] - f[0], t[1] - f[1]);
+                let l2 = dx * dx + dy * dy;
+                let u = if l2 < 1e-9 { -1.0 } else { ((j.point[0] - f[0]) * dx + (j.point[1] - f[1]) * dy) / l2 };
+                u > 0.0 && u < 1.0 && dist2(j.point, f) > 0.5 && dist2(j.point, t) > 0.5 && dist2(j.point, closest_on_segment(f, t, j.point)) <= c.width / 2.0
+            })
+            .map(|j| j.split_db(cid, cid))
+            .sum()
+    }
+
+    /// Ce qu'un couloir fait à un morceau de chemin : gain du guide (sur
+    /// `len` mètres), moins les croisements passés tout droit.
+    fn guided(&self, cid: u32, from: [f32; 3], to: [f32; 3], len: f32) -> Muffle {
+        let c = self.corridor(cid).expect("présent");
+        Muffle { db: c.guide_db(len) + self.passed_db(cid, from, to), cutoff: OPEN }
     }
 
     pub fn corridor(&self, id: u32) -> Option<&Corridor> {
@@ -701,6 +913,7 @@ impl World {
                 return false;
             }
             self.corridors.remove(&id);
+            self.unlink(id);
             self.generation += 1;
             return true;
         }
@@ -845,8 +1058,8 @@ impl World {
         let (m, n) = self.between(a, b);
         let d = dist(a, b);
         let mut direct = m;
-        if let Some((_, c)) = self.corridor_with(a, b) {
-            join(&mut direct, Muffle { db: c.guide_db(d), cutoff: OPEN });
+        if let Some((cid, _)) = self.corridor_with(a, b) {
+            join(&mut direct, self.guided(cid, a, b, d));
         }
         let mut best = Path { muffle: direct, walls: n, via: None };
         if m.is_clear() || (self.doors.is_empty() && self.corridors.is_empty()) {
@@ -870,11 +1083,18 @@ impl World {
             })
             .chain(self.corridors.iter().flat_map(|(id, (_, c))| {
                 let inside = c.bounds[0] <= zone[2] && c.bounds[2] >= zone[0] && c.bounds[1] <= zone[3] && c.bounds[3] >= zone[1];
+                let junctions = self.by_corridor.get(id);
                 (0..if inside { c.points.len() } else { 0 }).filter_map(move |i| {
                     let p = c.points[i];
-                    (p[0] >= zone[0] && p[0] <= zone[2] && p[1] >= zone[1] && p[1] <= zone[3])
+                    // Un angle qui est aussi un croisement : le croisement compte.
+                    let crossing = junctions.into_iter().flatten().any(|j| self.junctions.get(j).is_some_and(|j| dist2(j.point, p) < 0.5));
+                    (!crossing && p[0] >= zone[0] && p[0] <= zone[2] && p[1] >= zone[1] && p[1] <= zone[3])
                         .then(|| (Hop::Corner { corridor: *id, vertex: i as u8 }, c.vertex(i, ear)))
                 })
+            }))
+            .chain(self.junctions.iter().filter_map(|(id, j)| {
+                let p = j.point;
+                (p[0] >= zone[0] && p[0] <= zone[2] && p[1] >= zone[1] && p[1] <= zone[3]).then(|| (Hop::Junction(*id), j.at(ear)))
             }))
             .map(|(h, c)| (dist(a, c) + dist(c, b), h, c))
             .filter(|(len, _, _)| *len <= MAX_SEGMENT)
@@ -945,6 +1165,7 @@ impl World {
             .map(|h| match h {
                 Hop::Door(id) => self.door(*id).map(|d| Some(&d.opening)),
                 Hop::Corner { corridor, vertex } => self.corridor(*corridor).filter(|c| (*vertex as usize) < c.points.len()).map(|_| None),
+                Hop::Junction(j) => self.junctions.get(j).map(|_| None),
             })
             .collect::<Option<_>>()?;
         let mut pts: Vec<[f32; 3]> = hops
@@ -953,6 +1174,7 @@ impl World {
             .map(|(h, w)| match (h, w) {
                 (_, Some(w)) => w.from_local([0.0, 0.0, inset((w.to_local(a)[2] + w.to_local(b)[2]) / 2.0, w.half[2])]),
                 (Hop::Corner { corridor, vertex }, None) => self.corridor(*corridor).expect("vérifié").vertex(*vertex as usize, ear),
+                (Hop::Junction(j), None) => self.junctions[j].at(ear),
                 (Hop::Door(_), None) => unreachable!(),
             })
             .collect();
@@ -987,20 +1209,25 @@ impl World {
         };
         let mut m = Muffle::CLEAR;
         let (mut n, mut angle) = (0, 0.0);
-        // Longueur parcourue dans chaque couloir.
+        // Longueur parcourue dans chaque couloir, et couloir de chaque morceau.
         let mut guided: Vec<(u32, f32)> = Vec::new();
+        let mut leg_corridor: Vec<Option<u32>> = Vec::new();
         for i in 0..=k {
             let from = if i == 0 { a } else { side(i - 1, at(i + 1)) };
             let to = if i == k { b } else { side(i, at(i)) };
             let (lm, ln) = self.between(from, to);
             join(&mut m, lm);
             n += ln;
-            if let Some((id, _)) = self.corridor_with(from, to) {
+            let cid = self.corridor_with(from, to).map(|(id, _)| id);
+            if let Some(id) = cid {
                 match guided.iter_mut().find(|(c, _)| *c == id) {
                     Some((_, l)) => *l += dist(from, to),
                     None => guided.push((id, dist(from, to))),
                 }
+                // Croisements passés tout droit.
+                join(&mut m, Muffle { db: self.passed_db(id, from, to), cutoff: OPEN });
             }
+            leg_corridor.push(cid);
         }
         for i in 1..=k {
             let deg = bend_angle(at(i - 1), at(i), at(i + 1));
@@ -1011,6 +1238,12 @@ impl World {
                     join(&mut m, self.door(id).expect("vérifiée").muffle());
                 }
                 Hop::Corner { .. } => join(&mut m, corner(deg)),
+                Hop::Junction(j) => {
+                    join(&mut m, corner(deg));
+                    if let (Some(cin), Some(cout)) = (leg_corridor[i - 1], leg_corridor[i]) {
+                        join(&mut m, Muffle { db: self.junctions[&j].split_db(cin, cout), cutoff: OPEN });
+                    }
+                }
             }
         }
         join(&mut m, Muffle { db: 20.0 * (dist(a, b) / len).log10(), cutoff: OPEN });
@@ -1096,7 +1329,7 @@ impl Search<'_> {
     fn door(&self, i: usize) -> Option<&Wall> {
         match self.nodes.get(i)?.0 {
             Hop::Door(id) => self.world.door(id).map(|d| &d.opening),
-            Hop::Corner { .. } => None,
+            _ => None,
         }
     }
 
@@ -1104,7 +1337,7 @@ impl Search<'_> {
     fn hop_muffle(&self, i: usize) -> Muffle {
         match self.nodes[i].0 {
             Hop::Door(id) => self.world.door(id).map_or(Muffle::CLEAR, |d| d.muffle()),
-            Hop::Corner { .. } => Muffle::CLEAR,
+            _ => Muffle::CLEAR,
         }
     }
 
@@ -1114,6 +1347,15 @@ impl Search<'_> {
         match self.nodes[i].0 {
             Hop::Door(_) => bend(deg),
             Hop::Corner { .. } => corner(deg),
+            Hop::Junction(j) => {
+                let mut m = corner(deg);
+                let cin = self.world.corridor_with(self.point(p), self.point(i)).map(|c| c.0);
+                let cout = self.world.corridor_with(self.point(i), self.point(q)).map(|c| c.0);
+                if let (Some(cin), Some(cout), Some(j)) = (cin, cout, self.world.junction(j)) {
+                    join(&mut m, Muffle { db: j.split_db(cin, cout), cutoff: OPEN });
+                }
+                m
+            }
         }
     }
 
@@ -1137,8 +1379,8 @@ impl Search<'_> {
         }
         let (p, q) = (self.side(i, j), self.side(j, i));
         let mut m = self.world.between(p, q).0;
-        if let Some((_, c)) = self.world.corridor_with(p, q) {
-            join(&mut m, Muffle { db: c.guide_db(dist(p, q)), cutoff: OPEN });
+        if let Some((cid, _)) = self.world.corridor_with(p, q) {
+            join(&mut m, self.world.guided(cid, p, q, dist(p, q)));
         }
         self.legs.insert(key, m);
         m
@@ -1669,6 +1911,141 @@ mod tests {
         w.set_door_open("r", d, 0.0);
         let c = w.hear(alice, bob);
         assert!(c.muffle.db < p.muffle.db - 5.0 && c.via.is_some(), "{c:?}");
+    }
+
+    fn hall(points: &[[f32; 2]]) -> Corridor {
+        Corridor::new(points.to_vec(), 0.0, 2.0, 3.0, 0.65).unwrap()
+    }
+
+    /// Croisements trouvés tout seuls : T (le bout de l'un, même arrêté au
+    /// mur de l'autre), X, deux couloirs bout à bout ; retirés avec eux.
+    #[test]
+    fn junctions_are_found() {
+        let mut w = World::default();
+        let main = w.add_corridor("r", hall(&[[0.0, 0.0], [30.0, 0.0]])).unwrap();
+        // T : la branche part du mur nord du couloir principal (y = 0,8).
+        let branch = w.add_corridor("r", hall(&[[15.0, 0.8], [15.0, 15.0]])).unwrap();
+        assert_eq!(w.junction_count(), 1);
+        let (t, j) = w.junctions().next().unwrap();
+        assert!(dist2(j.point, [15.0, 0.0]) < 1e-3, "{j:?}");
+        assert_eq!(j.arms.iter().map(|a| (a.0, a.1)).collect::<Vec<_>>(), [(branch, 1), (main, 2)]);
+        // Branches égales : 4/9 dans chaque sortie, tout droit ou en tournant.
+        assert!((j.split_db(main, main) + 3.52).abs() < 0.01 && (j.split_db(main, branch) + 3.52).abs() < 0.01);
+        // X : un couloir qui coupe la branche.
+        let cross = w.add_corridor("r", hall(&[[5.0, 10.0], [25.0, 10.0]])).unwrap();
+        assert_eq!(w.junction_count(), 2);
+        let x = w.junctions().find(|(id, _)| *id != t).unwrap().1;
+        assert!(dist2(x.point, [15.0, 10.0]) < 1e-3 && x.arms.iter().all(|a| a.1 == 2), "{x:?}");
+        assert!((x.split_db(cross, branch) + 6.02).abs() < 0.01);
+        // Bout à bout (un L fait de deux couloirs) : rien ne se perd.
+        let east = w.add_corridor("r", hall(&[[40.0, 0.0], [50.0, 0.0]])).unwrap();
+        w.add_corridor("r", hall(&[[50.0, 0.0], [50.0, 10.0]])).unwrap();
+        let l = w.junctions().map(|(_, j)| j).find(|j| dist2(j.point, [50.0, 0.0]) < 0.1).expect("bout à bout");
+        assert!(l.split_db(east, east).abs() < 1e-3 && l.arms.iter().all(|a| a.1 == 1));
+        // Un autre étage : pas de croisement.
+        let n = w.junction_count();
+        w.add_corridor("r", Corridor::new(vec![[15.0, -5.0], [15.0, 5.0]], 6.0, 2.0, 3.0, 0.65).unwrap()).unwrap();
+        assert_eq!(w.junction_count(), n);
+        // Retirer la branche retire ses deux croisements.
+        assert!(w.remove("r", branch));
+        assert_eq!(w.junction_count(), n - 2);
+        assert!(w.junctions().all(|(_, j)| j.arms.len() >= 2));
+    }
+
+    /// Couloir principal (0, 0)–(30, 0) avec une branche vers le nord en
+    /// x = 15, et leurs murs de béton.
+    fn t_corridor(with_branch: bool) -> World {
+        let mut w = World::default();
+        for (p, q) in [([-1.0, -1.0], [31.0, -1.0]), ([-1.0, 1.0], [14.0, 1.0]), ([16.0, 1.0], [31.0, 1.0]), ([14.0, 1.0], [14.0, 16.0]), ([16.0, 1.0], [16.0, 16.0])] {
+            w.add("r", Wall::segment(p, q, 0.0, 3.0, 0.2, Material::Concrete).unwrap()).unwrap();
+        }
+        w.add_corridor("r", hall(&[[0.0, 0.0], [30.0, 0.0]])).unwrap();
+        if with_branch {
+            w.add_corridor("r", hall(&[[15.0, 0.0], [15.0, 15.0]])).unwrap();
+        }
+        w
+    }
+
+    /// Bob dans le couloir principal, Alice dans la branche : la voix tourne
+    /// au croisement et n'en garde que sa part.
+    #[test]
+    fn voice_turns_at_a_t_junction() {
+        let w = t_corridor(true);
+        let (alice, bob) = ([15.0, 10.0, EAR], [2.0, 0.0, EAR]);
+        assert_eq!(w.between(alice, bob).0.db, MIN_DB);
+        let p = w.hear(alice, bob);
+        let v = p.via.expect("par le croisement");
+        let (jid, j) = w.junctions().next().unwrap();
+        assert_eq!(v.hops().collect::<Vec<_>>(), [Hop::Junction(jid)], "{v:?}");
+        assert!(dist(v.point, [15.0, 0.0, EAR]) < 1e-3);
+        // Comme l'angle d'un L (-4 dB, chemin plus long, couloirs), moins la
+        // part qui continue tout droit : -3,5 dB (gains des deux couloirs
+        // plafonnés ensemble).
+        let main = j.arms.iter().find(|a| a.1 == 2).unwrap().0;
+        let branch = j.arms.iter().find(|a| a.1 == 1).unwrap().0;
+        let expected = -CORNER_DB + 20.0 * (dist(alice, bob) / 23.0).log10() + j.split_db(main, branch)
+            + (w.corridor(branch).unwrap().guide_db(10.0) + w.corridor(main).unwrap().guide_db(13.0)).min(MAX_GAIN_DB);
+        assert!((p.muffle.db - expected).abs() < 0.3, "{p:?} (prévu {expected:.1})");
+        assert!((p.muffle.cutoff - CORNER_CUTOFF).abs() < 50.0);
+    }
+
+    /// Tout droit le long du couloir principal : le croisement passé en
+    /// emporte une part (-3,5 dB) ; sans la branche, rien.
+    #[test]
+    fn passing_a_junction_costs_its_share() {
+        let (alice, bob) = ([28.0, 0.0, EAR], [2.0, 0.0, EAR]);
+        let with = t_corridor(true).hear(alice, bob);
+        let without = t_corridor(false).hear(alice, bob);
+        assert!(with.via.is_none() && without.via.is_none());
+        assert!((without.muffle.db - with.muffle.db - 3.52).abs() < 0.05, "{with:?} {without:?}");
+        // Avant le croisement : rien de perdu.
+        let before = t_corridor(true).hear([10.0, 0.0, EAR], bob);
+        let before0 = t_corridor(false).hear([10.0, 0.0, EAR], bob);
+        assert!((before.muffle.db - before0.muffle.db).abs() < 1e-3);
+    }
+
+    /// Un quadrillage de 25 × 25 couloirs (625 croisements en X) : se
+    /// construit et se parcourt vite.
+    #[test]
+    fn corridor_grid_cost() {
+        let mut w = World::default();
+        let t = std::time::Instant::now();
+        for i in 0..25 {
+            let v = i as f32 * 10.0;
+            w.add_corridor("r", hall(&[[-5.0, v], [245.0, v]])).unwrap();
+            w.add_corridor("r", hall(&[[v, -5.0], [v, 245.0]])).unwrap();
+        }
+        let built = t.elapsed();
+        assert_eq!(w.junction_count(), 625);
+        assert!(w.junctions().all(|(_, j)| j.arms.len() == 2 && (j.split_db(j.arms[0].0, j.arms[1].0) + 6.02).abs() < 0.01));
+        let t = std::time::Instant::now();
+        for i in 0..1000 {
+            let x = (i % 20) as f32 * 10.0 + 3.0;
+            w.hear([x, 50.0, EAR], [x + 7.0, 52.0, EAR]);
+        }
+        println!("quadrillage : construit en {built:?}, 1000 recherches en {:?}", t.elapsed());
+        assert!(built.as_millis() < 2000 && t.elapsed().as_millis() < 4000);
+        // Tout droit le long d'un couloir : un croisement passé, -6 dB.
+        let p = w.hear([1.0, 50.0, EAR], [19.0, 50.0, EAR]);
+        let c = w.corridor_with([1.0, 50.0, EAR], [19.0, 50.0, EAR]).unwrap().1.guide_db(18.0);
+        assert!((p.muffle.db - (c - 6.02)).abs() < 0.05, "{p:?}");
+    }
+
+    /// Un L fait de deux couloirs bout à bout se passe comme un L d'un seul
+    /// couloir (le croisement remplace l'angle, sans perte de partage).
+    #[test]
+    fn two_corridors_end_to_end() {
+        let (mut two, _) = l_corridor(false);
+        two.add_corridor("r", hall(&[[0.0, 0.0], [15.0, 0.0]])).unwrap();
+        two.add_corridor("r", hall(&[[15.0, 0.0], [15.0, 15.0]])).unwrap();
+        let (one, _) = l_corridor(true);
+        let (alice, bob) = ([15.0, 10.0, EAR], [2.0, 0.0, EAR]);
+        let (p, q) = (two.hear(alice, bob), one.hear(alice, bob));
+        assert!(matches!(p.via.unwrap().chain[0], Some(Hop::Junction(_))), "{p:?}");
+        // Le guide se compte par couloir : deux couloirs, deux gains (plafond
+        // commun de 6 dB) ; l'angle et la distance sont les mêmes.
+        assert!(p.muffle.db >= q.muffle.db - 0.01 && p.muffle.db <= q.muffle.db + MAX_GAIN_DB, "{p:?} {q:?}");
+        assert_eq!(p.muffle.cutoff, q.muffle.cutoff);
     }
 
     /// Un garage (volume fermé en béton) avec une porte : on entend par la

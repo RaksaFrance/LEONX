@@ -1339,6 +1339,11 @@ impl Game {
                     let pts: Vec<String> = c.points.iter().map(|p| format!("({:.1}, {:.1})", p[0], p[1])).collect();
                     println!("  #{id} ({owner}) {} m de large, {} m de haut, réflectivité {:.2} : {}", c.width, c.height, c.reflectivity, pts.join(" → "));
                 }
+                println!("[voix] {} croisement(s) de couloirs :", io.engine.world.junction_count());
+                for (id, j) in io.engine.world.junctions().take(30) {
+                    let arms: Vec<String> = j.arms.iter().map(|(c, n, _)| format!("#{c} ({n} branche(s))")).collect();
+                    println!("  croisement #{id} en ({:.1}, {:.1}) : {}", j.point[0], j.point[1], arms.join(", "));
+                }
                 println!("[voix] {} porte(s) :", io.engine.world.door_count());
                 for (id, owner, d) in io.engine.world.doors().take(30) {
                     let w = &d.opening;
@@ -1495,6 +1500,7 @@ impl Game {
                                     .map(|h| match h {
                                         leonx_voice::occlusion::Hop::Door(d) => format!("porte #{d}"),
                                         leonx_voice::occlusion::Hop::Corner { corridor, vertex } => format!("angle {vertex} du couloir #{corridor}"),
+                                        leonx_voice::occlusion::Hop::Junction(j) => format!("croisement #{j}"),
                                     })
                                     .collect();
                                 format!(

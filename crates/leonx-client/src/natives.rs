@@ -397,6 +397,7 @@ impl Natives for ClientNatives {
                     "rooms": io.engine.world.room_count(),
                     "doors": io.engine.world.door_count(),
                     "corridors": io.engine.world.corridor_count(),
+                    "junctions": io.engine.world.junction_count(),
                 }))
             }
             "SetVoiceInputMode" => {
@@ -598,6 +599,7 @@ impl Natives for ClientNatives {
                             "hops": v.hops().map(|h| match h {
                                 leonx_voice::occlusion::Hop::Door(d) => json!({ "door": d }),
                                 leonx_voice::occlusion::Hop::Corner { corridor, vertex } => json!({ "corridor": corridor, "corner": vertex }),
+                                leonx_voice::occlusion::Hop::Junction(j) => json!({ "junction": j }),
                             }).collect::<Vec<Value>>(),
                             "point": { "x": v.point[0], "y": v.point[1], "z": v.point[2] },
                             "angle": v.angle,

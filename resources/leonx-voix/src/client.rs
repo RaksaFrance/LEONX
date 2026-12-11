@@ -267,9 +267,10 @@ pub fn start() {
                 msg.push_str(&format!(" #{id} : {:+.0} dB ({} paroi(s)", o.db, o.walls));
                 if let Some(v) = o.via {
                     let corners = v.hops.iter().filter(|h| h.corner.is_some()).count();
+                    let crossings = v.hops.iter().filter(|h| h.junction.is_some()).count();
                     msg.push_str(&format!(
-                        ", par {} porte(s) et {corners} angle(s) de couloir, virages de {:.0}°",
-                        v.hops.len() - corners,
+                        ", par {} porte(s), {corners} angle(s) et {crossings} croisement(s) de couloirs, virages de {:.0}°",
+                        v.hops.len() - corners - crossings,
                         v.angle
                     ));
                 }

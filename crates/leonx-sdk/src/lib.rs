@@ -1619,6 +1619,9 @@ pub mod voice {
         /// Couloirs connus du client (toutes resources).
         #[serde(default)]
         pub corridors: usize,
+        /// Croisements de couloirs trouvés.
+        #[serde(default)]
+        pub junctions: usize,
     }
 
     /// Client : une pièce qui résonne (zone de réverbération). Elle ne
@@ -1731,7 +1734,8 @@ pub mod voice {
         pub reflect: Option<f32>,
     }
 
-    /// Un passage sur le détour d'une voix : une porte, ou l'angle d'un couloir.
+    /// Un passage sur le détour d'une voix : une porte, l'angle d'un couloir,
+    /// ou un croisement de couloirs (`junction`).
     #[derive(Deserialize, Debug, Clone, Copy, Default)]
     pub struct VoiceHop {
         #[serde(default)]
@@ -1741,6 +1745,9 @@ pub mod voice {
         /// Indice du point du couloir.
         #[serde(default)]
         pub corner: Option<u8>,
+        /// Croisement de couloirs (en T, en X, bout à bout), trouvé tout seul.
+        #[serde(default)]
+        pub junction: Option<u32>,
     }
 
     /// Client : ajoute un couloir (retiré avec la resource). Renvoie son numéro.

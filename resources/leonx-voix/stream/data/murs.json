@@ -6,11 +6,13 @@
     { "name": "tunnel de test", "center": [0, 30, 1], "size": [6, 40, 5], "heading": 90, "acoustics": "tunnel" },
     { "name": "salle de bain de test", "center": [-30, 0, 1.5], "size": [4, 3, 3], "heading": 0, "acoustics": "salle_de_bain" },
     { "name": "couloir en L (branche est-ouest)", "center": [47.5, 0, 1], "size": [17, 2, 4], "heading": 0, "acoustics": "couloir" },
-    { "name": "couloir en L (branche nord)", "center": [55, 7.5, 1], "size": [2, 17, 4], "heading": 0, "acoustics": "couloir" }
+    { "name": "couloir en L (branche nord)", "center": [55, 7.5, 1], "size": [2, 17, 4], "heading": 0, "acoustics": "couloir" },
+    { "name": "couloir en L (branche sud)", "center": [47, -7, 1], "size": [2, 12, 4], "heading": 0, "acoustics": "couloir" }
   ],
-  "_corridors": "Couloirs : points au sol [[x, y], …] (ligne brisée, 2 à 32 points), z (sol), width, height (3 par défaut), reflect (0 à 0,95, 0,65 par défaut). Ils ne bloquent rien (leurs murs vont dans walls) : ils guident la voix (elle y porte mieux) et elle en passe les angles.",
+  "_corridors": "Couloirs : points au sol [[x, y], …] (ligne brisée, 2 à 32 points), z (sol), width, height (3 par défaut), reflect (0 à 0,95, 0,65 par défaut). Ils ne bloquent rien (leurs murs vont dans walls) : ils guident la voix (elle y porte mieux) et elle en passe les angles. Leurs croisements (T, X, bout à bout) sont trouvés tout seuls : la voix s'y partage entre les branches.",
   "corridors": [
-    { "name": "couloir en L de test", "points": [[40, 0], [55, 0], [55, 15]], "z": -1, "width": 2, "height": 4 }
+    { "name": "couloir en L de test", "points": [[40, 0], [55, 0], [55, 15]], "z": -1, "width": 2, "height": 4 },
+    { "name": "branche sud (croisement en T)", "points": [[47, 0], [47, -12]], "z": -1, "width": 2, "height": 4 }
   ],
   "_doors": "Portes : une ouverture dans un mur ou un volume. center, heading comme les murs ; size = (largeur, épaisseur, hauteur), l'épaisseur couvrant tout le mur ; material de la porte fermée (bois par défaut) ; open de 0 (fermée) à 1 (ouverte, par défaut). La voix passe tout droit par une porte ouverte, ou en contourne le bord. /porte <nom> ouvrir|fermer|<%> en jeu.",
   "doors": [
@@ -18,7 +20,10 @@
   ],
   "walls": [
     { "name": "garage de test (volume fermé)", "center": [15, 0, 1], "size": [8, 8, 4], "heading": 0, "material": "beton" },
-    { "name": "couloir en L, mur sud", "center": [47.5, -1, 1], "size": [17, 0.2, 4], "heading": 0, "material": "beton" },
+    { "name": "couloir en L, mur sud (ouest)", "center": [42.5, -1, 1], "size": [7, 0.2, 4], "heading": 0, "material": "beton" },
+    { "name": "couloir en L, mur sud (est)", "center": [52, -1, 1], "size": [8, 0.2, 4], "heading": 0, "material": "beton" },
+    { "name": "branche sud, mur ouest", "center": [46, -7, 1], "size": [12, 0.2, 4], "heading": 90, "material": "beton" },
+    { "name": "branche sud, mur est", "center": [48, -7, 1], "size": [12, 0.2, 4], "heading": 90, "material": "beton" },
     { "name": "couloir en L, mur nord", "center": [46.5, 1, 1], "size": [15, 0.2, 4], "heading": 0, "material": "beton" },
     { "name": "couloir en L, mur est", "center": [56, 7.5, 1], "size": [17, 0.2, 4], "heading": 90, "material": "beton" },
     { "name": "couloir en L, mur ouest", "center": [54, 8.5, 1], "size": [15, 0.2, 4], "heading": 90, "material": "beton" },
