@@ -555,12 +555,16 @@ impl Natives for ClientNatives {
                     heading: Option<f32>,
                     floors: Vec<f32>,
                     reflect: Option<f32>,
+                    acoustics: Option<Value>,
                 }
-                let A { center, size, heading, floors, reflect } = args(a)?;
+                let A { center, size, heading, floors, reflect, acoustics } = args(a)?;
                 if floors.len() > leonx_voice::occlusion::MAX_WELL_FLOORS {
                     return Err("trop d'étages".into());
                 }
-                let w = leonx_voice::occlusion::Stairwell::new(center, size, heading.unwrap_or(0.0), floors, reflect.unwrap_or(0.6))?;
+                let mut w = leonx_voice::occlusion::Stairwell::new(center, size, heading.unwrap_or(0.0), floors, reflect.unwrap_or(0.6))?;
+                if let Some(v) = acoustics.filter(|v| !v.is_null()) {
+                    w = w.with_acoustics(parse_acoustics(&v)?);
+                }
                 let id = s.audio.lock().unwrap().engine.world.add_stairwell(resource, w)?;
                 Ok(json!(id))
             }

@@ -66,6 +66,13 @@
 //! volées et paliers masquent en partie le jour de l'escalier), et le puits
 //! la guide comme un couloir. Les escaliers et cages sont cherchés jusqu'à
 //! 24 m autour des joueurs.
+//!
+//! Une cage est aussi une **pièce** (de même numéro) : son puits résonne.
+//! Son acoustique (`cage_escalier`) se déduit de sa forme et de ses parois
+//! (formule de Sabine : RT60 = 0,161·V / (S·α)) ; une resource peut la
+//! remplacer. Dans le puits, c'est la plus petite pièce : elle l'emporte sur
+//! le bâtiment autour. Hors du puits, sa traîne s'entend depuis le palier de
+//! son étage, étouffée par ce qui l'en sépare.
 
 use crate::fx::{Biquad, OPEN};
 use crate::reverb::Acoustics;
@@ -490,6 +497,23 @@ impl Stairs {
     }
 }
 
+/// Acoustique d'un puits de `size` au sol et `height` de haut, aux parois
+/// renvoyant `reflectivity` du son. Formule de Sabine, avec une absorption
+/// moyenne α = 0,03 + 0,2·(1 - réflectivité) : le béton nu absorbe peu, mais
+/// volées, rampes et ouvertures sur les étages en prennent leur part.
+fn shaft_acoustics(size: [f32; 2], height: f32, reflectivity: f32) -> Acoustics {
+    let (w, l, h) = (size[0], size[1], height);
+    let (v, s) = (w * l * h, 2.0 * (w * l + w * h + l * h));
+    let alpha = 0.03 + 0.2 * (1.0 - reflectivity);
+    let mut a = Acoustics::preset("cage_escalier").expect("préréglage");
+    a.rt60 = (0.161 * v / (s * alpha)).clamp(0.3, 6.0);
+    // Premier écho : d'une paroi à l'autre ; plus haut, plus espacés.
+    a.predelay_ms = (w.min(l) / 343.0 * 1000.0).clamp(3.0, 40.0);
+    a.size = (0.6 + h / 25.0).clamp(0.5, 2.0);
+    a.reflectivity = reflectivity;
+    a
+}
+
 /// Une cage d'escalier sur plusieurs étages : un puits vertical posé au sol
 /// (centre, taille, cap) et les niveaux des sols qu'il dessert.
 #[derive(Debug, Clone, PartialEq)]
@@ -503,6 +527,8 @@ pub struct Stairwell {
     /// Le puits : du sol du bas à une hauteur de plafond au-dessus du sol du
     /// haut. Il perce les dalles qu'il traverse.
     shaft: Wall,
+    /// Le puits vu comme une pièce : il résonne.
+    room: Room,
 }
 
 impl Stairwell {
@@ -521,7 +547,19 @@ impl Stairwell {
         }
         let (z0, z1) = (floors[0] + 0.1, floors[floors.len() - 1] + STAIR_HEADROOM);
         let shaft = Wall::new([center[0], center[1], (z0 + z1) / 2.0], [size[0], size[1], z1 - z0], heading, Material::Glass)?;
-        Ok(Stairwell { center, size, heading, floors, reflectivity, shaft })
+        let room = Room { area: shaft, acoustics: shaft_acoustics(size, z1 - z0, reflectivity) };
+        Ok(Stairwell { center, size, heading, floors, reflectivity, shaft, room })
+    }
+
+    /// Remplace l'acoustique tirée de la forme du puits.
+    pub fn with_acoustics(mut self, acoustics: Acoustics) -> Self {
+        self.room.acoustics = acoustics;
+        self
+    }
+
+    /// Le puits vu comme une pièce.
+    pub fn room(&self) -> &Room {
+        &self.room
     }
 
     /// L'étage où l'on se tient, pour une oreille à l'altitude `z` (à
@@ -828,13 +866,27 @@ impl World {
         }
         self.rooms
             .iter()
-            .filter(|(_, (_, r))| r.area.contains(p))
-            .min_by(|a, b| a.1 .1.volume().total_cmp(&b.1 .1.volume()))
+            .map(|(id, (_, r))| (id, r))
+            .chain(self.wells.iter().map(|(id, (_, w))| (id, &w.room)))
+            .filter(|(_, r)| r.area.contains(p))
+            .min_by(|a, b| a.1.volume().total_cmp(&b.1.volume()))
             .map(|(id, _)| *id)
     }
 
+    /// Une pièce, ou le puits d'une cage d'escalier.
     pub fn room(&self, id: u32) -> Option<&Room> {
-        self.rooms.get(&id).map(|(_, r)| r)
+        self.rooms.get(&id).map(|(_, r)| r).or_else(|| self.wells.get(&id).map(|(_, w)| &w.room))
+    }
+
+    /// D'où une pièce se fait entendre pour une oreille en `ear` : son
+    /// centre ; pour le puits d'une cage, le puits à la hauteur de l'oreille
+    /// (son palier).
+    pub fn room_point(&self, id: u32, ear: [f32; 3]) -> Option<[f32; 3]> {
+        if let Some((_, w)) = self.wells.get(&id) {
+            let (lo, hi) = (w.floors[0] + STAND_HEIGHT, w.floors[w.floors.len() - 1] + STAND_HEIGHT);
+            return Some([w.center[0], w.center[1], if ear[2].is_finite() { ear[2].clamp(lo, hi) } else { lo }]);
+        }
+        self.room(id).map(|r| r.area.center)
     }
 
     pub fn rooms(&self) -> impl Iterator<Item = (u32, &str, &Room)> {
@@ -2525,6 +2577,38 @@ mod tests {
         assert!(w.is_empty() && w.grid.is_empty());
         w.add_stairwell("r", ok(vec![0.0, 4.0]).unwrap()).unwrap();
         assert_eq!(w.remove_owner("r"), 1);
+    }
+
+    /// Le puits est une pièce : il résonne, et l'emporte sur le bâtiment.
+    #[test]
+    fn stairwell_is_a_room() {
+        let (mut w, id) = tower(true);
+        let id = id.unwrap();
+        assert_eq!(w.room_at([0.0, 0.0, 6.0]), Some(id));
+        assert_eq!(w.room_at([6.0, 0.0, 6.0]), None);
+        let r = w.room(id).unwrap();
+        assert_eq!(r.acoustics.name, "cage_escalier");
+        // 4 × 6 × 14,4 m, réflectivité 0,6 : α = 0,11, RT60 ≈ 1,5 s.
+        assert!((r.acoustics.rt60 - 1.5).abs() < 0.05, "{:?}", r.acoustics);
+        assert!((r.acoustics.predelay_ms - 11.7).abs() < 0.1 && r.acoustics.reflectivity == 0.6);
+        // Plus nu, plus long ; plus absorbant, plus court.
+        let rt = |refl: f32| Stairwell::new([0.0, 0.0], [4.0, 6.0], 0.0, vec![0.0, 4.0, 8.0], refl).unwrap().room().acoustics.rt60;
+        assert!(rt(0.9) > 3.0 && rt(0.0) < 1.0, "{} {}", rt(0.9), rt(0.0));
+        // Le bâtiment autour : plus grand, la cage l'emporte dans le puits.
+        let building = w.add_room("r", Room::new([10.0, 0.0, 7.0], [30.0, 20.0, 14.0], 0.0, Acoustics::preset("piece").unwrap()).unwrap()).unwrap();
+        assert_eq!(w.room_at([0.0, 0.0, 6.0]), Some(id));
+        assert_eq!(w.room_at([6.0, 0.0, 6.0]), Some(building));
+        assert_eq!(w.room_count(), 1, "les cages ne comptent pas parmi les pièces déclarées");
+        // Son palier, à la hauteur de l'oreille (dans les limites du puits).
+        assert_eq!(w.room_point(id, [12.0, 3.0, 9.0]), Some([0.0, 0.0, 9.0]));
+        assert_eq!(w.room_point(id, [12.0, 3.0, 40.0]), Some([0.0, 0.0, 13.0]));
+        assert_eq!(w.room_point(building, [0.0; 3]), Some([10.0, 0.0, 7.0]));
+        // Acoustique imposée.
+        let s = Stairwell::new([0.0, 0.0], [4.0, 6.0], 0.0, vec![0.0, 4.0], 0.6).unwrap().with_acoustics(Acoustics::preset("eglise").unwrap());
+        assert_eq!(s.room().acoustics.name, "eglise");
+        assert!(w.remove("r", id));
+        assert_eq!(w.room_at([0.0, 0.0, 6.0]), Some(building));
+        assert!(w.room(id).is_none());
     }
 
     /// Le puits perce toutes les dalles : on s'entend d'un bout à l'autre

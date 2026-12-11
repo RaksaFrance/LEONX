@@ -826,6 +826,30 @@ on("voiceTalking", |e: voice::VoiceTalking| { /* e.player, e.talking, e.target *
     native `AddVoiceStairwell`, SDK `voice::add_stairwell`, section
     `stairwells` de `murs.json`. `!voix` affiche « cage d'escalier #33 (de
     l'étage 3 à l'étage 0) ».
+  - **Réverbération des cages d'escalier.** Une cage est aussi une pièce
+    (de même numéro), sans rien déclarer : son puits résonne.
+    - Son acoustique `cage_escalier` se déduit de sa forme (formule de
+      Sabine, RT60 = 0,161·V / (S·α)) : α = 0,03 + 0,2·(1 − réflectivité),
+      car le béton nu absorbe peu mais volées, rampes et ouvertures prennent
+      leur part. Le pré-retard suit la largeur du puits, l'espacement des
+      échos sa hauteur. Une cage de 4 × 6 m sur quatre niveaux, de
+      réflectivité 0,6, donne 1,5 s ; 0,9 en donne plus de 3 s.
+    - Une resource peut imposer une autre acoustique (`acoustics`, comme
+      pour une pièce).
+    - Dans le puits, c'est la plus petite pièce : elle l'emporte sur une
+      pièce déclarée pour tout le bâtiment.
+    - Depuis un étage, la traîne s'entend depuis le palier, à la hauteur de
+      l'oreille, étouffée par ce qui l'en sépare (paroi, porte).
+
+    Essai (Bob parle au rez-de-chaussée, dans le puits de la tour de test) :
+
+    | Alice | Réverbération coupée → active |
+    |---|---|
+    | dans le puits, au 2e | −28,1 → −26,0 dBFS, « dans : cage_escalier (RT60 1,5 s) » |
+    | au 2e, à 6 m du puits | −39,0 → −38,2 dBFS à gauche ; l'oreille droite passe du silence à −42,6 dBFS, voix audible 2,0 s au lieu de 1,5 s |
+
+    Un test du moteur vérifie aussi que la traîne passe 15 dB plus bas
+    derrière une paroi de béton du puits.
   - **Hors réseau.** Rien ne passe par le réseau, et la radio et le téléphone
     ne sont jamais étouffés.
 - **Réverbération des pièces** (proximité) : une voix dans un garage, une
@@ -844,6 +868,7 @@ on("voiceTalking", |e: voice::VoiceTalking| { /* e.player, e.talking, e.target *
   | `entrepot` | 2,8 s | −9 dB | 30 ms | 0,7 |
   | `tunnel` | 2,2 s | −8 dB | 20 ms | 0,8 |
   | `eglise` | 3,5 s | −8 dB | 40 ms | 0,75 |
+  | `cage_escalier` | 2 s (une cage : tiré de sa forme) | −8 dB | 10 ms | 0,8 |
   | sur mesure | 0,1 à 8 s | −40 à 0 dB | 0 à 100 ms | 0 à 0,95 (`reflect`) |
 
   - **Quelles pièces sonnent.** La voix fait sonner la pièce de l'orateur.
@@ -1107,6 +1132,7 @@ Le futur client dans le jeu réutilisera le même moteur avec les natives de GTA
 - [x] Croisements de couloirs (T, X, bout à bout : trouvés tout seuls, la voix s'y partage)
 - [x] Escaliers entre étages (la cage perce les dalles, la voix passe par la volée)
 - [x] Cages d'escalier sur plusieurs étages (puits qui perce toutes les dalles, perte par étage passé)
+- [x] Réverbération des cages d'escalier (acoustique tirée de la forme du puits, traîne entendue depuis les paliers)
 - [x] Réverbération des pièces (acoustiques décrites par les resources)
 - [x] Premières réflexions (sources images, échos des six faces de la pièce)
 - [x] Réflexions du second ordre (coins, arêtes, allers-retours : jusqu'à 24 échos)

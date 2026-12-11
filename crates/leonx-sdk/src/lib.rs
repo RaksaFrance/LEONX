@@ -1807,6 +1807,10 @@ pub mod voice {
         /// Part du son renvoyée par le puits (0 à 0,95, 0,6 par défaut).
         #[serde(skip_serializing_if = "Option::is_none")]
         pub reflect: Option<f32>,
+        /// Acoustique du puits, comme pour une pièce (nom de préréglage ou
+        /// réglages). Par défaut : `cage_escalier`, tirée de sa forme.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub acoustics: Option<Value>,
     }
 
     /// Client : ajoute une cage d'escalier (retirée avec la resource).

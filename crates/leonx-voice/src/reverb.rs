@@ -44,6 +44,7 @@ pub const PRESETS: &[(&str, f32, f32, f32, f32, f32)] = &[
     ("entrepot", 2.8, -9.0, 3_500.0, 30.0, 1.8),
     ("tunnel", 2.2, -8.0, 3_000.0, 20.0, 1.5),
     ("eglise", 3.5, -8.0, 5_000.0, 40.0, 2.0),
+    ("cage_escalier", 2.0, -8.0, 4_500.0, 10.0, 1.4),
 ];
 
 /// Réflectivité des parois de chaque préréglage.
@@ -55,6 +56,7 @@ const REFLECTIVITY: &[(&str, f32)] = &[
     ("entrepot", 0.7),
     ("tunnel", 0.8),
     ("eglise", 0.75),
+    ("cage_escalier", 0.8),
 ];
 
 impl Acoustics {
@@ -68,8 +70,8 @@ impl Acoustics {
     }
 
     /// `piece`, `salle_de_bain`, `couloir`, `garage`, `entrepot`, `tunnel`,
-    /// `eglise` (ou en anglais : room, bathroom, hallway, garage, warehouse,
-    /// tunnel, church).
+    /// `eglise`, `cage_escalier` (ou en anglais : room, bathroom, hallway,
+    /// garage, warehouse, tunnel, church, stairwell).
     pub fn preset(name: &str) -> Option<Self> {
         let key = match name {
             "pièce" | "room" => "piece",
@@ -78,6 +80,7 @@ impl Acoustics {
             "parking" => "garage",
             "entrepôt" | "warehouse" | "hangar" => "entrepot",
             "église" | "church" | "hall" => "eglise",
+            "stairwell" | "escalier" => "cage_escalier",
             n => n,
         };
         PRESETS.iter().find(|p| p.0 == key).map(|&(n, rt60, wet_db, damping, predelay_ms, size)| Acoustics {

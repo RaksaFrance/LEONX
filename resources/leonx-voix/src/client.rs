@@ -76,7 +76,14 @@ fn load_walls() -> Option<usize> {
             continue;
         };
         let f = |k: &str| s.get(k).and_then(Value::as_f64).map(|v| v as f32);
-        match voice::add_stairwell(&voice::VoiceStairwell { center, size, heading: f("heading"), floors, reflect: f("reflect") }) {
+        match voice::add_stairwell(&voice::VoiceStairwell {
+            center,
+            size,
+            heading: f("heading"),
+            floors,
+            reflect: f("reflect"),
+            acoustics: s.get("acoustics").cloned(),
+        }) {
             Ok(_) => n += 1,
             Err(e) => warn(&format!("murs.json : {e}")),
         }

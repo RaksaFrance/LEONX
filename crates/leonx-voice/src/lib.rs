@@ -414,7 +414,9 @@ impl Engine {
             r.reverb.process(&r.input, &mut wet);
             r.idle = if r.sent { 0 } else { r.idle + 1 };
             let muffle = match (world.room(*rid), &listener) {
-                (Some(room), Some(l)) if Some(*rid) != lroom && fx.occlusion => world.hear(l.pos, room.area.center).muffle,
+                (Some(room), Some(l)) if Some(*rid) != lroom && fx.occlusion => {
+                    world.hear(l.pos, world.room_point(*rid, l.pos).unwrap_or(room.area.center)).muffle
+                }
                 _ => Muffle::CLEAR,
             };
             for (ch, occl) in r.occluders.iter_mut().enumerate() {
@@ -999,6 +1001,50 @@ mod tests {
         assert!(through_tail > 1e-6, "derrière le mur : traîne entendue quand même");
         assert_eq!(active, 1);
         assert!((db(in_voice, out_voice)).abs() < 6.0);
+    }
+
+    /// Une cage d'escalier résonne toute seule (sans pièce déclarée) :
+    /// traîne dans le puits ; depuis un étage, par le palier : la même si le
+    /// puits est ouvert, bien plus faible derrière sa paroi de béton.
+    #[test]
+    fn stairwell_reverberates() {
+        let mut voice = Speech::new(8);
+        let mut packets: Vec<(u32, Vec<u8>)> = {
+            let mut a = Engine::new();
+            a.forced = true;
+            a.capture_clean(&voice.take(FRAME * 50))
+        };
+        packets.truncate(50);
+        let tail = |listener: [f32; 3], speaker: [f32; 3], closed: bool| {
+            let mut b = Engine::new();
+            b.listener = Some(Listener { pos: listener, heading: 0.0 });
+            b.set_position(5, speaker);
+            for f in [4.0, 8.0] {
+                b.world.add("r", Wall::new([10.0, 0.0, f - 0.15], [30.0, 20.0, 0.3], 0.0, Material::Concrete).unwrap()).unwrap();
+            }
+            b.world.add_stairwell("r", occlusion::Stairwell::new([0.0, 0.0], [4.0, 6.0], 0.0, vec![0.0, 4.0, 8.0], 0.8).unwrap()).unwrap();
+            if closed {
+                // Paroi du puits côté x > 0, sur les trois niveaux.
+                b.world.add("r", Wall::segment([2.1, -3.0], [2.1, 3.0], 0.0, 12.0, 0.2, Material::Concrete).unwrap()).unwrap();
+            }
+            let mut frames = Vec::new();
+            for i in 0..110 {
+                if let Some((seq, p)) = packets.get(i) {
+                    b.receive(5, *seq, VoiceTarget::Proximity, 255, p.clone());
+                }
+                frames.push(b.render());
+            }
+            (vad::rms(&frames[10..50].concat()), vad::rms(&frames[75..105].concat()), b.listener_room())
+        };
+        let db = |x: f32, r: f32| 20.0 * (x.max(1e-7) / r).log10();
+        let (in_voice, in_tail, room) = tail([0.5, 1.0, 5.0], [-0.5, -1.0, 1.0], false);
+        assert!(room.is_some(), "dans le puits");
+        assert!(db(in_tail, in_voice) > -40.0, "puits : traîne à {:.1} dB de la voix", db(in_tail, in_voice));
+        let (_, floor_tail, room) = tail([5.0, 0.0, 5.0], [-0.5, -1.0, 1.0], false);
+        assert!(room.is_none());
+        assert!(db(floor_tail, in_tail).abs() < 3.0, "depuis l'étage, puits ouvert : {:.1} dB", db(floor_tail, in_tail));
+        let (_, closed_tail, _) = tail([5.0, 0.0, 5.0], [-0.5, -1.0, 1.0], true);
+        assert!(closed_tail > 1e-6 && db(closed_tail, floor_tail) < -15.0, "cage fermée : {:.1} dB", db(closed_tail, floor_tail));
     }
 
     /// Premières réflexions : dans la même salle de bain, six échos à un
