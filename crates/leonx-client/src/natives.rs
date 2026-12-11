@@ -578,6 +578,7 @@ impl Natives for ClientNatives {
                         "walls": p.walls,
                         "via": p.via.map(|v| json!({
                             "door": v.door,
+                            "doors": v.doors().collect::<Vec<u32>>(),
                             "point": { "x": v.point[0], "y": v.point[1], "z": v.point[2] },
                             "angle": v.angle,
                             "extra": v.extra,

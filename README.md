@@ -664,14 +664,40 @@ on("voiceTalking", |e: voice::VoiceTalking| { /* e.player, e.talking, e.target *
       de −22 ;
     - même endroit, porte fermée : −12 dB ;
     - même endroit, effet coupé : environ 2,5 dB plus fort que par la porte.
-  - **Coût.** Au plus 8 portes essayées par voix, les détours les plus courts
-    d'abord, prises dans la même grille que les murs, et calculées seulement
-    quand quelqu'un bouge. Au plus 4000 portes. 10 000 recherches parmi 5000
-    murs et 4000 portes prennent moins de 1,5 s en debug.
+  - **Par plusieurs portes.** La voix peut aussi passer par une chaîne de
+    portes, trois au plus : sortir d'une pièce, longer le couloir, entrer
+    dans une autre. Chaque porte ajoute son virage et ce qu'elle laisse
+    passer, et chaque coupure des aigus s'ajoute à la précédente. La voix
+    semble venir de la dernière porte, celle de l'auditeur.
+    - **Recherche.**
+      - Les portes seules (8 au plus) sont calculées exactement.
+      - Pour les chaînes, les 12 portes les plus proches du trajet sont
+        reliées par leur centre. Une chaîne est abandonnée dès qu'elle perd
+        6 dB de plus que le meilleur chemin trouvé.
+      - Les 4 meilleures chaînes sont recalculées exactement : chaque point
+        de passage est ramené là où la voix tourne vraiment, au bord de
+        l'ouverture.
+    - **Mesuré** (couloir posé avec `!mur` et `!porte`, Bob dans la pièce
+      au sud, Alice dans celle au nord, à 10,6 m) :
+
+      | Portes | Voix de Bob |
+      |---|---|
+      | aucune (deux murs de béton) | −40 dB (rien d'audible) |
+      | celle de Bob seulement | −28 dB (un mur de béton reste) |
+      | les deux | −16 dB, aigus coupés à 2050 Hz (deux virages, 129° en tout) |
+      | les deux, celle de Bob fermée | −25 dB |
+
+      Sans les murs, Bob s'entend à gauche, sa vraie direction. Par les
+      portes, il s'entend devant Alice : la porte de sa pièce est juste là.
+  - **Coût.** La recherche se fait dans la même grille que les murs, et
+    seulement quand quelqu'un bouge de 10 cm. Au plus 4000 portes.
+    - 10 000 recherches parmi 5000 murs et 4000 portes : moins de 1,5 s en
+      debug.
+    - Un étage de 20 bureaux et 20 portes : 0,15 ms par recherche en release.
   - **Outils.**
     - Client de test : `!porte <x1> <y1> <x2> <y2> [ouverture %] [matière]`
       dans un mur posé par `!mur`, et `!porte <id> <%>` pour l'ouvrir.
-    - `!voix` affiche par quelle porte passe chaque voix.
+    - `!voix` affiche par quelles portes passe chaque voix.
     - `leonx-voix` : section `doors` de `murs.json`, et
       `/porte garage ouvrir|fermer|<%>` en jeu.
   - **Hors réseau.** Rien ne passe par le réseau, et la radio et le téléphone
@@ -950,6 +976,7 @@ Le futur client dans le jeu réutilisera le même moteur avec les natives de GTA
 - [x] Suppression d'écho et de bruit, gain automatique du micro
 - [x] Occlusion de la voix par les murs (géométrie décrite par les resources, habitacles de véhicules)
 - [x] Portes et diffraction (la voix contourne le bord d'une porte et semble en venir)
+- [x] Chemins par plusieurs portes (pièce, couloir, autre pièce : jusqu'à 3 portes)
 - [x] Réverbération des pièces (acoustiques décrites par les resources)
 - [x] Premières réflexions (sources images, échos des six faces de la pièce)
 - [x] Réflexions du second ordre (coins, arêtes, allers-retours : jusqu'à 24 échos)

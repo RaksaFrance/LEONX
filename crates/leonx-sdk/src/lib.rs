@@ -1709,9 +1709,13 @@ pub mod voice {
     }
 
     /// Le détour d'une voix par une porte.
-    #[derive(Deserialize, Debug, Clone, Copy)]
+    #[derive(Deserialize, Debug, Clone)]
     pub struct VoiceVia {
+        /// La porte par où la voix arrive.
         pub door: u32,
+        /// Toutes les portes passées, de l'auditeur vers l'orateur (3 au plus).
+        #[serde(default)]
+        pub doors: Vec<u32>,
         /// D'où la voix semble venir (le bord de la porte).
         pub point: Vec3,
         /// Virage, en degrés.
@@ -1721,7 +1725,7 @@ pub mod voice {
     }
 
     /// Effet subi par la voix d'un joueur.
-    #[derive(Deserialize, Debug, Clone, Copy, Default)]
+    #[derive(Deserialize, Debug, Clone, Default)]
     pub struct Occlusion {
         /// Baisse de volume, en dB (0 : aucune).
         pub db: f32,

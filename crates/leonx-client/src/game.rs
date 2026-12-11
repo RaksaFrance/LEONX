@@ -1461,9 +1461,15 @@ impl Game {
                     let occl = match io.engine.occlusion(*id) {
                         Some(p) if !p.muffle.is_clear() => {
                             let via = p.via.map_or(String::new(), |v| {
+                                let chain: Vec<String> = v.doors().map(|d| format!("#{d}")).collect();
                                 format!(
-                                    ", par la porte #{} ({:.1}, {:.1}) : virage de {:.0}°, {:.1} m de plus",
-                                    v.door, v.point[0], v.point[1], v.angle, v.extra
+                                    ", par {} {} (arrive par ({:.1}, {:.1})) : virages de {:.0}° en tout, {:.1} m de plus",
+                                    if chain.len() > 1 { "les portes" } else { "la porte" },
+                                    chain.join(" ← "),
+                                    v.point[0],
+                                    v.point[1],
+                                    v.angle,
+                                    v.extra
                                 )
                             });
                             format!(", étouffé : {:.0} dB, aigus coupés à {:.0} Hz, {} paroi(s){via}", p.muffle.db, p.muffle.cutoff, p.walls)

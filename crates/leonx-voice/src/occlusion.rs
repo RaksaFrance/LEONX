@@ -47,8 +47,17 @@ pub const MAX_DOORS: usize = 4_000;
 pub const BEND_DB: f32 = 10.0;
 /// Diffraction : coupure des aigus après un virage de 90° (Hz).
 pub const BEND_CUTOFF: f32 = 1_500.0;
-/// Portes essayées au plus pour un chemin (les plus courtes d'abord).
+/// Portes seules essayées au plus pour un chemin (les plus proches d'abord).
 const MAX_DOOR_PATHS: usize = 8;
+/// Portes au plus dans un détour (pièce, couloir, autre pièce : 2).
+pub const MAX_CHAIN: usize = 3;
+/// Portes proches retenues pour chercher les détours par plusieurs portes.
+pub const MAX_DOOR_NODES: usize = 12;
+/// Détours par plusieurs portes recalculés exactement.
+const MAX_EXACT_CHAINS: usize = 4;
+/// Les centres des portes tournent plus que les vrais points de passage :
+/// une chaîne n'est abandonnée que si elle perd déjà autant de plus.
+const SEARCH_SLACK_DB: f32 = 6.0;
 /// Marge autour d'une porte pour dire qu'une ligne y passe (m).
 const DOOR_SLACK: f32 = 0.02;
 /// Demi-taille maximale d'une boîte, en mètres.
@@ -338,14 +347,24 @@ impl Door {
 /// Le chemin d'une voix qui contourne un mur par une porte.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Via {
-    /// La porte.
+    /// La porte par où la voix arrive (la plus proche de l'auditeur).
     pub door: u32,
-    /// Le point du bord où la voix tourne : c'est de là qu'elle semble venir.
+    /// Le point de cette porte où la voix tourne : c'est de là qu'elle
+    /// semble venir.
     pub point: [f32; 3],
-    /// Virage, en degrés (0 : tout droit).
+    /// Virages additionnés, en degrés (0 : tout droit).
     pub angle: f32,
     /// Chemin en plus par rapport à la ligne droite, en mètres.
     pub extra: f32,
+    /// Les portes passées, de l'auditeur vers l'orateur (0 : rien).
+    pub chain: [u32; MAX_CHAIN],
+}
+
+impl Via {
+    /// Les portes passées, de l'auditeur vers l'orateur.
+    pub fn doors(&self) -> impl Iterator<Item = u32> + '_ {
+        self.chain.iter().copied().filter(|d| *d != 0)
+    }
 }
 
 /// Ce que l'auditeur entend d'un orateur : effet, parois passées, et, si la
@@ -640,14 +659,24 @@ impl World {
     }
 
     /// Ce que l'auditeur `a` entend de l'orateur `b` : la ligne droite à
-    /// travers les murs, ou, si c'est plus fort, le détour par le bord d'une
-    /// porte (diffraction).
+    /// travers les murs, ou, si c'est plus fort, un détour par une ou
+    /// plusieurs portes (diffraction).
     ///
-    /// Le détour passe par le point de l'ouverture le plus proche de la
-    /// ligne droite. Il perd `BEND_DB` dB et coupe les aigus vers
-    /// `BEND_CUTOFF` Hz pour un virage de 90° (proportionnellement à
-    /// l'angle), plus la distance en plus ; il passe ce que la porte laisse
-    /// passer (entrouverte), et les murs éventuels de part et d'autre.
+    /// Un détour passe par une chaîne de portes ([`MAX_CHAIN`] au plus) :
+    /// d'une pièce au couloir, puis du couloir à une autre pièce. À chaque
+    /// porte, la voix tourne : `BEND_DB` dB et des aigus coupés vers
+    /// `BEND_CUTOFF` Hz pour 90°, proportionnellement à l'angle. S'y ajoutent
+    /// la distance en plus, ce que chaque porte laisse passer (entrouverte,
+    /// fermée) et les murs éventuels entre deux portes.
+    ///
+    /// La recherche :
+    /// 1. une seule porte : chacune des plus proches est calculée exactement ;
+    /// 2. plusieurs : les portes proches ([`MAX_DOOR_NODES`] au plus) sont
+    ///    reliées par leur centre, et les chaînes essayées en abandonnant
+    ///    celles qui perdent déjà nettement plus que le meilleur chemin ;
+    /// 3. les plus prometteuses sont recalculées exactement : chaque point de
+    ///    passage est ramené là où la voix tourne vraiment (le point de
+    ///    l'ouverture le plus proche de la ligne entre ses voisins).
     pub fn hear(&self, a: [f32; 3], b: [f32; 3]) -> Path {
         let (m, n) = self.between(a, b);
         let mut best = Path { muffle: m, walls: n, via: None };
@@ -658,68 +687,252 @@ impl World {
         if d > MAX_SEGMENT || d < 0.01 {
             return best;
         }
-        // Portes candidates : de part et d'autre (l'auditeur d'un côté de son
-        // plan, l'orateur de l'autre), les chemins les plus courts d'abord.
-        let reach = (d * 0.5).clamp(2.0, CELL);
+        // Portes proches, les plus près du trajet d'abord.
+        let reach = (d * 0.75).clamp(4.0, 1.5 * CELL);
         let zone = [a[0].min(b[0]) - reach, a[1].min(b[1]) - reach, a[0].max(b[0]) + reach, a[1].max(b[1]) + reach];
-        let mut cands: Vec<(f32, u32, [f32; 3], f32, f32)> = Vec::new();
-        for id in self.near(zone) {
-            let Some(door) = self.door(id) else { continue };
-            let w = &door.opening;
-            let (pa, pb) = (w.to_local(a), w.to_local(b));
-            if pa[1] * pb[1] >= 0.0 {
+        let mut nodes: Vec<(f32, u32, [f32; 3])> = self
+            .near(zone)
+            .into_iter()
+            .filter_map(|id| {
+                let w = &self.door(id)?.opening;
+                // Centre de l'ouverture, à la hauteur des deux joueurs.
+                let z = inset((w.to_local(a)[2] + w.to_local(b)[2]) / 2.0, w.half[2]);
+                let c = w.from_local([0.0, 0.0, z]);
+                let len = dist(a, c) + dist(c, b);
+                (len <= MAX_SEGMENT).then_some((len, id, c))
+            })
+            .collect();
+        nodes.sort_by(|x, y| x.0.total_cmp(&y.0));
+        nodes.truncate(MAX_DOOR_NODES);
+        let nodes: Vec<(u32, [f32; 3])> = nodes.into_iter().map(|(_, id, c)| (id, c)).collect();
+        let consider = |p: Option<Path>, best: &mut Path| {
+            if let Some(p) = p.filter(|p| p.muffle.db > best.muffle.db) {
+                *best = p;
+            }
+        };
+        // 1. Une porte.
+        let mut singles = 0;
+        for (id, _) in &nodes {
+            let w = &self.door(*id).expect("présente").opening;
+            if w.to_local(a)[1] * w.to_local(b)[1] >= 0.0 {
                 continue;
             }
-            // Là où la ligne droite coupe le plan de la porte, ramené dans
-            // l'ouverture (un peu en retrait du bord).
-            let t = pa[1] / (pa[1] - pb[1]);
-            let inset = |v: f32, h: f32| {
-                let m = (h * 0.5).min(0.1);
-                v.clamp(-(h - m), h - m)
-            };
-            let x = inset(pa[0] + (pb[0] - pa[0]) * t, w.half[0]);
-            let z = inset(pa[2] + (pb[2] - pa[2]) * t, w.half[2]);
-            let p = w.from_local([x, 0.0, z]);
-            let len = dist(a, p) + dist(p, b);
-            if len <= MAX_SEGMENT {
-                cands.push((len, id, p, x, z));
+            consider(self.chain_path(a, b, &[*id]), &mut best);
+            singles += 1;
+            if singles == MAX_DOOR_PATHS {
+                break;
             }
         }
-        cands.sort_by(|x, y| x.0.total_cmp(&y.0));
-        cands.truncate(MAX_DOOR_PATHS);
-        for (len, id, p, x, z) in cands {
-            let door = self.door(id).expect("présente");
-            let w = &door.opening;
-            // Les deux morceaux s'arrêtent juste devant et derrière la porte :
-            // le mur qui la porte n'est compté qu'une fois, par la porte.
-            let side = |y: f32| w.from_local([x, y.signum() * (w.half[1] + 0.05), z]);
-            let (ea, eb) = (side(w.to_local(a)[1]), side(w.to_local(b)[1]));
-            let (m1, n1) = self.between(a, ea);
-            let (m2, n2) = self.between(eb, b);
-            let (da, db) = (dist(a, p), dist(p, b));
-            let angle = if da < 0.05 || db < 0.05 {
-                0.0
-            } else {
-                let dot: f32 = (0..3).map(|i| (p[i] - a[i]) / da * (b[i] - p[i]) / db).sum();
-                dot.clamp(-1.0, 1.0).acos().to_degrees()
-            };
-            let k = angle / 90.0;
-            let mut pm = Muffle {
-                db: (-BEND_DB * k + 20.0 * (d / len).log10()).max(MIN_DB),
-                cutoff: (OPEN * (BEND_CUTOFF / OPEN).powf(k.min(2.0))).max(MIN_CUTOFF),
-            };
-            if pm.is_clear() {
-                pm = Muffle::CLEAR;
+        // 2. Plusieurs portes : estimation par les centres, puis 3. calcul exact.
+        if nodes.len() >= 2 && MAX_CHAIN >= 2 {
+            let mut s = Search { world: self, a, b, nodes: &nodes, legs: HashMap::new(), found: Vec::new(), floor: best.muffle.db - SEARCH_SLACK_DB };
+            for i in 0..nodes.len() {
+                let mut m = s.leg(Search::A, i);
+                join(&mut m, self.door(nodes[i].0).expect("présente").muffle());
+                if m.db > s.floor {
+                    s.extend(&mut vec![i], m);
+                }
             }
-            pm.add(door.muffle());
-            pm.add(m1);
-            pm.add(m2);
-            if pm.db > best.muffle.db {
-                best = Path { muffle: pm, walls: n1 + n2, via: Some(Via { door: id, point: p, angle, extra: len - d }) };
+            let mut found = s.found;
+            found.sort_by(|x, y| y.0.total_cmp(&x.0));
+            for (_, chain) in found.into_iter().take(MAX_EXACT_CHAINS) {
+                let ids: Vec<u32> = chain.iter().map(|i| nodes[*i].0).collect();
+                consider(self.chain_path(a, b, &ids), &mut best);
             }
         }
         best
     }
+
+    /// Le chemin exact de `a` à `b` par ces portes, dans l'ordre (la
+    /// première du côté de `a`). None : la chaîne ne tient pas (deux voisins
+    /// du même côté d'une porte).
+    fn chain_path(&self, a: [f32; 3], b: [f32; 3], ids: &[u32]) -> Option<Path> {
+        let walls: Vec<&Wall> = ids.iter().map(|id| self.door(*id).map(|d| &d.opening)).collect::<Option<_>>()?;
+        let k = walls.len();
+        // Points de passage : du centre vers là où la voix tourne vraiment.
+        let mut local: Vec<[f32; 2]> = walls.iter().map(|w| [0.0, inset((w.to_local(a)[2] + w.to_local(b)[2]) / 2.0, w.half[2])]).collect();
+        let point = |local: &[[f32; 2]], i: usize| walls[i].from_local([local[i][0], 0.0, local[i][1]]);
+        for _ in 0..if k == 1 { 1 } else { 4 } {
+            for i in 0..k {
+                let prev = if i == 0 { a } else { point(&local, i - 1) };
+                let next = if i + 1 == k { b } else { point(&local, i + 1) };
+                let w = walls[i];
+                let (p, q) = (w.to_local(prev), w.to_local(next));
+                if p[1] * q[1] >= 0.0 {
+                    return None;
+                }
+                let t = p[1] / (p[1] - q[1]);
+                local[i] = [inset(p[0] + (q[0] - p[0]) * t, w.half[0]), inset(p[2] + (q[2] - p[2]) * t, w.half[2])];
+            }
+        }
+        let pts: Vec<[f32; 3]> = (0..k).map(|i| point(&local, i)).collect();
+        let at = |i: usize| if i == 0 { a } else if i == k + 1 { b } else { pts[i - 1] };
+        let len: f32 = (0..=k).map(|i| dist(at(i), at(i + 1))).sum();
+        if len > MAX_SEGMENT {
+            return None;
+        }
+        // Juste devant ou derrière une porte, du côté d'un point : le mur qui
+        // la porte n'est compté qu'une fois, par la porte.
+        let side = |i: usize, toward: [f32; 3]| {
+            let w = walls[i];
+            w.from_local([local[i][0], w.to_local(toward)[1].signum() * (w.half[1] + 0.05), local[i][1]])
+        };
+        let mut m = Muffle::CLEAR;
+        let (mut n, mut angle) = (0, 0.0);
+        for i in 0..=k {
+            let from = if i == 0 { a } else { side(i - 1, at(i + 1)) };
+            let to = if i == k { b } else { side(i, at(i)) };
+            let (lm, ln) = self.between(from, to);
+            join(&mut m, lm);
+            n += ln;
+        }
+        for i in 1..=k {
+            let deg = bend_angle(at(i - 1), at(i), at(i + 1));
+            angle += deg;
+            join(&mut m, bend(deg));
+            join(&mut m, self.door(ids[i - 1]).expect("présente").muffle());
+        }
+        join(&mut m, Muffle { db: 20.0 * (dist(a, b) / len).log10(), cutoff: OPEN });
+        let mut chain = [0u32; MAX_CHAIN];
+        chain[..k].copy_from_slice(ids);
+        Some(Path { muffle: m, walls: n, via: Some(Via { door: ids[0], point: pts[0], angle, extra: len - dist(a, b), chain }) })
+    }
+}
+
+/// Un point dans l'ouverture d'une porte, un peu en retrait du bord.
+fn inset(v: f32, h: f32) -> f32 {
+    let m = (h * 0.5).min(0.1);
+    v.clamp(-(h - m), h - m)
+}
+
+/// Virage en `p`, de `a` vers `b`, en degrés.
+fn bend_angle(a: [f32; 3], p: [f32; 3], b: [f32; 3]) -> f32 {
+    let (da, db) = (dist(a, p), dist(p, b));
+    if da < 0.05 || db < 0.05 {
+        return 0.0;
+    }
+    let dot: f32 = (0..3).map(|i| (p[i] - a[i]) / da * (b[i] - p[i]) / db).sum();
+    dot.clamp(-1.0, 1.0).acos().to_degrees()
+}
+
+/// Ce que coûte un virage autour d'un bord.
+fn bend(deg: f32) -> Muffle {
+    let k = deg / 90.0;
+    Muffle { db: -BEND_DB * k, cutoff: OPEN * (BEND_CUTOFF / OPEN).powf(k.min(2.0)) }
+}
+
+/// Ajoute un effet à un chemin : les dB s'additionnent ; chaque coupure
+/// des aigus de plus coupe encore un peu (comme [`Muffle::add`]), mais une
+/// simple baisse de volume (distance) ne touche pas aux aigus.
+fn join(m: &mut Muffle, x: Muffle) {
+    if x.db >= -0.01 && x.cutoff >= OPEN {
+        return;
+    }
+    if x.cutoff < OPEN {
+        m.cutoff = if m.cutoff >= OPEN { x.cutoff } else { m.cutoff.min(x.cutoff) * 0.7 };
+    }
+    m.db = (m.db + x.db).max(MIN_DB);
+    m.cutoff = m.cutoff.max(MIN_CUTOFF);
+}
+
+/// Recherche des chaînes de plusieurs portes, sur les centres.
+struct Search<'w> {
+    world: &'w World,
+    a: [f32; 3],
+    b: [f32; 3],
+    nodes: &'w [(u32, [f32; 3])],
+    /// Morceaux déjà calculés, entre deux points (portes, ou `a`, `b`).
+    legs: HashMap<(usize, usize), Muffle>,
+    /// Chaînes complètes et leur estimation (dB).
+    found: Vec<(f32, Vec<usize>)>,
+    /// En dessous, une chaîne est abandonnée.
+    floor: f32,
+}
+
+impl Search<'_> {
+    const A: usize = usize::MAX - 1;
+    const B: usize = usize::MAX;
+
+    fn point(&self, i: usize) -> [f32; 3] {
+        match i {
+            Self::A => self.a,
+            Self::B => self.b,
+            i => self.nodes[i].1,
+        }
+    }
+
+    /// Côté de la porte `i` tourné vers le point `j`.
+    fn side(&self, i: usize, j: usize) -> [f32; 3] {
+        match i {
+            Self::A | Self::B => self.point(i),
+            i => {
+                let w = &self.world.door(self.nodes[i].0).expect("présente").opening;
+                let c = w.to_local(self.nodes[i].1);
+                w.from_local([c[0], w.to_local(self.point(j))[1].signum() * (w.half[1] + 0.05), c[2]])
+            }
+        }
+    }
+
+    /// Ce que perd le morceau de `i` à `j` (murs passés).
+    fn leg(&mut self, i: usize, j: usize) -> Muffle {
+        let key = (i.min(j), i.max(j));
+        if let Some(m) = self.legs.get(&key) {
+            return *m;
+        }
+        let m = self.world.between(self.side(i, j), self.side(j, i)).0;
+        self.legs.insert(key, m);
+        m
+    }
+
+    /// La porte `i` sépare-t-elle `p` de `q` ?
+    fn separates(&self, i: usize, p: usize, q: usize) -> bool {
+        let w = &self.world.door(self.nodes[i].0).expect("présente").opening;
+        w.to_local(self.point(p))[1] * w.to_local(self.point(q))[1] < 0.0
+    }
+
+    /// `m` : ce que perd la chaîne jusqu'à sa dernière porte (virage de
+    /// celle-ci non compris).
+    fn extend(&mut self, chain: &mut Vec<usize>, m: Muffle) {
+        let last = *chain.last().expect("non vide");
+        let prev = if chain.len() >= 2 { chain[chain.len() - 2] } else { Self::A };
+        // Fermer la chaîne vers l'orateur (deux portes au moins).
+        if chain.len() >= 2 && self.separates(last, prev, Self::B) {
+            let mut t = m;
+            join(&mut t, bend(bend_angle(self.point(prev), self.point(last), self.b)));
+            let leg = self.leg(last, Self::B);
+            join(&mut t, leg);
+            let len: f32 = std::iter::once(Self::A)
+                .chain(chain.iter().copied())
+                .chain(std::iter::once(Self::B))
+                .collect::<Vec<_>>()
+                .windows(2)
+                .map(|w| dist(self.point(w[0]), self.point(w[1])))
+                .sum();
+            join(&mut t, Muffle { db: 20.0 * (dist(self.a, self.b) / len).log10(), cutoff: OPEN });
+            if t.db > self.floor {
+                self.found.push((t.db, chain.clone()));
+            }
+        }
+        if chain.len() >= MAX_CHAIN {
+            return;
+        }
+        for j in 0..self.nodes.len() {
+            if chain.contains(&j) || !self.separates(last, prev, j) {
+                continue;
+            }
+            let mut t = m;
+            join(&mut t, bend(bend_angle(self.point(prev), self.point(last), self.point(j))));
+            let leg = self.leg(last, j);
+            join(&mut t, leg);
+            join(&mut t, self.world.door(self.nodes[j].0).expect("présente").muffle());
+            if t.db > self.floor {
+                chain.push(j);
+                self.extend(chain, t);
+                chain.pop();
+            }
+        }
+    }
+
 }
 
 /// Filtre d'occlusion d'un orateur : volume et coupure glissent d'une trame
@@ -979,6 +1192,115 @@ mod tests {
         assert!((p.muffle.db - q.muffle.db).abs() < 0.05, "{p:?} {q:?}");
         let (vp, vq) = (rot(p.via.unwrap().point), q.via.unwrap().point);
         assert!((0..3).all(|i| (vp[i] - vq[i]).abs() < 1e-3), "{vp:?} {vq:?}");
+    }
+
+    /// Un couloir (y de 0 à 2) entre deux rangées de pièces : murs de béton
+    /// au sud (y = 0) et au nord (y = 2), porte A au sud (x de -4 à -3), porte
+    /// B au nord (x de 3 à 4). Tourné de `rot` degrés autour de l'origine.
+    fn corridor(open_a: f32, open_b: f32, rot: f32) -> (World, u32, u32) {
+        let turn = |mut x: Wall| {
+            let (s, c) = rot.to_radians().sin_cos();
+            x.center = [c * x.center[0] - s * x.center[1], s * x.center[0] + c * x.center[1], x.center[2]];
+            x.heading = (x.heading + rot).rem_euclid(360.0);
+            x
+        };
+        let mut w = World::default();
+        for y in [0.0, 2.0] {
+            w.add("r", turn(Wall::segment([-10.0, y], [10.0, y], 0.0, 3.0, 0.3, Material::Concrete).unwrap())).unwrap();
+        }
+        let door = |x: f32, y: f32, open: f32| Door::new(turn(Wall::segment([x - 0.5, y], [x + 0.5, y], 0.0, 2.2, 0.5, Material::Wood).unwrap()), open).unwrap();
+        let da = w.add_door("r", door(-3.5, 0.0, open_a)).unwrap();
+        let db = w.add_door("r", door(3.5, 2.0, open_b)).unwrap();
+        (w, da, db)
+    }
+
+    /// Bob dans une pièce au sud, Alice dans une pièce au nord, de l'autre
+    /// côté du couloir : la voix sort par la porte A, longe le couloir et
+    /// entre par la porte B. Bien mieux qu'à travers deux murs de béton, ou
+    /// qu'à travers un seul mur et une porte.
+    #[test]
+    fn through_two_doors() {
+        let (alice, bob) = ([3.5, 5.0, EAR], [-3.5, -3.0, EAR]);
+        let (w, da, db) = corridor(1.0, 1.0, 0.0);
+        assert_eq!(w.between(alice, bob).0.db, MIN_DB, "deux murs de béton");
+        let p = w.hear(alice, bob);
+        let v = p.via.expect("par les portes");
+        assert_eq!(v.chain, [db, da, 0], "{v:?}");
+        assert_eq!(v.door, db, "arrive par la porte d'Alice");
+        assert_eq!(v.doors().count(), 2);
+        // Les points de passage sont au bord des portes, côté couloir.
+        assert!((v.point[0] - 3.1).abs() < 0.02 && (v.point[1] - 2.0).abs() < 1e-3, "{v:?}");
+        // Deux virages de ~64° : ~-14 dB ; ~2 m de plus : ~-1,5 dB.
+        assert!((v.angle - 129.0).abs() < 3.0, "{v:?}");
+        assert!((p.muffle.db + 15.8).abs() < 1.0, "{p:?}");
+        assert!(p.muffle.cutoff > 1_500.0 && p.muffle.cutoff < 2_600.0, "{p:?}");
+        assert_eq!(p.walls, 0);
+        // Une seule porte : il reste un mur de béton.
+        for one in [da, db] {
+            let single = w.chain_path(alice, bob, &[one]).unwrap();
+            assert!(single.muffle.db < p.muffle.db - 5.0, "{single:?}");
+        }
+        // La chaîne dans le mauvais ordre ne tient pas (Alice et la porte B
+        // du même côté de A).
+        assert!(w.chain_path(alice, bob, &[da, db]).is_none());
+        // Porte A fermée : le bois en plus, toujours mieux que le béton.
+        let (closed, _, _) = corridor(0.0, 1.0, 0.0);
+        let c = closed.hear(alice, bob);
+        assert!(c.muffle.db < p.muffle.db - 5.0 && c.muffle.db > -30.0, "{c:?}");
+        // Les deux fermées : encore moins, mais pas de chemin miracle.
+        let (both, _, _) = corridor(0.0, 0.0, 0.0);
+        assert!(both.hear(alice, bob).muffle.db < c.muffle.db, "{:?}", both.hear(alice, bob));
+        // Alice dans le couloir : une seule porte (A) suffit.
+        let p1 = w.hear([0.0, 1.0, EAR], bob);
+        assert_eq!(p1.via.map(|v| v.chain), Some([da, 0, 0]), "{p1:?}");
+    }
+
+    /// Tout le couloir tourné de 53° : même chemin.
+    #[test]
+    fn two_doors_rotation_invariant() {
+        let rot = |p: [f32; 3]| {
+            let (s, c) = 53f32.to_radians().sin_cos();
+            [c * p[0] - s * p[1], s * p[0] + c * p[1], p[2]]
+        };
+        let (alice, bob) = ([3.5, 5.0, EAR], [-3.5, -3.0, EAR]);
+        let (w, _, _) = corridor(1.0, 1.0, 0.0);
+        let (r, _, _) = corridor(1.0, 1.0, 53.0);
+        let (p, q) = (w.hear(alice, bob), r.hear(rot(alice), rot(bob)));
+        assert!((p.muffle.db - q.muffle.db).abs() < 0.05, "{p:?} {q:?}");
+        let (vp, vq) = (rot(p.via.unwrap().point), q.via.unwrap().point);
+        assert!((0..3).all(|i| (vp[i] - vq[i]).abs() < 1e-2), "{vp:?} {vq:?}");
+    }
+
+    /// Un étage de bureaux : 20 pièces, 20 portes sur un couloir. Une
+    /// recherche reste rapide, et trouve le chemin par deux portes.
+    #[test]
+    fn office_floor_cost() {
+        let mut w = World::default();
+        for y in [0.0, 2.0] {
+            w.add("r", Wall::segment([-30.0, y], [30.0, y], 0.0, 3.0, 0.2, Material::Drywall).unwrap()).unwrap();
+        }
+        for i in 0..10 {
+            let x = -27.0 + i as f32 * 6.0;
+            // Cloisons entre les pièces, des deux côtés.
+            w.add("r", Wall::segment([x + 3.0, -5.0], [x + 3.0, 0.0], 0.0, 3.0, 0.1, Material::Drywall).unwrap()).unwrap();
+            w.add("r", Wall::segment([x + 3.0, 2.0], [x + 3.0, 7.0], 0.0, 3.0, 0.1, Material::Drywall).unwrap()).unwrap();
+            for y in [0.0, 2.0] {
+                let d = Wall::segment([x - 0.5, y], [x + 0.5, y], 0.0, 2.2, 0.5, Material::Wood).unwrap();
+                w.add_door("r", Door::new(d, 1.0).unwrap()).unwrap();
+            }
+        }
+        // Pièce sud n° 4 (x = -3), pièce nord n° 6 (x = 9).
+        let (alice, bob) = ([9.0, 4.0, EAR], [-3.0, -3.0, EAR]);
+        let p = w.hear(alice, bob);
+        assert_eq!(p.via.map(|v| v.doors().count()), Some(2), "{p:?}");
+        assert!(p.muffle.db > w.between(alice, bob).0.db + 6.0, "{p:?}");
+        let t = std::time::Instant::now();
+        for i in 0..1000 {
+            let x = (i % 50) as f32 - 25.0;
+            w.hear([x, 4.5, EAR], [-x * 0.5, -2.5, EAR]);
+        }
+        // ~1,4 s ici en debug, ~0,15 s en release.
+        assert!(t.elapsed().as_millis() < 4000, "{:?}", t.elapsed());
     }
 
     /// Un garage (volume fermé en béton) avec une porte : on entend par la

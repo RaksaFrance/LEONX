@@ -245,7 +245,8 @@ pub fn start() {
             if let Some(o) = voice::occlusion(id).filter(|o| o.db < 0.0) {
                 msg.push_str(&format!(" #{id} : {:.0} dB ({} paroi(s)", o.db, o.walls));
                 if let Some(v) = o.via {
-                    msg.push_str(&format!(", par la porte, virage de {:.0}°", v.angle));
+                    let n = v.doors.len().max(1);
+                    msg.push_str(&format!(", par {n} porte(s), virages de {:.0}°", v.angle));
                 }
                 msg.push_str(").");
             }
