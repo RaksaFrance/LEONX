@@ -20,7 +20,7 @@ serveur, launcher, client et scripts.
 - **Événements à la FiveM** : `playerJoining`, `playerDropped`, `chatMessage` (annulable),
   `onResourceStart/Stop`, événements réseau déclarés (`on_net`, équivalent de `RegisterNetEvent`),
   commandes, convars, minuteries.
-- **Launcher LEONX** (egui) : liste de serveurs, favoris, état en ligne, joueurs, ping, connexion, compte LEONX.
+- **Launcher LEONX** (egui) : liste de serveurs, favoris, état en ligne (pastille verte, orange si le protocole diffère, rouge hors ligne ; détail au survol), joueurs, ping, connexion, compte LEONX. Un test vérifie que chaque caractère affiché existe dans la police (sinon egui dessine un carré).
 - **Scripts client** téléchargés depuis le serveur, vérifiés (SHA-256), mis en cache, isolés
   et rechargés à chaud chez les joueurs connectés.
 - **Client de test** : mode interactif (chat, commandes, événements, scripts client) et bots de charge.

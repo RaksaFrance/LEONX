@@ -258,7 +258,7 @@ pub struct StreamAsset {
 }
 
 /// Réponse de `GET /info.json`, lue par le launcher.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
 pub struct ServerInfo {
     pub name: String,
     pub players: u32,

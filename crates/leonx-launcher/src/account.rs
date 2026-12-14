@@ -327,7 +327,7 @@ impl Panel {
             }
         });
         if self.code_out.is_some() {
-            ui.label("Sur un PC déjà lié : Compte LEONX → tapez ce code → Accepter (10 minutes). Puis « Vérifier » ici.");
+            ui.label("Sur un PC déjà lié, ouvrez Compte LEONX, tapez ce code et cliquez Accepter (dans les 10 minutes). Puis cliquez « Vérifier » ici.");
         }
         ui.add_space(6.0);
         ui.label(RichText::new("PC perdu ou volé : clé de secours").strong());

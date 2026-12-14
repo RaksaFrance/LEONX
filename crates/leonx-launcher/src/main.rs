@@ -238,6 +238,32 @@ impl Launcher {
     }
 }
 
+/// Pastille d'état d'un serveur : couleur, pleine ou non, et explication.
+fn dot_style(status: Option<&Status>) -> (Color32, bool, String) {
+    match status {
+        Some(Status::Online { info, .. }) if info.protocol != PROTOCOL_VERSION => {
+            (Color32::from_rgb(240, 150, 60), true, format!("en ligne, protocole incompatible ({})", info.protocol))
+        }
+        Some(Status::Online { .. }) => (Color32::from_rgb(90, 210, 110), true, "en ligne".into()),
+        Some(Status::Loading) => (Color32::from_rgb(230, 200, 80), false, "interrogation du serveur…".into()),
+        Some(Status::Offline(e)) => (Color32::from_rgb(220, 90, 90), false, format!("hors ligne : {e}")),
+        None => (Color32::GRAY, false, "pas encore interrogé".into()),
+    }
+}
+
+/// Dessine la pastille (un vrai rond : la police n'a pas « ● »).
+fn status_dot(ui: &mut egui::Ui, status: Option<&Status>) {
+    let (color, filled, tip) = dot_style(status);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+    let painter = ui.painter();
+    if filled {
+        painter.circle_filled(rect.center(), 4.5, color);
+    } else {
+        painter.circle_stroke(rect.center(), 4.0, egui::Stroke::new(1.5_f32, color));
+    }
+    resp.on_hover_text(tip);
+}
+
 fn query(addr: &str) -> Status {
     let Some((host, port)) = addr.rsplit_once(':') else {
         return Status::Offline("adresse attendue : hôte:port".into());
@@ -351,19 +377,21 @@ impl eframe::App for Launcher {
             ui.separator();
             egui::ScrollArea::vertical().show(ui, |ui| {
                 for addr in self.settings.servers.clone() {
-                    let label = match self.statuses.get(&addr) {
-                        Some(Status::Online { info, ping }) => format!(
-                            "● {}  {}/{}  {} ms",
-                            info.name,
-                            info.players,
-                            info.max_players,
-                            ping.as_millis()
-                        ),
-                        Some(Status::Loading) => format!("… {addr}"),
-                        Some(Status::Offline(_)) | None => format!("○ {addr}"),
+                    let status = self.statuses.get(&addr);
+                    let label = match status {
+                        Some(Status::Online { info, ping }) => {
+                            format!("{}  {}/{}  {} ms", info.name, info.players, info.max_players, ping.as_millis())
+                        }
+                        _ => addr.clone(),
                     };
                     let selected = self.selected.as_deref() == Some(addr.as_str());
-                    if ui.selectable_label(selected, label).clicked() {
+                    let clicked = ui
+                        .horizontal(|ui| {
+                            status_dot(ui, status);
+                            ui.selectable_label(selected, label).clicked()
+                        })
+                        .inner;
+                    if clicked {
                         self.selected = Some(addr.clone());
                         self.password.clear();
                     }
@@ -447,5 +475,51 @@ impl eframe::App for Launcher {
                 }
             });
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn info(protocol: u32) -> ServerInfo {
+        ServerInfo { name: "S".into(), max_players: 32, protocol, ..Default::default() }
+    }
+
+    #[test]
+    fn dots() {
+        let online = Status::Online { info: info(PROTOCOL_VERSION), ping: Duration::ZERO };
+        let old = Status::Online { info: info(1), ping: Duration::ZERO };
+        let (green, full, _) = dot_style(Some(&online));
+        let (orange, _, tip) = dot_style(Some(&old));
+        let (red, hollow, err) = dot_style(Some(&Status::Offline("refusé".into())));
+        assert!(full && !hollow);
+        assert!(green != orange && orange != red && green != red);
+        assert!(tip.contains("incompatible") && err.contains("refusé"));
+    }
+
+    /// Chaque caractère des textes du launcher existe dans sa police
+    /// (sinon egui dessine un carré).
+    #[test]
+    fn every_glyph_is_in_the_font() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(Default::default(), |_| {});
+        let sources = [include_str!("main.rs"), include_str!("account.rs")];
+        let mut missing = std::collections::BTreeSet::new();
+        for src in sources {
+            for line in src.lines().filter(|l| !l.trim_start().starts_with("//")) {
+                // Seulement le texte entre guillemets : ce qui s'affiche.
+                for (i, part) in line.split('"').enumerate() {
+                    if i % 2 == 1 {
+                        for c in part.chars().filter(|c| !c.is_ascii()) {
+                            if !ctx.fonts(|f| f.has_glyph(&egui::FontId::proportional(14.0), c)) {
+                                missing.insert(c);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(missing.is_empty(), "absents de la police : {missing:?}");
     }
 }
