@@ -918,6 +918,30 @@ on("voiceTalking", |e: voice::VoiceTalking| { /* e.player, e.talking, e.target *
     traîne, la voix est audible tout l'enregistrement (2,00 s contre
     1,96 s). Alice à 4 m à côté, hors de la volée : « dehors », la traîne
     de l'escalier vient de sa gauche (−25,3 dBFS à gauche, −39,3 à droite).
+  - **Escalier simple dans une cage d'escalier.** Un escalier (`Stairs`)
+    dont le milieu de la volée est dans le puits d'une cage, entre son
+    plus bas et son plus haut étage, appartient à la cage. Cela se fait
+    tout seul, que la cage soit posée avant ou après, et le retrait le
+    défait. Entre deux étages :
+    - **sans volée déclarée** : le puits suppose toujours un demi-palier à
+      mi-hauteur (escalier à deux volées) ;
+    - **avec des volées déclarées** : leurs paliers qui ne sont pas au niveau
+      d'un étage remplacent ce demi-palier, à leur vraie hauteur. Une volée
+      droite d'un étage à l'autre n'en a aucun. Deux volées qui se
+      rejoignent font un seul palier. Il couvre le puits sur la largeur de
+      la volée, en travers du petit côté : 1,5 m dans un puits de 4 × 6 m,
+      soit 25 %.
+
+    Les volées gardent leurs propres échos (contremarches, pente), et le
+    puits garde sa traîne. `Stairwell::flights()` donne les escaliers
+    d'une cage.
+
+    Essai (tour de test, rez-de-chaussée, Bob et Alice à 2 m l'un de
+    l'autre, ordre 1) : sans volée déclarée, 7 échos, dont le dessous du
+    demi-palier supposé à 1,6 ms (−19 dB). Avec
+    `!escalier 83.8 -2.5 -1 83.8 2.5 3 1.5` (volée droite), cet écho
+    disparaît : le premier vient du sol à 2,4 ms. Le palier du 1er,
+    moins masqué, passe de −25 à −20 dB.
   - **Hors réseau.** Rien ne passe par le réseau, et la radio et le téléphone
     ne sont jamais étouffés.
 - **Réverbération des pièces** (proximité) : une voix dans un garage, une
@@ -1204,6 +1228,7 @@ Le futur client dans le jeu réutilisera le même moteur avec les natives de GTA
 - [x] Échos des volées et paliers (paliers et demi-paliers partiels, son qui passe par le jour, flottement entre paliers)
 - [x] Échos de l'escalier simple (contremarches en « gazouillis », pente et paillasse)
 - [x] Réverbération de l'escalier simple (volée ouverte hors des pièces, ou cage fermée, et ses deux parois)
+- [x] Escalier simple dans une cage d'escalier (ses paliers remplacent les demi-paliers supposés)
 - [x] Réverbération des pièces (acoustiques décrites par les resources)
 - [x] Premières réflexions (sources images, échos des six faces de la pièce)
 - [x] Réflexions du second ordre (coins, arêtes, allers-retours : jusqu'à 24 échos)

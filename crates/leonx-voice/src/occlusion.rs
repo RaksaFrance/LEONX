@@ -586,7 +586,13 @@ pub struct Stairwell {
     /// Sol, paliers, demi-paliers et plafond : ce qui renvoie la voix dans
     /// le puits (premières réflexions).
     plates: Vec<Plate>,
+    /// Les escaliers déclarés dans le puits (leurs numéros) : leurs
+    /// paliers remplacent les demi-paliers supposés.
+    flights: Vec<u32>,
 }
+
+/// Marge pour reconnaître un palier d'escalier au niveau d'un étage, en m.
+const FLOOR_SLACK: f32 = 0.3;
 
 impl Stairwell {
     pub fn new(center: [f32; 2], size: [f32; 2], heading: f32, floors: Vec<f32>, reflectivity: f32) -> Result<Self, String> {
@@ -605,17 +611,70 @@ impl Stairwell {
         let (z0, z1) = (floors[0] + 0.1, floors[floors.len() - 1] + STAIR_HEADROOM);
         let shaft = Wall::new([center[0], center[1], (z0 + z1) / 2.0], [size[0], size[1], z1 - z0], heading, Material::Glass)?;
         let room = Room { area: shaft, acoustics: shaft_acoustics(size, z1 - z0, reflectivity) };
-        // Sol du bas, puis à chaque étage un palier, entre deux étages un
-        // demi-palier (escalier à deux volées, tournant à mi-hauteur), et le
-        // plafond du puits.
+        let mut well = Stairwell { center, size, heading, floors, reflectivity, shaft, room, plates: Vec::new(), flights: Vec::new() };
+        well.fit(&[]);
+        Ok(well)
+    }
+
+    /// Un escalier simple est-il dans le puits ? Le milieu de sa volée au
+    /// sol dans le puits, ses paliers entre le plus bas et le plus haut
+    /// étage.
+    pub fn holds(&self, st: &Stairs) -> bool {
+        let mid = [(st.bottom[0] + st.top[0]) / 2.0, (st.bottom[1] + st.top[1]) / 2.0, self.shaft.center[2]];
+        let q = self.shaft.to_local(mid);
+        let (lo, hi) = (self.floors[0] - FLOOR_SLACK, self.floors[self.floors.len() - 1] + FLOOR_SLACK);
+        q[0].abs() <= self.shaft.half[0] && q[1].abs() <= self.shaft.half[1] && st.bottom[2] >= lo && st.top[2] <= hi
+    }
+
+    /// Recalcule les plaques avec les escaliers `flights` déclarés dans le
+    /// puits. Sol du bas, puis à chaque étage un palier, et le plafond du
+    /// puits. Entre deux étages :
+    /// - sans volée déclarée, un demi-palier supposé à mi-hauteur (escalier à
+    ///   deux volées, tournant à mi-hauteur) ;
+    /// - sinon, les paliers des volées qui ne sont pas au niveau d'un étage
+    ///   (aucun pour une volée droite d'un étage à l'autre). Chacun couvre le
+    ///   puits sur sa largeur, en travers de son petit côté.
+    fn fit(&mut self, flights: &[(u32, &Stairs)]) {
+        let floors = &self.floors;
+        let z1 = floors[floors.len() - 1] + STAIR_HEADROOM;
+        let (short, area) = (self.size[0].min(self.size[1]), self.size[0] * self.size[1]);
         let mut plates = vec![Plate { top: floors[0], bottom: f32::NEG_INFINITY, cover: 1.0 }];
         for f in floors.windows(2) {
-            let mid = (f[0] + f[1]) / 2.0;
-            plates.push(Plate { top: mid, bottom: mid - HALF_LANDING_THICKNESS, cover: HALF_LANDING_COVER });
-            plates.push(Plate { top: f[1], bottom: f[1] - LANDING_THICKNESS, cover: LANDING_COVER });
+            let (f0, f1) = (f[0], f[1]);
+            let here: Vec<&Stairs> = flights.iter().map(|(_, s)| *s).filter(|s| s.bottom[2] >= f0 - FLOOR_SLACK && s.top[2] <= f1 + FLOOR_SLACK).collect();
+            if here.is_empty() {
+                let mid = (f0 + f1) / 2.0;
+                plates.push(Plate { top: mid, bottom: mid - HALF_LANDING_THICKNESS, cover: HALF_LANDING_COVER });
+            } else {
+                // (altitude, largeur) des paliers entre deux étages, du bas
+                // vers le haut ; deux volées qui s'y rejoignent : un seul.
+                let mut mids: Vec<(f32, f32)> = here
+                    .iter()
+                    .flat_map(|s| [(s.bottom[2], s.width), (s.top[2], s.width)])
+                    .filter(|(z, _)| *z > f0 + FLOOR_SLACK && *z < f1 - FLOOR_SLACK)
+                    .collect();
+                mids.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let mut merged: Vec<(f32, f32)> = Vec::new();
+                for (z, w) in mids {
+                    match merged.last_mut() {
+                        Some(last) if z - last.0 < FLOOR_SLACK => last.1 = last.1.max(w),
+                        _ => merged.push((z, w)),
+                    }
+                }
+                for (z, w) in merged {
+                    plates.push(Plate { top: z, bottom: z - HALF_LANDING_THICKNESS, cover: (w * short / area).clamp(0.1, 0.9) });
+                }
+            }
+            plates.push(Plate { top: f1, bottom: f1 - LANDING_THICKNESS, cover: LANDING_COVER });
         }
         plates.push(Plate { top: f32::INFINITY, bottom: z1, cover: 1.0 });
-        Ok(Stairwell { center, size, heading, floors, reflectivity, shaft, room, plates })
+        self.plates = plates;
+        self.flights = flights.iter().map(|(id, _)| *id).collect();
+    }
+
+    /// Les escaliers déclarés dans le puits (leurs numéros).
+    pub fn flights(&self) -> &[u32] {
+        &self.flights
     }
 
     /// Remplace l'acoustique tirée de la forme du puits.
@@ -1046,8 +1105,29 @@ impl World {
         let id = self.next_id();
         self.index(id, &stairs.well);
         self.stairs.insert(id, (owner.to_string(), stairs));
+        self.refit_around(id);
         self.generation += 1;
         Ok(id)
+    }
+
+    /// Recalcule les paliers des cages qui contiennent l'escalier `id`.
+    fn refit_around(&mut self, id: u32) {
+        let Some((_, st)) = self.stairs.get(&id) else { return };
+        let wells: Vec<u32> = self.wells.iter().filter(|(_, (_, w))| w.holds(st) || w.flights.contains(&id)).map(|(w, _)| *w).collect();
+        for w in wells {
+            self.refit(w);
+        }
+    }
+
+    /// Recalcule les paliers de la cage `well` d'après les escaliers qu'elle
+    /// contient.
+    fn refit(&mut self, well: u32) {
+        let Some((_, w)) = self.wells.get(&well) else { return };
+        let flights: Vec<(u32, Stairs)> = self.stairs.iter().filter(|(_, (_, s))| w.holds(s)).map(|(id, (_, s))| (*id, s.clone())).collect();
+        let refs: Vec<(u32, &Stairs)> = flights.iter().map(|(id, s)| (*id, s)).collect();
+        if let Some((_, w)) = self.wells.get_mut(&well) {
+            w.fit(&refs);
+        }
     }
 
     pub fn stair(&self, id: u32) -> Option<&Stairs> {
@@ -1094,6 +1174,7 @@ impl World {
         let id = self.next_id();
         self.index(id, &well.shaft);
         self.wells.insert(id, (owner.to_string(), well));
+        self.refit(id);
         self.generation += 1;
         Ok(id)
     }
@@ -1305,8 +1386,12 @@ impl World {
                 return false;
             }
             let well = s.well;
+            let wells: Vec<u32> = self.wells.iter().filter(|(_, (_, w))| w.flights.contains(&id)).map(|(w, _)| *w).collect();
             self.stairs.remove(&id);
             self.unindex(id, &well);
+            for w in wells {
+                self.refit(w);
+            }
             self.generation += 1;
             return true;
         }
@@ -2568,6 +2653,37 @@ mod tests {
         // commun de 6 dB) ; l'angle et la distance sont les mêmes.
         assert!(p.muffle.db >= q.muffle.db - 0.01 && p.muffle.db <= q.muffle.db + MAX_GAIN_DB, "{p:?} {q:?}");
         assert_eq!(p.muffle.cutoff, q.muffle.cutoff);
+    }
+
+    /// Des volées déclarées dans le puits d'une cage : leurs paliers
+    /// remplacent les demi-paliers supposés, à l'ajout comme au retrait,
+    /// que la cage vienne avant ou après.
+    #[test]
+    fn flights_in_stairwell() {
+        let mut w = World::default();
+        let well = || Stairwell::new([0.0, 0.0], [4.0, 6.0], 0.0, vec![0.0, 4.0, 8.0], 0.8).unwrap();
+        let id = w.add_stairwell("r", well()).unwrap();
+        let tops = |w: &World, id: u32| w.stairwell(id).unwrap().plates().iter().map(|p| p.top).filter(|z| z.is_finite()).collect::<Vec<f32>>();
+        assert_eq!(tops(&w, id), [0.0, 2.0, 4.0, 6.0, 8.0]);
+        // Du rez-de-chaussée au 1er : une volée droite, sans demi-palier.
+        let straight = w.add_stairs("r", Stairs::new([-1.0, -2.5, 0.0], [-1.0, 2.5, 4.0], 1.5, 0.6).unwrap()).unwrap();
+        assert_eq!(tops(&w, id), [0.0, 4.0, 6.0, 8.0]);
+        assert_eq!(w.stairwell(id).unwrap().flights(), [straight]);
+        // Du 1er au 2e : deux volées qui tournent à 5,5 m.
+        w.add_stairs("r", Stairs::new([-1.0, -2.0, 4.0], [-1.0, 2.0, 5.5], 1.5, 0.6).unwrap()).unwrap();
+        w.add_stairs("r", Stairs::new([1.0, 2.0, 5.5], [1.0, -2.0, 8.0], 1.5, 0.6).unwrap()).unwrap();
+        assert_eq!(tops(&w, id), [0.0, 4.0, 5.5, 8.0]);
+        let half = w.stairwell(id).unwrap().plates()[2];
+        assert!((half.cover - 0.25).abs() < 1e-6, "1,5 m sur les 4 m du petit côté, dans 24 m² : {}", half.cover);
+        // Un escalier hors du puits n'y change rien.
+        w.add_stairs("r", Stairs::new([10.0, -2.5, 0.0], [10.0, 2.5, 4.0], 1.5, 0.6).unwrap()).unwrap();
+        assert_eq!(w.stairwell(id).unwrap().flights().len(), 3);
+        // Retrait : le demi-palier supposé revient.
+        assert!(w.remove("r", straight));
+        assert_eq!(tops(&w, id), [0.0, 2.0, 4.0, 5.5, 8.0]);
+        // Une cage posée après ses escaliers les trouve.
+        let late = w.add_stairwell("r", well()).unwrap();
+        assert_eq!(tops(&w, late), [0.0, 2.0, 4.0, 5.5, 8.0]);
     }
 
     /// Un escalier ouvert ne résonne que hors de toute pièce ; avec une

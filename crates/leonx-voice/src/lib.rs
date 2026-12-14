@@ -1110,6 +1110,43 @@ mod tests {
         assert!(well.len() > boxed.len(), "{} contre {}", well.len(), boxed.len());
     }
 
+    /// Au rez-de-chaussée d'une cage, sous une volée droite déclarée : plus
+    /// de demi-palier supposé à 2 m, le premier écho vertical vient du sol
+    /// (2,4 ms) et non plus du dessous du demi-palier (1,6 ms).
+    #[test]
+    fn straight_flight_in_stairwell() {
+        let mut voice = Speech::new(13);
+        let packets: Vec<(u32, Vec<u8>)> = {
+            let mut a = Engine::new();
+            a.forced = true;
+            a.capture_clean(&voice.take(FRAME * 30))
+        };
+        let run = |flight: bool| {
+            let mut b = Engine::new();
+            b.effects.reverb = false;
+            b.effects.reflection_order = 1;
+            b.listener = Some(Listener { pos: [0.5, -1.0, 1.0], heading: 0.0 });
+            b.set_position(5, [0.5, 1.0, 1.0]);
+            b.world.add_stairwell("r", occlusion::Stairwell::new([0.0, 0.0], [4.0, 6.0], 0.0, vec![0.0, 4.0, 8.0], 0.8).unwrap()).unwrap();
+            if flight {
+                b.world.add_stairs("r", occlusion::Stairs::new([-1.2, -2.5, 0.0], [-1.2, 2.5, 4.0], 1.5, 0.6).unwrap()).unwrap();
+            }
+            let mut taps = Vec::new();
+            for (i, (seq, p)) in packets.iter().enumerate() {
+                b.receive(5, *seq, VoiceTarget::Proximity, 255, p.clone());
+                b.render();
+                if i == 20 {
+                    taps = b.reflections(5);
+                }
+            }
+            taps
+        };
+        let first = |t: &[early::Tap]| t.iter().map(|t| t.delay_ms()).fold(f32::MAX, f32::min);
+        let (assumed, declared) = (run(false), run(true));
+        assert!((first(&assumed) - 1.6).abs() < 0.15, "demi-palier supposé : {} ms", first(&assumed));
+        assert!((first(&declared) - 2.4).abs() < 0.15, "sol : {} ms", first(&declared));
+    }
+
     /// Sur un escalier hors de toute pièce, la volée résonne ; dans une
     /// salle, c'est la salle qui sonne, sauf si l'escalier a son acoustique.
     #[test]
