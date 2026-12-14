@@ -646,12 +646,20 @@ egui pour Direct3D.
   coréenne et indienne ne sont lues que lorsqu'un panneau, un champ en
   cours de saisie ou la ligne d'état en montre. Module partagé :
   `leonx_ui::fonts`, et `Painter::with_system_fonts()`.
+- **Chat** en bas à gauche : les messages restent 10 s puis s'effacent.
+  **T** ou **Entrée** ouvre la saisie (sauf quand un menu a le focus),
+  **Entrée** envoie, **Échap** ferme sans envoyer (le menu derrière reste
+  ouvert), **↑ / ↓** rappellent les lignes déjà envoyées. Une ligne tapée
+  part comme dans le terminal : texte → chat, `/cmd` → commande. Les
+  arrivées et départs sont ceux que le serveur annonce.
 
 Essai : HUD de `leonx-core` en haut à droite (nom, métier, argent en vert,
 barre de poids), indicateur de voix en bas à gauche, `/boutique` au centre
 avec ses boutons. La quantité tapée s'affiche dans le champ, et Échap
 ferme la boutique en laissant le HUD. Avec un serveur nommé « ★ LEONX RP ● Москва → 中文服务器 한국어 » et le
-pseudo « Лея★ », le HUD et la ligne d'état s'affichent sans carré.
+pseudo « Лея★ », le HUD et la ligne d'état s'affichent sans carré. Chat : un second
+joueur arrive, écrit « Привет ! 你好 ★ » puis `/me`, et s'en va ; tout
+s'affiche dans le chat de la fenêtre, qui s'efface au bout de 10 s.
 
 ### Chat vocal
 
@@ -1341,6 +1349,7 @@ Le futur client dans le jeu réutilisera le même moteur avec les natives de GTA
 - [x] Nom du compte comme pseudo en jeu (réservé contre l'usurpation, joueurs avec compte marqués ✓)
 - [x] Police complète du launcher (polices du système en secours, écritures d'Asie chargées à la demande)
 - [x] Polices de secours dans la fenêtre du client (module partagé avec le launcher)
+- [x] Chat dans la fenêtre du client (T pour écrire, messages qui s'effacent, historique)
 - [x] Entités et véhicules, propriété réseau, state bags
 - [x] Streaming d'assets (dossier `stream/`, téléchargement vérifié avec reprise, cache)
 - [x] PNJ : tâches répliquées, simulation par le joueur proche ou le serveur, santé et mort

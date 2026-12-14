@@ -15,6 +15,7 @@ mod game;
 mod known;
 mod natives;
 mod resources;
+mod chat;
 mod window;
 
 pub use leonx_profile::{account, identity};

@@ -398,10 +398,12 @@ impl Game {
                 let cancelled =
                     self.scripts.trigger("chatMessage", &json!({ "source": 0, "name": name, "text": text }));
                 if !cancelled {
-                    match from {
+                    match &from {
                         Some(from) => println!("[{from}] {text}"),
                         None => println!("* {text}"),
                     }
+                    let kind = if from.is_some() { crate::chat::Kind::Player } else { crate::chat::Kind::System };
+                    self.push_chat(from, text, kind);
                 }
             }
             ServerMsg::PlayerJoined { id, name, verified } => {
@@ -790,6 +792,14 @@ impl Game {
         use leonx_ui::draw::Action;
         match msg {
             crate::window::WinMsg::Closed => return false,
+            crate::window::WinMsg::Chat(line) => {
+                // Comme une ligne du terminal (gardée pendant le chargement).
+                if self.loading {
+                    self.queued.push(line);
+                } else if !self.on_line(&line) {
+                    return false;
+                }
+            }
             crate::window::WinMsg::Action(Action::Click(id)) => {
                 let clicked = self.state.lock().unwrap().ui.click(&id);
                 match clicked {
@@ -817,13 +827,20 @@ impl Game {
         true
     }
 
+    /// Fenêtre : ajoute un message au chat.
+    fn push_chat(&self, from: Option<String>, text: String, kind: crate::chat::Kind) {
+        if let Some((shared, _)) = &self.window {
+            shared.lock().unwrap().push_chat(from, text, kind);
+        }
+    }
+
     /// Fenêtre : publie les panneaux s'ils ont changé, avec leurs images, et
     /// la ligne d'état.
     fn publish_ui(&mut self) {
         let Some((shared, seen)) = &mut self.window else { return };
         let s = self.state.lock().unwrap();
         let mut w = shared.lock().unwrap();
-        w.status = format!("LEONX — {} — position ({:.1}, {:.1}, {:.1}) — Échap ferme le menu", self.window_label, s.pos.x, s.pos.y, s.pos.z);
+        w.status = format!("LEONX — {} — position ({:.1}, {:.1}, {:.1}) — T : chat — Échap ferme le menu", self.window_label, s.pos.x, s.pos.y, s.pos.z);
         if *seen == s.ui.version() {
             return;
         }
