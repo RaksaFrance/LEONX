@@ -420,6 +420,18 @@ impl Server {
                 // Bannissement : identifiant ou IP. En cas d'erreur de la base,
                 // on refuse plutôt que de laisser entrer un joueur banni.
                 let ban = access::find(&self.db.lock(), &license, account.as_deref(), addr.ip());
+                // Pseudo d'un compte LEONX déjà venu : réservé à ce compte.
+                let owner = match &account {
+                    Some(_) => None,
+                    None => access::account_name_owner(&self.db.lock(), &name).unwrap_or_else(|e| {
+                        tracing::error!("pseudos des comptes illisibles : {e}");
+                        None
+                    }),
+                };
+                // Un joueur sans compte qui porte le nom de ce compte : il cède la place.
+                let impostor = account.as_ref().and_then(|_| {
+                    self.world().players.values().find(|p| p.account.is_none() && p.name.eq_ignore_ascii_case(&name)).map(|p| p.id)
+                });
                 let check = {
                     let w = self.world();
                     if let Err(e) = &ban {
@@ -442,9 +454,11 @@ impl Server {
                         || name.chars().any(|c| c.is_control() || matches!(c, '<' | '>'))
                     {
                         Err(format!("pseudo invalide (1 à {MAX_NAME_LEN} caractères, sans caractères spéciaux)"))
-                    } else if w.players.len() as u32 >= self.config.max_players {
+                    } else if owner.is_some() {
+                        Err(format!("le pseudo « {name} » est celui d'un compte LEONX : choisissez-en un autre, ou connectez-vous avec ce compte"))
+                    } else if (w.players.len() - usize::from(impostor.is_some())) as u32 >= self.config.max_players {
                         Err("serveur plein".to_string())
-                    } else if w.players.values().any(|p| p.name.eq_ignore_ascii_case(&name)) {
+                    } else if w.players.values().any(|p| p.name.eq_ignore_ascii_case(&name) && Some(p.id) != impostor) {
                         Err("ce pseudo est déjà utilisé".to_string())
                     } else {
                         Ok(())
@@ -456,6 +470,15 @@ impl Server {
                     return;
                 }
 
+                if let Some(other) = impostor {
+                    tracing::info!("#{other} cède le pseudo « {name} » à son compte LEONX");
+                    self.drop_player(other, &format!("le pseudo « {name} » est celui d'un compte LEONX qui vient de se connecter"), true);
+                }
+                if let Some(a) = &account {
+                    if let Err(e) = access::remember_account_name(&self.db.lock(), &name, a) {
+                        tracing::error!("pseudo du compte non retenu : {e}");
+                    }
+                }
                 let id = {
                     let mut w = self.world();
                     let id = w.allocate_id();
@@ -491,6 +514,7 @@ impl Server {
                             player_id: id,
                             server_name: self.config.name.clone(),
                             tick_rate: self.config.tick_rate,
+                            name: name.clone(),
                         },
                     );
                     let list = w.resource_list_msg();
@@ -501,11 +525,11 @@ impl Server {
                     w.send_loadout(id);
                     w.send_health(id, None);
                     w.send_voice_config(id);
-                    let others: Vec<(PlayerId, String)> =
-                        w.players.values().filter(|p| p.id != id).map(|p| (p.id, p.name.clone())).collect();
-                    for (other, other_name) in others {
-                        w.send(id, ServerMsg::PlayerJoined { id: other, name: other_name });
-                        w.send(other, ServerMsg::PlayerJoined { id, name: name.clone() });
+                    let others: Vec<(PlayerId, String, bool)> =
+                        w.players.values().filter(|p| p.id != id).map(|p| (p.id, p.name.clone(), p.account.is_some())).collect();
+                    for (other, other_name, other_verified) in others {
+                        w.send(id, ServerMsg::PlayerJoined { id: other, name: other_name, verified: other_verified });
+                        w.send(other, ServerMsg::PlayerJoined { id, name: name.clone(), verified: account.is_some() });
                     }
                     id
                 };

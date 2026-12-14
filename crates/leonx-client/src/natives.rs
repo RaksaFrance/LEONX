@@ -16,6 +16,8 @@ use tokio::sync::mpsc::UnboundedSender;
 
 pub struct RemotePlayer {
     pub name: String,
+    /// Connecté avec un compte LEONX.
+    pub verified: bool,
     pub pos: Vec3,
     pub heading: f32,
     /// Présent dans la dernière synchronisation (donc à portée).
@@ -250,7 +252,7 @@ impl Natives for ClientNatives {
                 .players
                 .iter()
                 .filter(|(_, p)| p.visible)
-                .map(|(id, p)| json!({ "id": id, "name": p.name, "pos": p.pos, "heading": p.heading }))
+                .map(|(id, p)| json!({ "id": id, "name": p.name, "verified": p.verified, "pos": p.pos, "heading": p.heading }))
                 .collect::<Vec<_>>())),
             "TriggerServerEvent" => {
                 #[derive(Deserialize)]

@@ -131,9 +131,12 @@ pub struct Window {
 const MAX_WINDOW_IMAGE: u64 = 8 * 1024 * 1024;
 
 pub async fn run(server: &str, name: &str, identity: &Identity, password: Option<&str>, audio: bool, account: AccountCtx, window: Option<Window>) -> anyhow::Result<()> {
-    let Session { incoming: mut srv_rx, out, player_id, server_name, link } =
+    let Session { incoming: mut srv_rx, out, player_id, server_name, link, name: given } =
         connect(server, name, identity, password, true, account.ticket.clone()).await?;
-    println!("Connecté à « {server_name} » ({server}) en tant que {name} (#{player_id}). Tapez !help.");
+    println!("Connecté à « {server_name} » ({server}) en tant que {given} (#{player_id}). Tapez !help.");
+    if given != name {
+        println!("(pseudo « {name} » remplacé par le nom de votre compte LEONX)");
+    }
     println!("Votre identifiant : {} (!id pour le revoir)", identity.license());
 
     let state = Arc::new(Mutex::new(ClientState {
@@ -401,13 +404,13 @@ impl Game {
                     }
                 }
             }
-            ServerMsg::PlayerJoined { id, name } => {
-                println!("→ {name} (#{id}) est là");
+            ServerMsg::PlayerJoined { id, name, verified } => {
+                println!("→ {name}{} (#{id}) est là", if verified { " ✓" } else { "" });
                 self.state.lock().unwrap().players.insert(
                     id,
-                    RemotePlayer { name: name.clone(), pos: Vec3::default(), heading: 0.0, visible: false },
+                    RemotePlayer { name: name.clone(), verified, pos: Vec3::default(), heading: 0.0, visible: false },
                 );
-                self.scripts.trigger("playerJoined", &json!({ "id": id, "name": name }));
+                self.scripts.trigger("playerJoined", &json!({ "id": id, "name": name, "verified": verified }));
             }
             ServerMsg::PlayerLeft { id } => {
                 let removed = {
@@ -1134,8 +1137,16 @@ impl Game {
         let out = self.state.lock().unwrap().out.clone();
         let msg = match text {
             "!quit" => return false,
+            "!joueurs" => {
+                let s = self.state.lock().unwrap();
+                println!("{} autre(s) joueur(s) (✓ : compte LEONX) :", s.players.len());
+                for (id, p) in &s.players {
+                    println!("  #{id} {}{}", p.name, if p.verified { " ✓" } else { "" });
+                }
+                return true;
+            }
             "!help" => {
-                println!("texte → chat | /cmd → commande | !event nom {{json}} → événement serveur | !scripts | !assets | !ping | !entities | !armes | !arme <nom> | !tirer … | !rafale … | !recharger | !foncer <m/s> | !stop | !cercle | !ui | !capture <f.png> | !clic <bouton> | !saisir <champ> <texte> | !echap | !parler <s> [radio|appel] [Hz|voix] | !parler-wav <f> | !micro-simule <s> [voix|rien] [bruit] [écho] | !traitement [on|off] | !echo on|off | !bruit <niveau> | !gain on|off | !enregistrer <f> <s> | !micro on|off|liste|ptt|vad | !ptt [canal] | !perte <%> | !volume <id> <%> | !placer <x> <y> [cap] [z] | !effets 3d|radio|murs|reverb|reflexions on|off | !effets ordre 1|2 | !mur <x1> <y1> <x2> <y2> [matière] | !porte <x1> <y1> <x2> <y2> [ouverture %] [matière] | !porte <id> <ouverture %> | !couloir <largeur> <x1> <y1> <x2> <y2> [<x3> <y3> …] | !escalier <x1> <y1> <z1> <x2> <y2> <z2> [largeur] | !dalle <x1> <y1> <x2> <y2> <z> | !cage <x> <y> <largeur> <longueur> <cap> <sol1> <sol2> [<sol3> …] | !piece <x1> <y1> <x2> <y2> <acoustique> | !murs [effacer] | !volradio <%> | !portee <n> | !voix | !id | !compte [creer <nom>|demande|accepter <code>|retirer <license>|secours <nom> <clé>] | !quit");
+                println!("texte → chat | /cmd → commande | !event nom {{json}} → événement serveur | !scripts | !assets | !ping | !entities | !armes | !arme <nom> | !tirer … | !rafale … | !recharger | !foncer <m/s> | !stop | !cercle | !ui | !capture <f.png> | !clic <bouton> | !saisir <champ> <texte> | !echap | !parler <s> [radio|appel] [Hz|voix] | !parler-wav <f> | !micro-simule <s> [voix|rien] [bruit] [écho] | !traitement [on|off] | !echo on|off | !bruit <niveau> | !gain on|off | !enregistrer <f> <s> | !micro on|off|liste|ptt|vad | !ptt [canal] | !perte <%> | !volume <id> <%> | !placer <x> <y> [cap] [z] | !effets 3d|radio|murs|reverb|reflexions on|off | !effets ordre 1|2 | !mur <x1> <y1> <x2> <y2> [matière] | !porte <x1> <y1> <x2> <y2> [ouverture %] [matière] | !porte <id> <ouverture %> | !couloir <largeur> <x1> <y1> <x2> <y2> [<x3> <y3> …] | !escalier <x1> <y1> <z1> <x2> <y2> <z2> [largeur] | !dalle <x1> <y1> <x2> <y2> <z> | !cage <x> <y> <largeur> <longueur> <cap> <sol1> <sol2> [<sol3> …] | !piece <x1> <y1> <x2> <y2> <acoustique> | !murs [effacer] | !volradio <%> | !portee <n> | !voix | !id | !joueurs | !compte [creer <nom>|demande|accepter <code>|retirer <license>|secours <nom> <clé>] | !quit");
                 return true;
             }
             // Outil de test : envoie une fausse position, comme un tricheur. Le

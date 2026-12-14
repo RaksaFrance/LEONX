@@ -252,8 +252,18 @@ communauté de serveurs (l'équivalent du compte Cfx.re de FiveM).
   vérifie avec la clé publique du service, sans l'appeler : un service en
   panne n'empêche pas d'entrer avec un ticket déjà délivré. Le ticket ne
   sert qu'avec la clé du PC pour lequel il a été délivré.
-- **En jeu**, le pseudo est le nom du compte. Le compte ne peut pas être
+- **En jeu, le pseudo est le nom du compte**, quel que soit le pseudo
+  demandé. Le serveur le renvoie au client, qui l'affiche (« pseudo
+  remplacé par le nom de votre compte LEONX »), et le launcher montre le
+  nom du compte à la place du champ pseudo. Le compte ne peut pas être
   connecté deux fois (depuis deux PC) en même temps.
+- **Pas d'usurpation de nom** : un serveur retient le pseudo de chaque
+  compte venu chez lui (casse ignorée). Ensuite, un joueur sans compte qui
+  prend ce pseudo est refusé. S'il était déjà en jeu avant la première
+  venue du compte, il est expulsé quand le compte arrive. Les joueurs avec
+  compte sont marqués ✓ (`!joueurs`, arrivée en jeu), `verified` dans
+  `/players.json`, et dans les scripts client (`playerJoined`,
+  `players()`).
 - **Côté serveur de jeu** :
   - bans, groupes et `perms` acceptent `account:…` ;
   - `ban <id>` d'un joueur qui a un compte bannit son PC **et son compte**,
@@ -285,7 +295,11 @@ personnage, et l'ancien PC se connecte sans compte. Dans le launcher, les
 mêmes étapes (création, code, retrait, secours, nom déjà pris) passent
 contre un vrai service ; les captures montrent la fenêtre sans compte, avec
 l'adresse reprise du serveur, puis avec le compte et ses PC ; le PC lié
-entre sur un serveur `required = true`, l'autre est refusé.
+entre sur un serveur `required = true`, l'autre est refusé. Pseudo : un
+joueur sans compte entré sous « Lea_e2e » est expulsé quand le compte
+Lea_e2e arrive (connecté avec `--name Pseudo`, il apparaît sous Lea_e2e) ;
+il est ensuite refusé sous « lea_E2E », et un autre joueur voit
+« Lea_e2e ✓ ».
 
 **Permissions** (équivalent des ACE de FiveM), dans `server.toml` :
 
@@ -1318,6 +1332,7 @@ Le futur client dans le jeu réutilisera le même moteur avec les natives de GTA
 - [x] Chiffrement de la connexion (TLS 1.3), empreinte du serveur retenue par le client
 - [x] Comptes LEONX centralisés (service `leonx-comptes`, sans mot de passe, tickets signés, PC liés par code, clé de secours)
 - [x] Comptes LEONX dans le launcher (créer, lier par code, gérer ses PC, secours ; serveurs à compte obligatoire)
+- [x] Nom du compte comme pseudo en jeu (réservé contre l'usurpation, joueurs avec compte marqués ✓)
 - [x] Entités et véhicules, propriété réseau, state bags
 - [x] Streaming d'assets (dossier `stream/`, téléchargement vérifié avec reprise, cache)
 - [x] PNJ : tâches répliquées, simulation par le joueur proche ou le serveur, santé et mort

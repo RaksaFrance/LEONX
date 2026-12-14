@@ -35,7 +35,33 @@ pub fn init(db: &Database) -> Result<(), String> {
         )",
         &Value::Null,
     )?;
+    // Pseudos des comptes LEONX déjà venus : réservés à leur compte.
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS leonx_account_names (
+            name TEXT PRIMARY KEY COLLATE NOCASE,
+            account TEXT NOT NULL
+        )",
+        &Value::Null,
+    )?;
     Ok(())
+}
+
+/// Retient que `name` est le pseudo du compte `account`. Les noms de
+/// compte sont uniques sur le service : un nom repris par un autre compte
+/// (l'ancien a été supprimé) change de propriétaire.
+pub fn remember_account_name(db: &Database, name: &str, account: &str) -> Result<(), String> {
+    db.execute(
+        "INSERT INTO leonx_account_names (name, account) VALUES (?1, ?2)
+         ON CONFLICT(name) DO UPDATE SET name = excluded.name, account = excluded.account",
+        &json!([name, account]),
+    )?;
+    Ok(())
+}
+
+/// Le compte à qui appartient ce pseudo (casse ignorée), s'il est déjà venu.
+pub fn account_name_owner(db: &Database, name: &str) -> Result<Option<String>, String> {
+    let v = db.query("SELECT account FROM leonx_account_names WHERE name = ?1", &json!([name]))?;
+    Ok(v.get(0).and_then(|r| r["account"].as_str()).map(str::to_string))
 }
 
 #[derive(Deserialize, Debug, Clone, PartialEq)]
@@ -214,6 +240,18 @@ mod tests {
         assert!(find(&db, L2, None, lo).unwrap().is_none());
         assert!(remove(&db, acc).unwrap());
         assert!(find(&db, L2, Some(acc), lo).unwrap().is_none());
+    }
+
+    #[test]
+    fn account_names_are_reserved() {
+        let db = db();
+        let (a, b) = ("account:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "account:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        assert_eq!(account_name_owner(&db, "Lea").unwrap(), None);
+        remember_account_name(&db, "Lea", a).unwrap();
+        assert_eq!(account_name_owner(&db, "lEA").unwrap().as_deref(), Some(a), "casse ignorée");
+        remember_account_name(&db, "LEA", b).unwrap();
+        assert_eq!(account_name_owner(&db, "lea").unwrap().as_deref(), Some(b));
+        assert_eq!(account_name_owner(&db, "Leo").unwrap(), None);
     }
 
     #[test]

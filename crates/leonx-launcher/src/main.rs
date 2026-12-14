@@ -286,8 +286,17 @@ impl eframe::App for Launcher {
                 ui.heading(RichText::new(APP_NAME).strong().color(Color32::from_rgb(255, 120, 200)));
                 ui.separator();
                 ui.label("Pseudo :");
-                if ui.add(egui::TextEdit::singleline(&mut self.settings.name).desired_width(160.0)).lost_focus() {
-                    self.settings.save(&self.settings_path);
+                match &self.account.account {
+                    // Avec un compte, les serveurs prennent son nom.
+                    Some(a) => {
+                        ui.label(RichText::new(&a.name).strong().color(Color32::LIGHT_GREEN))
+                            .on_hover_text("Le nom de votre compte LEONX : c'est votre pseudo sur les serveurs. Le pseudo libre ne sert que sans compte.");
+                    }
+                    None => {
+                        if ui.add(egui::TextEdit::singleline(&mut self.settings.name).desired_width(160.0)).lost_focus() {
+                            self.settings.save(&self.settings_path);
+                        }
+                    }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Tout rafraîchir").clicked() {

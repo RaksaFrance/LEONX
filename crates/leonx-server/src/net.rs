@@ -517,7 +517,7 @@ async fn info(State(world): State<Arc<Mutex<World>>>) -> Json<ServerInfo> {
 
 async fn players(State(world): State<Arc<Mutex<World>>>) -> Json<Vec<PlayerListEntry>> {
     let w = world.lock();
-    Json(w.players.values().map(|p| PlayerListEntry { id: p.id, name: p.name.clone() }).collect())
+    Json(w.players.values().map(|p| PlayerListEntry { id: p.id, name: p.name.clone(), verified: p.account.is_some() }).collect())
 }
 
 /// Sert un script client : `GET /client/<nom>.wasm`.

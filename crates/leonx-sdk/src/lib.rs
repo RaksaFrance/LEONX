@@ -629,6 +629,9 @@ pub mod client {
     pub struct NearbyPlayer {
         pub id: u32,
         pub name: String,
+        /// Connecté avec un compte LEONX.
+        #[serde(default)]
+        pub verified: bool,
         pub pos: Vec3,
         pub heading: f32,
     }
@@ -781,6 +784,9 @@ pub mod events {
     pub struct PlayerJoined {
         pub id: u32,
         pub name: String,
+        /// Connecté avec un compte LEONX (son pseudo est le nom du compte).
+        #[serde(default)]
+        pub verified: bool,
     }
 
     /// Client : un joueur a quitté la partie.

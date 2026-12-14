@@ -92,6 +92,8 @@ pub struct Session {
     pub out: mpsc::UnboundedSender<ClientMsg>,
     pub player_id: u32,
     pub server_name: String,
+    /// Le pseudo retenu par le serveur (le nom du compte LEONX s'il y en a un).
+    pub name: String,
     pub link: Arc<ClientConnection>,
 }
 
@@ -155,8 +157,8 @@ pub async fn connect(
         ServerMsg::Rejected { reason } => bail!("refusé : {reason}"),
         other => bail!("réponse inattendue : {other:?}"),
     }
-    let (player_id, server_name) = match read_msg::<ServerMsg, _>(&mut reader, MAX_FRAME_LEN).await?.context("connexion fermée")? {
-        ServerMsg::Welcome { player_id, server_name, .. } => (player_id, server_name),
+    let (player_id, server_name, given) = match read_msg::<ServerMsg, _>(&mut reader, MAX_FRAME_LEN).await?.context("connexion fermée")? {
+        ServerMsg::Welcome { player_id, server_name, name, .. } => (player_id, server_name, name),
         ServerMsg::Rejected { reason } => bail!("refusé : {reason}"),
         other => bail!("réponse inattendue : {other:?}"),
     };
@@ -206,7 +208,7 @@ pub async fn connect(
             }
         }
     });
-    Ok(Session { incoming, out, player_id, server_name, link })
+    Ok(Session { incoming, out, player_id, server_name, link, name: given })
 }
 
 fn main() -> anyhow::Result<()> {
@@ -219,7 +221,9 @@ fn main() -> anyhow::Result<()> {
     // client tourne à côté.
     let shared = Arc::new(Mutex::new(window::Shared::default()));
     let (tx, rx) = mpsc::unbounded_channel();
-    let title = format!("LEONX — {}", args.name);
+    // Avec un compte, le serveur donne le nom du compte comme pseudo.
+    let shown = account::load(&args.profile).filter(|s| !s.account.is_empty()).map(|s| s.name).unwrap_or_else(|| args.name.clone());
+    let title = format!("LEONX — {shown}");
     let game_shared = shared.clone();
     let client = std::thread::spawn(move || {
         let r = rt.block_on(async_main_window(args, game::Window { shared: game_shared.clone(), rx }));

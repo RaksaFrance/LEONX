@@ -19,7 +19,7 @@ use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Incrémenté à chaque changement incompatible du protocole.
-pub const PROTOCOL_VERSION: u32 = 12;
+pub const PROTOCOL_VERSION: u32 = 13;
 /// Port de jeu par défaut. Le port HTTP (infos du serveur) est `port + 1`.
 pub const DEFAULT_PORT: u16 = 30120;
 /// Taille maximale d'une trame envoyée par le serveur.
@@ -96,9 +96,12 @@ pub enum ClientMsg {
 /// Messages envoyés par le serveur au client.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub enum ServerMsg {
-    Welcome { player_id: PlayerId, server_name: String, tick_rate: u32 },
+    /// `name` : le pseudo retenu par le serveur (le nom du compte LEONX
+    /// s'il y en a un, sinon celui demandé).
+    Welcome { player_id: PlayerId, server_name: String, tick_rate: u32, name: String },
     Rejected { reason: String },
-    PlayerJoined { id: PlayerId, name: String },
+    /// `verified` : connecté avec un compte LEONX (pseudo = nom du compte).
+    PlayerJoined { id: PlayerId, name: String, verified: bool },
     PlayerLeft { id: PlayerId },
     /// Positions des joueurs et entités à portée.
     Snapshot { tick: u64, players: Vec<PlayerState>, entities: Vec<EntityPos> },
@@ -283,6 +286,9 @@ pub struct ServerInfo {
 pub struct PlayerListEntry {
     pub id: PlayerId,
     pub name: String,
+    /// Connecté avec un compte LEONX.
+    #[serde(default)]
+    pub verified: bool,
 }
 
 /// Lit une trame. Renvoie `Ok(None)` si la connexion est fermée proprement.
