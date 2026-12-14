@@ -89,6 +89,12 @@ impl Identity {
         license_of(&self.public_key())
     }
 
+    /// Signe des octets quelconques (tickets et demandes du service de
+    /// comptes : chacun a son propre préfixe, voir [`crate::account`]).
+    pub fn sign(&self, message: &[u8]) -> Vec<u8> {
+        self.key.sign(message).to_bytes().to_vec()
+    }
+
     pub fn sign_challenge(&self, nonce: &[u8; 32], binding: &[u8]) -> Vec<u8> {
         self.key.sign(&challenge_message(nonce, binding)).to_bytes().to_vec()
     }

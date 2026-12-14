@@ -34,6 +34,14 @@ max_speed = 150.0             # m/s : au-delà, la position est corrigée
 max_connections_per_ip = 8    # 127.0.0.1 exempté (tests, bots)
 send_queue = 512              # messages en attente par joueur avant déconnexion
 
+# --- Comptes LEONX (service leonx-comptes, voir comptes.toml) ---
+# Avec un compte, le joueur garde son personnage et ses droits sur tous ses
+# PC, et un bannissement vise tous ses PC. Identifiant : `account:…`.
+[accounts]
+public_key = ""           # clé publique du service (vide : comptes ignorés)
+required = false          # true : refuser les joueurs sans compte
+url = ""                  # adresse du service, indiquée aux joueurs refusés
+
 [rate_limit]
 messages_per_sec = 60.0
 messages_burst = 120.0

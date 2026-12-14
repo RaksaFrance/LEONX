@@ -551,6 +551,18 @@ impl Player {
         call("GetPlayerLicense", json!({ "id": self.0 })).unwrap_or_default()
     }
 
+    /// Compte LEONX du joueur (`account:…`), s'il en a un : le même sur tous
+    /// ses PC (voir le service `leonx-comptes`).
+    pub fn account(self) -> Option<String> {
+        call::<Option<String>>("GetPlayerAccount", json!({ "id": self.0 })).ok().flatten()
+    }
+
+    /// L'identifiant à utiliser pour sauvegarder : le compte s'il y en a un
+    /// (le joueur retrouve ses données sur un autre PC), sinon `license:…`.
+    pub fn identity(self) -> String {
+        self.account().unwrap_or_else(|| self.license())
+    }
+
     /// Le joueur a la permission `ace` (`IsPlayerAceAllowed`).
     pub fn is_allowed(self, ace: &str) -> bool {
         call("IsPlayerAceAllowed", json!({ "id": self.0, "ace": ace })).unwrap_or(false)
@@ -594,7 +606,7 @@ pub mod server {
         report(call::<Value>("TriggerClientEvent", json!({ "target": null, "name": event, "payload": payload })));
     }
 
-    /// Lève le bannissement d'un identifiant `license:…`. `Ok(false)` : il n'était pas banni.
+    /// Lève le bannissement d'un identifiant `license:…` ou d'un compte `account:…`. `Ok(false)` : il n'était pas banni.
     pub fn unban(license: &str) -> Result<bool, String> {
         call("UnbanPlayer", json!({ "license": license }))
     }
@@ -731,6 +743,16 @@ pub mod events {
         /// Identifiant stable (`license:…`).
         #[serde(default)]
         pub license: String,
+        /// Compte LEONX (`account:…`), s'il en a un.
+        #[serde(default)]
+        pub account: Option<String>,
+    }
+
+    impl PlayerJoining {
+        /// Le compte s'il y en a un, sinon `license:…` (voir `Player::identity`).
+        pub fn identity(&self) -> String {
+            self.account.clone().unwrap_or_else(|| self.license.clone())
+        }
     }
 
     #[derive(Deserialize, Debug, Clone)]
@@ -739,6 +761,8 @@ pub mod events {
         pub name: String,
         #[serde(default)]
         pub license: String,
+        #[serde(default)]
+        pub account: Option<String>,
         pub reason: String,
         /// Dernière position connue.
         #[serde(default)]

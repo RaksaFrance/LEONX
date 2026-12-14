@@ -415,11 +415,11 @@ impl Server {
 
     fn on_event(&mut self, ev: GameEvent) {
         match ev {
-            GameEvent::Join { name, license, addr, tx, reply } => {
+            GameEvent::Join { name, license, account, addr, tx, reply } => {
                 let name = name.trim().to_string();
                 // Bannissement : identifiant ou IP. En cas d'erreur de la base,
                 // on refuse plutôt que de laisser entrer un joueur banni.
-                let ban = access::find(&self.db.lock(), &license, addr.ip());
+                let ban = access::find(&self.db.lock(), &license, account.as_deref(), addr.ip());
                 let check = {
                     let w = self.world();
                     if let Err(e) = &ban {
@@ -428,10 +428,15 @@ impl Server {
                     } else if let Ok(Some(b)) = &ban {
                         tracing::info!("{name} ({license}) refusé : banni ({}, par {})", b.reason, b.banned_by);
                         Err(b.message())
-                    } else if self.config.whitelist && !w.perms.is_allowed(&license, "leonx.join") {
+                    } else if self.config.whitelist
+                        && !w.perms.is_allowed(&license, "leonx.join")
+                        && !account.as_ref().is_some_and(|a| w.perms.is_allowed(a, "leonx.join"))
+                    {
                         Err(format!("ce serveur est sur liste blanche. Votre identifiant : {license}"))
                     } else if w.players.values().any(|p| p.license == license) {
                         Err("cet identifiant est déjà connecté".to_string())
+                    } else if account.is_some() && w.players.values().any(|p| p.account == account) {
+                        Err("ce compte LEONX est déjà connecté (depuis un autre PC)".to_string())
                     } else if name.is_empty()
                         || name.chars().count() > MAX_NAME_LEN
                         || name.chars().any(|c| c.is_control() || matches!(c, '<' | '>'))
@@ -454,6 +459,9 @@ impl Server {
                 let id = {
                     let mut w = self.world();
                     let id = w.allocate_id();
+                    if let Some(a) = &account {
+                        w.perms.link(&license, a);
+                    }
                     let now = Instant::now();
                     w.players.insert(
                         id,
@@ -461,6 +469,7 @@ impl Server {
                             id,
                             name: name.clone(),
                             license: license.clone(),
+                            account: account.clone(),
                             addr,
                             pos: Default::default(),
                             heading: 0.0,
@@ -502,7 +511,7 @@ impl Server {
                 };
                 let _ = reply.send(Ok(id));
                 tracing::info!("{name} (#{id}, {license}) connecté depuis {addr}");
-                self.scripts.trigger("playerJoining", &json!({ "id": id, "name": name, "license": license }));
+                self.scripts.trigger("playerJoining", &json!({ "id": id, "name": name, "license": license, "account": account }));
             }
 
             GameEvent::Message { id, msg } => self.on_message(id, msg),
@@ -851,6 +860,7 @@ impl Server {
             }
             let removed = w.players.remove(&id);
             if let Some(p) = &removed {
+                w.perms.unlink(&p.license);
                 if kicked {
                     let _ = p.tx.try_send(ServerMsg::Kicked { reason: reason.to_string() });
                 }
@@ -862,7 +872,7 @@ impl Server {
             tracing::info!("{} (#{id}) déconnecté : {reason}", p.name);
             self.scripts.trigger(
                 "playerDropped",
-                &json!({ "id": id, "name": p.name, "license": p.license, "reason": reason, "pos": p.pos }),
+                &json!({ "id": id, "name": p.name, "license": p.license, "account": p.account, "reason": reason, "pos": p.pos }),
             );
         }
     }
@@ -978,7 +988,7 @@ impl Server {
             "tempban" => self.console_ban(rest, true),
             "unban" => match access::remove(&self.db.lock(), rest) {
                 Ok(true) => tracing::info!("{rest} n'est plus banni"),
-                Ok(false) => tracing::warn!("{rest} n'est pas banni (usage : unban <license:…>)"),
+                Ok(false) => tracing::warn!("{rest} n'est pas banni (usage : unban <license:…|account:…>)"),
                 Err(e) => tracing::error!("unban : {e}"),
             },
             "bans" => self.console_bans(),
@@ -1012,23 +1022,29 @@ impl Server {
         true
     }
 
-    /// `#id` d'un joueur connecté ou identifiant `license:…` (connecté ou non).
+    /// `#id` d'un joueur connecté, identifiant `license:…` ou compte
+    /// `account:…` (connecté ou non).
     fn find_target(&self, s: &str) -> Option<Target> {
         let w = self.world();
         if let Ok(id) = s.parse::<PlayerId>() {
             return w.players.get(&id).map(|p| Target {
                 license: p.license.clone(),
+                account: p.account.clone(),
                 name: p.name.clone(),
                 id: Some(id),
                 ip: Some(p.addr.ip()),
             });
         }
-        if !auth::is_license(s) {
+        let online = if auth::is_license(s) {
+            w.players.values().find(|p| p.license == s)
+        } else if leonx_protocol::account::is_account(s) {
+            w.players.values().find(|p| p.account.as_deref() == Some(s))
+        } else {
             return None;
-        }
-        let online = w.players.values().find(|p| p.license == s);
+        };
         Some(Target {
-            license: s.to_string(),
+            license: online.map(|p| p.license.clone()).unwrap_or_else(|| s.to_string()),
+            account: online.and_then(|p| p.account.clone()).or_else(|| leonx_protocol::account::is_account(s).then(|| s.to_string())),
             name: online.map(|p| p.name.clone()).unwrap_or_default(),
             id: online.map(|p| p.id),
             ip: online.map(|p| p.addr.ip()),
@@ -1037,9 +1053,9 @@ impl Server {
 
     fn console_ban(&mut self, rest: &str, temporary: bool) {
         let usage = if temporary {
-            "usage : tempban <id|license> <durée : 30m, 2h, 7d…> [raison]"
+            "usage : tempban <id|license|account> <durée : 30m, 2h, 7d…> [raison]"
         } else {
-            "usage : ban <id|license> [raison]"
+            "usage : ban <id|license|account> [raison]"
         };
         let mut parts = rest.splitn(if temporary { 3 } else { 2 }, ' ');
         let Some(target) = parts.next().and_then(|t| self.find_target(t)) else {
@@ -1054,19 +1070,17 @@ impl Server {
             None
         };
         let reason = parts.next().map(str::trim).filter(|r| !r.is_empty()).unwrap_or("banni par un administrateur");
-        let ban = access::NewBan {
-            license: &target.license,
-            name: &target.name,
-            ip: target.ip,
-            reason,
-            by: "console",
-            duration_secs: duration,
-        };
-        if let Err(e) = access::add(&self.db.lock(), ban) {
-            return tracing::error!("ban : {e}");
+        // Le PC et, s'il en a un, le compte (tous ses PC).
+        let keys: Vec<&String> = std::iter::once(&target.license).chain(target.account.as_ref()).filter(|k| auth::is_license(k) || leonx_protocol::account::is_account(k)).collect();
+        for key in &keys {
+            let ban = access::NewBan { license: key, name: &target.name, ip: target.ip, reason, by: "console", duration_secs: duration };
+            if let Err(e) = access::add(&self.db.lock(), ban) {
+                return tracing::error!("ban : {e}");
+            }
         }
         let how_long = duration.map(access::format_duration).unwrap_or_else(|| "définitivement".into());
-        tracing::info!("{} {} banni {how_long} : {reason}", target.name, target.license);
+        let ids: Vec<&str> = keys.iter().map(|k| k.as_str()).collect();
+        tracing::info!("{} {} banni {how_long} : {reason}", target.name, ids.join(" et "));
         if let Some(id) = target.id {
             let msg = match duration {
                 Some(d) => format!("banni pour {} : {reason}", access::format_duration(d)),
@@ -1098,8 +1112,10 @@ impl Server {
             return tracing::warn!("usage : group add|remove <id|license> <groupe>");
         };
         let Some(target) = self.find_target(who) else {
-            return tracing::warn!("joueur `{who}` introuvable (id d'un joueur connecté ou license:…)");
+            return tracing::warn!("joueur `{who}` introuvable (id d'un joueur connecté, license:… ou account:…)");
         };
+        // Les groupes d'un joueur qui a un compte vont à son compte (tous ses PC).
+        let target = Target { license: target.account.clone().unwrap_or(target.license), ..target };
         if !self.world().perms.group_exists(group) {
             let known: Vec<String> = self.world().perms.group_names().cloned().collect();
             return tracing::warn!("groupe `{group}` inconnu (groupes : {})", known.join(", "));
@@ -1171,7 +1187,10 @@ impl Server {
 
 /// Cible d'une commande d'administration.
 struct Target {
+    /// Identifiant du PC (ou celui donné, `license:…` ou `account:…`).
     license: String,
+    /// Compte LEONX du joueur, s'il en a un.
+    account: Option<String>,
     name: String,
     id: Option<PlayerId>,
     ip: Option<std::net::IpAddr>,

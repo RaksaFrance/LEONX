@@ -49,9 +49,31 @@ pub struct Config {
     pub streaming: crate::streaming::StreamingConfig,
     pub combat: crate::combat::CombatConfig,
     pub voice: crate::voice::VoiceConfig,
+    /// Comptes LEONX centralisés (service `leonx-comptes`).
+    pub accounts: AccountsConfig,
     /// Empreinte du certificat, calculée au démarrage (pas dans le fichier).
     #[serde(skip)]
     pub fingerprint: String,
+}
+
+/// Comptes LEONX : le joueur joint à sa connexion un ticket signé par le
+/// service de comptes, que le serveur vérifie avec sa clé publique.
+#[derive(Deserialize, Debug, Clone, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct AccountsConfig {
+    /// Clé publique du service (64 caractères hexadécimaux, affichée par
+    /// `leonx-comptes` au démarrage). Vide : les comptes sont ignorés.
+    pub public_key: String,
+    /// Refuser les joueurs sans compte LEONX.
+    pub required: bool,
+    /// Adresse du service, indiquée aux joueurs (pour créer un compte).
+    pub url: String,
+}
+
+impl AccountsConfig {
+    pub fn key(&self) -> Option<[u8; 32]> {
+        leonx_protocol::account::key_from_hex(self.public_key.trim())
+    }
 }
 
 /// Limites de débit par joueur (protection contre le flood).
@@ -124,6 +146,7 @@ impl Default for Config {
             streaming: Default::default(),
             combat: Default::default(),
             voice: Default::default(),
+            accounts: Default::default(),
             fingerprint: String::new(),
         }
     }
@@ -140,6 +163,12 @@ impl Config {
         cfg.tick_rate = cfg.tick_rate.clamp(1, 128);
         cfg.send_queue = cfg.send_queue.max(32);
         cfg.cull_distance = cfg.cull_distance.max(1.0);
+        if !cfg.accounts.public_key.trim().is_empty() && cfg.accounts.key().is_none() {
+            anyhow::bail!("[accounts] public_key : 64 caractères hexadécimaux attendus (clé affichée par leonx-comptes)");
+        }
+        if cfg.accounts.required && cfg.accounts.key().is_none() {
+            anyhow::bail!("[accounts] required = true demande la clé publique du service (public_key)");
+        }
         for issue in cfg.voice.sanitize() {
             tracing::warn!("{issue}");
         }

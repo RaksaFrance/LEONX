@@ -71,13 +71,14 @@ fn rows<T: for<'de> Deserialize<'de>>(v: Value) -> Result<Vec<T>, String> {
     serde_json::from_value(v).map_err(|e| e.to_string())
 }
 
-/// Bannissement en cours pour cet identifiant ou cette IP.
-pub fn find(db: &Database, license: &str, ip: IpAddr) -> Result<Option<Ban>, String> {
+/// Bannissement en cours pour cet identifiant, ce compte (`account:…`) ou
+/// cette IP.
+pub fn find(db: &Database, license: &str, account: Option<&str>, ip: IpAddr) -> Result<Option<Ban>, String> {
     let v = db.query(
         "SELECT license, name, ip, reason, banned_by, created, expires FROM leonx_bans
-         WHERE (license = ?1 OR (ip != '' AND ip = ?2)) AND (expires IS NULL OR expires > ?3)
+         WHERE (license = ?1 OR license = ?4 OR (ip != '' AND ip = ?2)) AND (expires IS NULL OR expires > ?3)
          LIMIT 1",
-        &json!([license, ip_key(Some(ip)), now()]),
+        &json!([license, ip_key(Some(ip)), now(), account.unwrap_or(license)]),
     )?;
     Ok(rows::<Ban>(v)?.into_iter().next())
 }
@@ -192,14 +193,27 @@ mod tests {
         let ban = NewBan { license: L1, name: "Tricheur", ip: Some(ip), reason: "cheat", by: "console", duration_secs: None };
         add(&db, ban).unwrap();
 
-        assert!(find(&db, L1, other_ip).unwrap().is_some(), "même clé, autre IP");
-        assert!(find(&db, L2, ip).unwrap().is_some(), "nouvelle clé, même IP");
-        assert!(find(&db, L2, other_ip).unwrap().is_none());
+        assert!(find(&db, L1, None, other_ip).unwrap().is_some(), "même clé, autre IP");
+        assert!(find(&db, L2, None, ip).unwrap().is_some(), "nouvelle clé, même IP");
+        assert!(find(&db, L2, None, other_ip).unwrap().is_none());
         assert_eq!(list(&db).unwrap().len(), 1);
 
         assert!(remove(&db, L1).unwrap());
         assert!(!remove(&db, L1).unwrap());
-        assert!(find(&db, L1, ip).unwrap().is_none());
+        assert!(find(&db, L1, None, ip).unwrap().is_none());
+    }
+
+    /// Un compte banni l'est sur tous ses PC, même avec une nouvelle clé.
+    #[test]
+    fn ban_by_account() {
+        let db = db();
+        let acc = "account:cccccccccccccccccccccccccccccccc";
+        let lo: IpAddr = "127.0.0.1".parse().unwrap();
+        add(&db, NewBan { license: acc, name: "A", ip: None, reason: "x", by: "c", duration_secs: None }).unwrap();
+        assert!(find(&db, L2, Some(acc), lo).unwrap().is_some(), "autre PC, même compte");
+        assert!(find(&db, L2, None, lo).unwrap().is_none());
+        assert!(remove(&db, acc).unwrap());
+        assert!(find(&db, L2, Some(acc), lo).unwrap().is_none());
     }
 
     #[test]
@@ -207,10 +221,10 @@ mod tests {
         let db = db();
         let lo: IpAddr = "127.0.0.1".parse().unwrap();
         add(&db, NewBan { license: L1, name: "A", ip: Some(lo), reason: "x", by: "c", duration_secs: None }).unwrap();
-        assert!(find(&db, L2, lo).unwrap().is_none());
+        assert!(find(&db, L2, None, lo).unwrap().is_none());
 
         db.execute("UPDATE leonx_bans SET expires = ?1", &json!([now() - 1])).unwrap();
-        assert!(find(&db, L1, lo).unwrap().is_none(), "bannissement expiré");
+        assert!(find(&db, L1, None, lo).unwrap().is_none(), "bannissement expiré");
     }
 
     #[test]

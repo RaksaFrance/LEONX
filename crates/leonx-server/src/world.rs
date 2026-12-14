@@ -15,6 +15,8 @@ pub struct Player {
     pub name: String,
     /// Identifiant stable (`license:…`), prouvé par signature à la connexion.
     pub license: String,
+    /// Compte LEONX (`account:…`), prouvé par ticket du service de comptes.
+    pub account: Option<String>,
     pub addr: SocketAddr,
     pub pos: Vec3,
     pub heading: f32,

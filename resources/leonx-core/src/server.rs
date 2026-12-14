@@ -61,10 +61,10 @@ pub fn start() {
     }
     // Resource (re)démarrée avec des joueurs déjà connectés.
     for p in server::players() {
-        load(p.id(), &p.license(), &p.name(), false);
+        load(p.id(), &p.identity(), &p.license(), &p.name(), false);
     }
 
-    on("playerJoining", |e: PlayerJoining| load(e.id, &e.license, &e.name, true));
+    on("playerJoining", |e: PlayerJoining| load(e.id, &e.identity(), &e.license, &e.name, true));
     on("playerDropped", |e: PlayerDropped| {
         if let Some(data) = PLAYERS.with(|p| p.borrow_mut().remove(&e.id)) {
             persist(&data, e.pos);
@@ -99,11 +99,25 @@ struct Row {
 
 /// `restore_pos` : seulement à la connexion, pas au redémarrage de la resource
 /// (sinon les joueurs en ligne seraient téléportés à leur dernière sauvegarde).
-fn load(id: u32, license: &str, name: &str, restore_pos: bool) {
+/// `identity` : le compte LEONX du joueur s'il en a un, sinon son
+/// `license:…` (celui du PC, `pc`). Le premier passage avec un compte reprend
+/// le personnage du PC.
+fn load(id: u32, identity: &str, pc: &str, name: &str, restore_pos: bool) {
+    let license = identity;
     if license.is_empty() {
         error(&format!("{name} (#{id}) sans identifiant : personnage non chargé"));
         Player(id).kick("Identifiant manquant.");
         return;
+    }
+    if identity != pc && !pc.is_empty() {
+        let moved = db::execute(
+            "UPDATE leonx_players SET license = ?1 WHERE license = ?2
+             AND NOT EXISTS (SELECT 1 FROM leonx_players WHERE license = ?1)",
+            [identity, pc],
+        );
+        if moved.is_ok_and(|r| r.changes > 0) {
+            info!("personnage de {name} rattaché à son compte : {pc} → {identity}");
+        }
     }
     let row = db::query_one::<Row>(
         "SELECT cash, bank, job, grade, inventory, x, y, z FROM leonx_players WHERE license = ?1",

@@ -55,6 +55,8 @@ struct Prepared {
 }
 
 struct Game {
+    account: AccountCtx,
+    identity: Identity,
     /// La fenêtre (`--fenetre`) et la version des panneaux qu'elle a vue.
     window: Option<(Arc<Mutex<crate::window::Shared>>, u64)>,
     window_label: String,
@@ -110,6 +112,15 @@ struct DownloadStats {
     last_print: Instant,
 }
 
+/// Le compte LEONX du profil (voir `crate::account`).
+pub struct AccountCtx {
+    pub profile: String,
+    /// Service de comptes connu (`--comptes` ou retenu avec le compte).
+    pub url: Option<String>,
+    /// Ticket pour cette connexion.
+    pub ticket: Option<leonx_protocol::account::SignedTicket>,
+}
+
 /// La fenêtre (`--fenetre`) vue de la boucle du client.
 pub struct Window {
     pub shared: Arc<Mutex<crate::window::Shared>>,
@@ -119,9 +130,9 @@ pub struct Window {
 /// Taille maximale d'une image streamée montrée dans la fenêtre.
 const MAX_WINDOW_IMAGE: u64 = 8 * 1024 * 1024;
 
-pub async fn run(server: &str, name: &str, identity: &Identity, password: Option<&str>, audio: bool, window: Option<Window>) -> anyhow::Result<()> {
+pub async fn run(server: &str, name: &str, identity: &Identity, password: Option<&str>, audio: bool, account: AccountCtx, window: Option<Window>) -> anyhow::Result<()> {
     let Session { incoming: mut srv_rx, out, player_id, server_name, link } =
-        connect(server, name, identity, password, true).await?;
+        connect(server, name, identity, password, true, account.ticket.clone()).await?;
     println!("Connecté à « {server_name} » ({server}) en tant que {name} (#{player_id}). Tapez !help.");
     println!("Votre identifiant : {} (!id pour le revoir)", identity.license());
 
@@ -182,6 +193,8 @@ pub async fn run(server: &str, name: &str, identity: &Identity, password: Option
         speaking: None,
         voice_stats: VoiceStats::default(),
         window: None,
+        account,
+        identity: Identity::from_secret(identity.secret()),
         window_label: format!("{name} sur « {server_name} » ({server})"),
     };
     let mut win_rx = match window {
@@ -700,6 +713,74 @@ impl Game {
 
     /// Ferme les panneaux des resources arrêtées ou en défaut : un script
     /// planté ne laisse jamais un menu bloqué à l'écran.
+    /// `!compte …` : créer un compte, lier ce PC à un compte, gérer ses PC.
+    fn account_command(&mut self, rest: &str) {
+        use crate::account as acc;
+        let Some(url) = self.account.url.clone() else {
+            println!("[compte] aucun service de comptes : relancez avec --comptes http://hôte:port");
+            return;
+        };
+        let parts: Vec<&str> = rest.split_whitespace().collect();
+        let id = &self.identity;
+        let profile = self.account.profile.clone();
+        let result: anyhow::Result<()> = (|| {
+            match parts[..] {
+                [] => {
+                    let v = acc::devices(&url, id)?;
+                    let saved = acc::Saved { url: url.clone(), account: v["account"].as_str().unwrap_or_default().into(), name: v["name"].as_str().unwrap_or_default().into() };
+                    acc::save(&profile, &saved)?;
+                    println!("[compte] {} ({}), appareils :", saved.name, saved.account);
+                    for d in v["devices"].as_array().into_iter().flatten() {
+                        let me = if d["id"] == v["current"] { " (ce PC)" } else { "" };
+                        println!(
+                            "  {}{me} : ajouté le {}, dernier ticket {}",
+                            d["id"].as_str().unwrap_or("?"),
+                            acc::date(d["added"].as_u64().unwrap_or(0)),
+                            acc::date(d["last_used"].as_u64().unwrap_or(0))
+                        );
+                    }
+                }
+                ["creer", name] => {
+                    let (saved, rescue) = acc::create(&url, id, name)?;
+                    acc::save(&profile, &saved)?;
+                    let path = acc::save_rescue(&saved.name, &rescue)?;
+                    println!("[compte] compte {} créé ({}).", saved.name, saved.account);
+                    println!("[compte] CLÉ DE SECOURS : {}", path.display());
+                    println!("[compte] Copiez ce fichier hors de ce PC (clé USB, papier), puis effacez-le d'ici : lui seul permet de reprendre le compte si vos PC sont perdus ou volés.");
+                    println!("[compte] Reconnectez-vous pour jouer avec ce compte.");
+                }
+                ["demande"] => {
+                    let code = acc::request(&url, id)?;
+                    // Le service est retenu : une fois le code accepté, le
+                    // prochain lancement prend son ticket tout seul.
+                    if acc::load(&profile).is_none() {
+                        acc::save(&profile, &acc::Saved { url: url.clone(), account: String::new(), name: String::new() })?;
+                    }
+                    println!("[compte] code : {code} (10 minutes). Sur un PC déjà lié à votre compte : !compte accepter {code}");
+                    println!("[compte] Puis reconnectez-vous ici.");
+                }
+                ["accepter", code] => {
+                    let added = acc::accept(&url, id, code)?;
+                    println!("[compte] appareil {added} ajouté au compte");
+                }
+                ["retirer", target] => {
+                    acc::remove(&url, id, target)?;
+                    println!("[compte] appareil {target} retiré du compte");
+                }
+                ["secours", name, key] => {
+                    let account = acc::recover(&url, id, name, key)?;
+                    acc::save(&profile, &acc::Saved { url: url.clone(), account: account.clone(), name: name.to_string() })?;
+                    println!("[compte] compte {name} ({account}) repris : ce PC est le seul lié, les autres sont retirés. Reconnectez-vous.");
+                }
+                _ => println!("usage : !compte | !compte creer <nom> | !compte demande | !compte accepter <code> | !compte retirer <license:…> | !compte secours <nom> <clé ou fichier>"),
+            }
+            Ok(())
+        })();
+        if let Err(e) = result {
+            println!("[compte] {e:#}");
+        }
+    }
+
     /// Fenêtre : applique un clic, une saisie ou Échap comme `!clic`,
     /// `!saisir` et `!echap`. Faux : la fenêtre est fermée, on quitte.
     fn on_window(&mut self, msg: crate::window::WinMsg) -> bool {
@@ -1054,7 +1135,7 @@ impl Game {
         let msg = match text {
             "!quit" => return false,
             "!help" => {
-                println!("texte → chat | /cmd → commande | !event nom {{json}} → événement serveur | !scripts | !assets | !ping | !entities | !armes | !arme <nom> | !tirer … | !rafale … | !recharger | !foncer <m/s> | !stop | !cercle | !ui | !capture <f.png> | !clic <bouton> | !saisir <champ> <texte> | !echap | !parler <s> [radio|appel] [Hz|voix] | !parler-wav <f> | !micro-simule <s> [voix|rien] [bruit] [écho] | !traitement [on|off] | !echo on|off | !bruit <niveau> | !gain on|off | !enregistrer <f> <s> | !micro on|off|liste|ptt|vad | !ptt [canal] | !perte <%> | !volume <id> <%> | !placer <x> <y> [cap] [z] | !effets 3d|radio|murs|reverb|reflexions on|off | !effets ordre 1|2 | !mur <x1> <y1> <x2> <y2> [matière] | !porte <x1> <y1> <x2> <y2> [ouverture %] [matière] | !porte <id> <ouverture %> | !couloir <largeur> <x1> <y1> <x2> <y2> [<x3> <y3> …] | !escalier <x1> <y1> <z1> <x2> <y2> <z2> [largeur] | !dalle <x1> <y1> <x2> <y2> <z> | !cage <x> <y> <largeur> <longueur> <cap> <sol1> <sol2> [<sol3> …] | !piece <x1> <y1> <x2> <y2> <acoustique> | !murs [effacer] | !volradio <%> | !portee <n> | !voix | !id | !quit");
+                println!("texte → chat | /cmd → commande | !event nom {{json}} → événement serveur | !scripts | !assets | !ping | !entities | !armes | !arme <nom> | !tirer … | !rafale … | !recharger | !foncer <m/s> | !stop | !cercle | !ui | !capture <f.png> | !clic <bouton> | !saisir <champ> <texte> | !echap | !parler <s> [radio|appel] [Hz|voix] | !parler-wav <f> | !micro-simule <s> [voix|rien] [bruit] [écho] | !traitement [on|off] | !echo on|off | !bruit <niveau> | !gain on|off | !enregistrer <f> <s> | !micro on|off|liste|ptt|vad | !ptt [canal] | !perte <%> | !volume <id> <%> | !placer <x> <y> [cap] [z] | !effets 3d|radio|murs|reverb|reflexions on|off | !effets ordre 1|2 | !mur <x1> <y1> <x2> <y2> [matière] | !porte <x1> <y1> <x2> <y2> [ouverture %] [matière] | !porte <id> <ouverture %> | !couloir <largeur> <x1> <y1> <x2> <y2> [<x3> <y3> …] | !escalier <x1> <y1> <z1> <x2> <y2> <z2> [largeur] | !dalle <x1> <y1> <x2> <y2> <z> | !cage <x> <y> <largeur> <longueur> <cap> <sol1> <sol2> [<sol3> …] | !piece <x1> <y1> <x2> <y2> <acoustique> | !murs [effacer] | !volradio <%> | !portee <n> | !voix | !id | !compte [creer <nom>|demande|accepter <code>|retirer <license>|secours <nom> <clé>] | !quit");
                 return true;
             }
             // Outil de test : envoie une fausse position, comme un tricheur. Le
@@ -1797,6 +1878,13 @@ impl Game {
             }
             "!id" => {
                 println!("Votre identifiant : {}", self.license);
+                if let Some(s) = crate::account::load(&self.account.profile) {
+                    println!("Votre compte LEONX : {} ({})", s.name, s.account);
+                }
+                return true;
+            }
+            _ if text == "!compte" || text.starts_with("!compte ") => {
+                self.account_command(text["!compte".len()..].trim());
                 return true;
             }
             "!scripts" => {

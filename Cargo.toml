@@ -10,6 +10,7 @@ members = [
     "crates/leonx-server",
     "crates/leonx-client",
     "crates/leonx-launcher",
+    "crates/leonx-accounts",
     "crates/xtask",
     "resources/*",
 ]

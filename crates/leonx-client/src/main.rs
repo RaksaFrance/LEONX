@@ -9,6 +9,7 @@
 //! Les scripts client publiés par le serveur sont téléchargés, vérifiés
 //! (SHA-256), mis en cache et exécutés dans le moteur WebAssembly isolé.
 
+mod account;
 mod assets;
 mod audio;
 mod game;
@@ -53,6 +54,36 @@ pub struct Args {
     /// (souris, clavier, Échap), en plus du terminal
     #[arg(long)]
     fenetre: bool,
+    /// Adresse du service de comptes LEONX (http://hôte:port), pour créer ou
+    /// lier un compte (`!compte`). Retenue ensuite avec le compte.
+    #[arg(long)]
+    comptes: Option<String>,
+}
+
+/// Le compte LEONX du profil : le service à utiliser, et un ticket pour
+/// cette connexion si ce PC est lié à un compte.
+fn account_ticket(args: &Args, identity: &Identity) -> (Option<String>, Option<leonx_protocol::account::SignedTicket>) {
+    let saved = account::load(&args.profile);
+    let Some(url) = args.comptes.clone().or_else(|| saved.as_ref().map(|s| s.url.clone())) else {
+        return (None, None);
+    };
+    match account::ticket(&url, identity) {
+        Ok((st, s)) => {
+            println!("Compte LEONX : {} ({})", s.name, s.account);
+            if saved.as_ref() != Some(&s) {
+                if let Err(e) = account::save(&args.profile, &s) {
+                    eprintln!("compte : {e:#}");
+                }
+            }
+            (Some(url), Some(st))
+        }
+        Err(e) => {
+            if saved.is_some_and(|s| !s.account.is_empty()) {
+                println!("Compte LEONX : pas de ticket ({e:#}) ; connexion sans compte.");
+            }
+            (Some(url), None)
+        }
+    }
 }
 
 pub struct Session {
@@ -79,6 +110,7 @@ pub async fn connect(
     identity: &Identity,
     password: Option<&str>,
     remember: bool,
+    ticket: Option<leonx_protocol::account::SignedTicket>,
 ) -> anyhow::Result<Session> {
     let addr = tokio::net::lookup_host(server)
         .await
@@ -116,6 +148,7 @@ pub async fn connect(
                 public_key: identity.public_key(),
                 signature: identity.sign_challenge(&nonce, &binding),
                 password: password.map(str::to_string),
+                ticket,
             };
             write_msg(&mut writer, &auth).await?;
         }
@@ -201,7 +234,9 @@ fn main() -> anyhow::Result<()> {
 async fn async_main_window(args: Args, window: game::Window) -> anyhow::Result<()> {
     init_logs();
     let identity = identity::load_or_create(&args.profile)?;
-    game::run(&args.server, &args.name, &identity, args.password.as_deref(), args.audio, Some(window)).await
+    let (url, ticket) = account_ticket(&args, &identity);
+    let acc = game::AccountCtx { profile: args.profile.clone(), url, ticket };
+    game::run(&args.server, &args.name, &identity, args.password.as_deref(), args.audio, acc, Some(window)).await
 }
 
 fn init_logs() {
@@ -220,7 +255,9 @@ async fn async_main(args: Args) -> anyhow::Result<()> {
     } else {
         init_logs();
         let identity = identity::load_or_create(&args.profile)?;
-        game::run(&args.server, &args.name, &identity, args.password.as_deref(), args.audio, None).await
+        let (url, ticket) = account_ticket(&args, &identity);
+        let acc = game::AccountCtx { profile: args.profile.clone(), url, ticket };
+        game::run(&args.server, &args.name, &identity, args.password.as_deref(), args.audio, acc, None).await
     }
 }
 
@@ -255,7 +292,7 @@ async fn run_bots(args: &Args) -> anyhow::Result<()> {
         tasks.push(tokio::spawn(async move {
             // Chaque bot a sa propre identité, jetable.
             let identity = Identity::generate();
-            let Session { mut incoming, out, link, .. } = match connect(&server, &name, &identity, password.as_deref(), false).await {
+            let Session { mut incoming, out, link, .. } = match connect(&server, &name, &identity, password.as_deref(), false, None).await {
                 Ok(s) => s,
                 Err(e) => {
                     eprintln!("{name} : {e:#}");

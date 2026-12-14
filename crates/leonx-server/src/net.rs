@@ -54,6 +54,8 @@ pub enum GameEvent {
     Join {
         name: String,
         license: String,
+        /// Compte LEONX prouvé par ticket (`account:…`).
+        account: Option<String>,
         addr: SocketAddr,
         tx: mpsc::Sender<ServerMsg>,
         reply: oneshot::Sender<Result<PlayerId, String>>,
@@ -210,14 +212,28 @@ fn same_secret(a: &str, b: &str) -> bool {
     Sha256::digest(a.as_bytes()) == Sha256::digest(b.as_bytes())
 }
 
-/// `Hello` → `Challenge` → `Auth`. Renvoie le pseudo et l'identifiant prouvé.
+/// Un joueur authentifié.
+#[derive(Debug, PartialEq)]
+struct Authed {
+    /// Pseudo (le nom du compte, s'il en a un).
+    name: String,
+    license: String,
+    account: Option<String>,
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// `Hello` → `Challenge` → `Auth`. Renvoie le joueur prouvé.
 /// `binding` : valeur de la session chiffrée, que le client doit avoir signée.
 async fn handshake<R, W>(
     rd: &mut R,
     wr: &mut W,
     password: &str,
+    accounts: &crate::config::AccountsConfig,
     binding: &[u8],
-) -> anyhow::Result<Result<(String, String), Refusal>>
+) -> anyhow::Result<Result<Authed, Refusal>>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -235,7 +251,7 @@ where
     let password_required = !password.is_empty();
     write_msg(wr, &ServerMsg::Challenge { nonce, password: password_required }).await?;
 
-    let Some(ClientMsg::Auth { public_key, signature, password: given }) =
+    let Some(ClientMsg::Auth { public_key, signature, password: given, ticket }) =
         read_msg::<ClientMsg, _>(rd, MAX_CLIENT_FRAME_LEN).await?
     else {
         anyhow::bail!("réponse au défi attendue");
@@ -247,7 +263,23 @@ where
     if password_required && !same_secret(given.as_deref().unwrap_or(""), password) {
         return Ok(Err(Refusal { reason: "mot de passe incorrect".into(), slow_down: true }));
     }
-    Ok(Ok((name, license)))
+    // Compte LEONX : le ticket doit être signé par le service, pour la clé
+    // qui vient de signer le défi.
+    let account = match (accounts.key(), ticket) {
+        (Some(key), Some(st)) => match leonx_protocol::account::verify_ticket(&st, &key, &public_key, unix_now()) {
+            Ok(t) => Some(t),
+            Err(e) => return Ok(Err(Refusal::new(format!("compte LEONX refusé : {e}")))),
+        },
+        _ => None,
+    };
+    if accounts.required && account.is_none() {
+        let url = if accounts.url.is_empty() { String::new() } else { format!(" (service : {})", accounts.url) };
+        return Ok(Err(Refusal::new(format!("ce serveur demande un compte LEONX{url}"))));
+    }
+    Ok(Ok(match account {
+        Some(t) => Authed { name: t.name, license, account: Some(t.account) },
+        None => Authed { name, license, account: None },
+    }))
 }
 
 /// Ce que les tâches de lecture remettent à la boucle de la connexion.
@@ -281,8 +313,8 @@ async fn handle_connection(
         Ok(streams) => streams?,
     };
 
-    let auth = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake(&mut rd, &mut wr, &config.password, &binding)).await;
-    let (name, license) = match auth {
+    let auth = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake(&mut rd, &mut wr, &config.password, &config.accounts, &binding)).await;
+    let Authed { name, license, account } = match auth {
         Err(_) => anyhow::bail!("délai de connexion dépassé"),
         Ok(Err(e)) => return Err(e),
         Ok(Ok(Ok(v))) => v,
@@ -300,7 +332,7 @@ async fn handle_connection(
 
     let (tx, mut out_rx) = mpsc::channel::<ServerMsg>(config.send_queue);
     let (reply_tx, reply_rx) = oneshot::channel();
-    events.send(GameEvent::Join { name, license, addr, tx, reply: reply_tx })?;
+    events.send(GameEvent::Join { name, license, account, addr, tx, reply: reply_tx })?;
     let id = match reply_rx.await? {
         Ok(id) => id,
         Err(reason) => {
@@ -676,12 +708,13 @@ mod handshake_tests {
         password: &str,
         protocol: u32,
         answer: impl FnOnce([u8; 32]) -> ClientMsg,
-    ) -> Result<(String, String), Refusal> {
+    ) -> Result<Authed, Refusal> {
         let (client, server) = tokio::io::duplex(64 * 1024);
         let (mut srd, mut swr) = tokio::io::split(server);
         let (mut crd, mut cwr) = tokio::io::split(client);
         let pw = password.to_string();
-        let srv = tokio::spawn(async move { handshake(&mut srd, &mut swr, &pw, &BINDING).await.unwrap() });
+        let accounts = ACCOUNTS.with(|a| a.borrow().clone());
+        let srv = tokio::spawn(async move { handshake(&mut srd, &mut swr, &pw, &accounts, &BINDING).await.unwrap() });
 
         write_msg(&mut cwr, &ClientMsg::Hello { protocol, name: "Alice".into() }).await.unwrap();
         if protocol == PROTOCOL_VERSION {
@@ -698,14 +731,48 @@ mod handshake_tests {
 
     fn signed<'a>(id: &'a Identity, password: Option<&str>) -> impl FnOnce([u8; 32]) -> ClientMsg + 'a {
         let password = password.map(str::to_string);
-        move |nonce| ClientMsg::Auth { public_key: id.public_key(), signature: id.sign_challenge(&nonce, &BINDING), password }
+        move |nonce| ClientMsg::Auth { public_key: id.public_key(), signature: id.sign_challenge(&nonce, &BINDING), password, ticket: None }
+    }
+
+    thread_local! {
+        /// Configuration des comptes pour le prochain `run` de ce fil.
+        static ACCOUNTS: std::cell::RefCell<crate::config::AccountsConfig> = Default::default();
+    }
+
+    fn with_ticket<'a>(id: &'a Identity, ticket: Option<leonx_protocol::account::SignedTicket>) -> impl FnOnce([u8; 32]) -> ClientMsg + 'a {
+        move |nonce| ClientMsg::Auth { public_key: id.public_key(), signature: id.sign_challenge(&nonce, &BINDING), password: None, ticket }
+    }
+
+    /// Un ticket du service : le nom du compte devient le pseudo ; un ticket
+    /// d'un autre service, d'un autre appareil ou expiré est refusé ; sans
+    /// ticket, refusé seulement si le serveur exige un compte.
+    #[tokio::test(flavor = "current_thread")]
+    async fn account_tickets() {
+        use leonx_protocol::account::{new_account_id, sign_ticket, Ticket};
+        let (service, pc) = (Identity::generate(), Identity::generate());
+        let now = unix_now();
+        let account = new_account_id();
+        let t = |device: &Identity, expires: u64| Ticket { account: account.clone(), name: "Alice_92".into(), device: device.public_key(), issued: now - 10, expires };
+        ACCOUNTS.with(|a| *a.borrow_mut() = crate::config::AccountsConfig { public_key: leonx_protocol::account::hex(&service.public_key()), required: false, url: "http://comptes".into() });
+        let ok = run("", PROTOCOL_VERSION, with_ticket(&pc, Some(sign_ticket(&service, &t(&pc, now + 3600))))).await.unwrap();
+        assert_eq!(ok, Authed { name: "Alice_92".into(), license: pc.license(), account: Some(account.clone()) });
+        let fake = run("", PROTOCOL_VERSION, with_ticket(&pc, Some(sign_ticket(&Identity::generate(), &t(&pc, now + 3600))))).await.unwrap_err();
+        assert!(fake.reason.contains("compte LEONX refusé"), "{}", fake.reason);
+        let other = Identity::generate();
+        assert!(run("", PROTOCOL_VERSION, with_ticket(&pc, Some(sign_ticket(&service, &t(&other, now + 3600))))).await.is_err(), "ticket d'un autre PC");
+        assert!(run("", PROTOCOL_VERSION, with_ticket(&pc, Some(sign_ticket(&service, &t(&pc, now - 1))))).await.is_err(), "expiré");
+        assert_eq!(run("", PROTOCOL_VERSION, with_ticket(&pc, None)).await.unwrap().account, None);
+        ACCOUNTS.with(|a| a.borrow_mut().required = true);
+        let r = run("", PROTOCOL_VERSION, with_ticket(&pc, None)).await.unwrap_err();
+        assert!(r.reason.contains("demande un compte LEONX (service : http://comptes)"), "{}", r.reason);
+        ACCOUNTS.with(|a| *a.borrow_mut() = Default::default());
     }
 
     #[tokio::test]
     async fn valid_signature_gives_license() {
         let id = Identity::generate();
         let got = run("", PROTOCOL_VERSION, signed(&id, None)).await;
-        assert_eq!(got, Ok(("Alice".to_string(), id.license())));
+        assert_eq!(got.map(|a| (a.name, a.license)), Ok(("Alice".to_string(), id.license())));
     }
 
     #[tokio::test]
@@ -716,6 +783,7 @@ mod handshake_tests {
             public_key: victim.public_key(),
             signature: attacker.sign_challenge(&nonce, &BINDING),
             password: None,
+            ticket: None,
         })
         .await;
         assert!(got.unwrap_err().reason.contains("authentification refusée"));
@@ -730,6 +798,7 @@ mod handshake_tests {
             public_key: id.public_key(),
             signature: id.sign_challenge(&nonce, &[8; 32]),
             password: None,
+            ticket: None,
         })
         .await;
         assert!(got.unwrap_err().reason.contains("authentification refusée"));

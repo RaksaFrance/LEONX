@@ -1,0 +1,13 @@
+# Configuration du service de comptes LEONX (`leonx-comptes comptes.toml`).
+#
+# Un seul service pour toute une communauté de serveurs : les joueurs y
+# créent un compte (sans mot de passe : les clés de leurs PC), et les
+# serveurs de jeu vérifient les tickets avec sa clé publique, affichée au
+# démarrage (à mettre dans server.toml, [accounts] public_key).
+
+bind = "0.0.0.0"
+port = 30200                  # HTTP (TCP) : à ouvrir, ou derrière un proxy HTTPS
+database = "leonx-comptes.db" # comptes et appareils (SQLite) : à sauvegarder
+key = "leonx-comptes.key"     # clé du service, créée au 1er lancement : à garder et sauvegarder
+ticket_hours = 24             # durée de vie d'un ticket
+max_devices = 10              # PC par compte, au plus

@@ -92,6 +92,11 @@ impl Natives for ServerNatives {
                 require(&w, id)?;
                 Ok(json!(w.players[&id].license))
             }
+            "GetPlayerAccount" => {
+                let Id { id } = args(a)?;
+                require(&w, id)?;
+                Ok(json!(w.players[&id].account))
+            }
             "IsPlayerAceAllowed" => {
                 #[derive(Deserialize)]
                 struct A {
@@ -558,17 +563,20 @@ impl ServerNatives {
             by: String,
         }
         let A { id, reason, duration_secs, by } = args(a)?;
-        let (license, name, ip) = {
+        let (license, account, name, ip) = {
             let w = self.world.lock();
             require(&w, id)?;
             let p = &w.players[&id];
-            (p.license.clone(), p.name.clone(), p.addr.ip())
+            (p.license.clone(), p.account.clone(), p.name.clone(), p.addr.ip())
         };
         let by = if by.is_empty() { resource.to_string() } else { format!("{by} via {resource}") };
-        crate::access::add(
-            &self.db.lock(),
-            crate::access::NewBan { license: &license, name: &name, ip: Some(ip), reason: &reason, by: &by, duration_secs },
-        )?;
+        // Le PC et, s'il en a un, le compte (tous ses PC).
+        for key in std::iter::once(&license).chain(account.as_ref()) {
+            crate::access::add(
+                &self.db.lock(),
+                crate::access::NewBan { license: key, name: &name, ip: Some(ip), reason: &reason, by: &by, duration_secs },
+            )?;
+        }
         tracing::warn!("{name} ({license}) banni par {by} : {reason}");
         let msg = match duration_secs {
             Some(d) => format!("banni pour {} : {reason}", crate::access::format_duration(d)),

@@ -51,6 +51,8 @@ pub struct Permissions {
     config_members: BTreeMap<String, BTreeSet<String>>,
     /// Membres enregistrés en base (console `group add`).
     stored_members: BTreeMap<String, BTreeSet<String>>,
+    /// Joueurs connectés avec un compte : identifiant du PC → compte.
+    links: BTreeMap<String, String>,
 }
 
 /// `pattern` accorde-t-il `ace` ?
@@ -76,8 +78,8 @@ impl Permissions {
         }
         let mut config_members: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for (license, list) in &cfg.players {
-            if !leonx_protocol::auth::is_license(license) {
-                tracing::warn!("permissions : `{license}` n'est pas un identifiant valide (license:<40 hex>)");
+            if !leonx_protocol::auth::is_license(license) && !leonx_protocol::account::is_account(license) {
+                tracing::warn!("permissions : `{license}` n'est pas un identifiant valide (license:<40 hex> ou account:<32 hex>)");
             }
             for g in list {
                 if !groups.contains_key(g) {
@@ -86,7 +88,7 @@ impl Permissions {
                 config_members.entry(license.clone()).or_default().insert(g.clone());
             }
         }
-        Self { groups, config_members, stored_members: BTreeMap::new() }
+        Self { groups, config_members, stored_members: BTreeMap::new(), links: BTreeMap::new() }
     }
 
     pub fn group_exists(&self, group: &str) -> bool {
@@ -121,12 +123,26 @@ impl Permissions {
         self.config_members.get(license).is_some_and(|s| s.contains(group))
     }
 
-    /// Groupes directs du joueur, `everyone` compris.
+    /// Le joueur `license` (connecté) a le compte `account` : il a aussi
+    /// les groupes du compte.
+    pub fn link(&mut self, license: &str, account: &str) {
+        self.links.insert(license.to_string(), account.to_string());
+    }
+
+    pub fn unlink(&mut self, license: &str) {
+        self.links.remove(license);
+    }
+
+    /// Groupes directs du joueur (ceux de son identifiant et de son compte),
+    /// `everyone` compris.
     pub fn groups_of(&self, license: &str) -> BTreeSet<String> {
         let mut set = BTreeSet::from([EVERYONE.to_string()]);
+        let ids = [Some(license), self.links.get(license).map(String::as_str)];
         for members in [&self.config_members, &self.stored_members] {
-            if let Some(g) = members.get(license) {
-                set.extend(g.iter().cloned());
+            for id in ids.iter().flatten() {
+                if let Some(g) = members.get(*id) {
+                    set.extend(g.iter().cloned());
+                }
             }
         }
         set
@@ -198,6 +214,20 @@ mod tests {
         assert!(!ace_matches("command.kick", "command.kickall"));
         assert!(!ace_matches("command.kick", "command"));
         assert!(ace_matches("*", "anything.at.all"));
+    }
+
+    #[test]
+    fn account_groups_follow_the_player() {
+        const ACC: &str = "account:cccccccccccccccccccccccccccccccc";
+        let mut p = perms();
+        assert!(!p.is_allowed(BOB, "command.tp"));
+        p.add_stored(ACC, "moderator");
+        assert!(!p.is_allowed(BOB, "command.tp"), "pas encore lié");
+        p.link(BOB, ACC);
+        assert!(p.is_allowed(BOB, "command.tp"), "les groupes du compte, sur ce PC");
+        assert!(p.is_allowed(ACC, "command.tp"));
+        p.unlink(BOB);
+        assert!(!p.is_allowed(BOB, "command.tp"));
     }
 
     #[test]

@@ -42,7 +42,7 @@ pub fn start() {
             Ok(false) => c.reply("Cet identifiant n'est pas banni."),
             Err(e) => c.reply(&format!("Erreur : {e}")),
         },
-        None => c.reply("Usage : /unban <license:…>"),
+        None => c.reply("Usage : /unban <license:…|account:…>"),
     });
 
     command_restricted("goto", |c| {
@@ -71,7 +71,7 @@ pub fn start() {
 
     command_restricted("groupes", |c| {
         let Some(target) = target(&c, 0).or(c.player()) else { return c.reply("Usage : /groupes <id>") };
-        c.reply(&format!("{} : {} ({})", target.name(), target.groups().join(", "), target.license()));
+        c.reply(&format!("{} : {} ({})", target.name(), target.groups().join(", "), target.identity()));
     });
 
     info!("leonx-admin prêt");

@@ -10,6 +10,7 @@
 //! et `Welcome` / `Rejected` les deux premières de [`ServerMsg`], pour que
 //! deux versions différentes puissent au moins se dire qu'elles le sont.
 
+pub mod account;
 pub mod auth;
 pub mod ped;
 
@@ -18,7 +19,7 @@ use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Incrémenté à chaque changement incompatible du protocole.
-pub const PROTOCOL_VERSION: u32 = 11;
+pub const PROTOCOL_VERSION: u32 = 12;
 /// Port de jeu par défaut. Le port HTTP (infos du serveur) est `port + 1`.
 pub const DEFAULT_PORT: u16 = 30120;
 /// Taille maximale d'une trame envoyée par le serveur.
@@ -67,7 +68,9 @@ pub enum ClientMsg {
     ServerEvent { name: String, payload: String },
     Ping { t: u64 },
     /// Réponse au défi `ServerMsg::Challenge` (voir [`auth`]).
-    Auth { public_key: [u8; 32], signature: Vec<u8>, password: Option<String> },
+    /// `ticket` : ticket du service de comptes (voir [`account`]), si le
+    /// joueur a un compte LEONX.
+    Auth { public_key: [u8; 32], signature: Vec<u8>, password: Option<String>, ticket: Option<account::SignedTicket> },
     /// Positions des entités dont ce client est propriétaire réseau (refusées
     /// sinon) : toutes en un message, [`MAX_ENTITY_POSITIONS`] au plus.
     EntityPositions { list: Vec<EntityPos> },
@@ -337,7 +340,7 @@ mod tests {
             ClientMsg::Hello { protocol: PROTOCOL_VERSION, name: "Alice".into() },
             ClientMsg::Position { pos: Vec3::new(1.0, 2.0, 3.0), heading: 90.0 },
             ClientMsg::ServerEvent { name: "x".into(), payload: r#"{"a":1}"#.into() },
-            ClientMsg::Auth { public_key: [3; 32], signature: vec![1; 64], password: Some("pw".into()) },
+            ClientMsg::Auth { public_key: [3; 32], signature: vec![1; 64], password: Some("pw".into()), ticket: None },
         ];
         let mut buf = Vec::new();
         for m in &msgs {

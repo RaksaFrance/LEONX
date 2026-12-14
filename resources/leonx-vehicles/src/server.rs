@@ -19,7 +19,7 @@ pub fn start() {
         let Some(p) = c.player() else { return c.reply("Commande réservée aux joueurs.") };
         let model = c.args.first().map(String::as_str).unwrap_or("sultan");
         let Some(pos) = p.position() else { return };
-        let license = p.license();
+        let license = p.identity();
 
         // Remplace le véhicule précédent du joueur.
         if let Some(old) = SPAWNED.with(|s| s.borrow_mut().remove(&license)) {
@@ -68,7 +68,7 @@ pub fn start() {
         });
         let Some(v) = target else { return c.reply("Aucun véhicule à proximité.") };
         let owner: Option<String> = v.state().get("owner");
-        if owner.as_deref() != Some(p.license().as_str()) && !p.is_allowed("leonx.vehicles.anylock") {
+        if owner.as_deref() != Some(p.identity().as_str()) && !p.is_allowed("leonx.vehicles.anylock") {
             return c.reply("Ce n'est pas votre véhicule.");
         }
         let locked = !v.is_locked();
@@ -87,7 +87,7 @@ pub fn start() {
 
     // Un joueur qui part emporte son véhicule.
     on("playerDropped", |e: PlayerDropped| {
-        if let Some(v) = SPAWNED.with(|s| s.borrow_mut().remove(&e.license)) {
+        if let Some(v) = SPAWNED.with(|s| s.borrow_mut().remove(&e.account.clone().unwrap_or_else(|| e.license.clone()))) {
             v.delete();
             global_state().set("vehicles", SPAWNED.with(|s| s.borrow().len()));
         }

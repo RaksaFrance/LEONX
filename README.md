@@ -216,6 +216,62 @@ liée à la session chiffrée (voir « Réseau » plus bas).
 Le joueur voit son identifiant à la connexion et avec `!id`. Pour tester
 plusieurs comptes sur un même PC : `leonx-client --profile bob`.
 
+**Comptes LEONX.** Sans compte, l'identité d'un joueur est la clé de son PC :
+sur un autre PC, il repart de zéro. Un **compte LEONX** regroupe les clés de
+tous ses PC. Il est tenu par le service `leonx-comptes`, un seul pour toute une
+communauté de serveurs (l'équivalent du compte Cfx.re de FiveM).
+
+- **Pas de mot de passe.** Chaque demande au service est signée par la clé du
+  PC. Rien de secret ne passe sur le réseau, et il n'y a pas de mot de passe
+  à voler ni à deviner.
+- **Créer un compte** : `!compte creer <nom>` (client lancé avec
+  `--comptes http://hôte:port`). Le client écrit aussi une **clé de
+  secours** (`secours-<nom>.key`), à copier hors du PC puis à effacer.
+- **Ajouter un PC**, comme pour WhatsApp Web :
+  1. sur le nouveau PC, `!compte demande` donne un code (valable 10 minutes) ;
+  2. sur un PC déjà lié, `!compte accepter <code>`.
+
+  Le code seul ne sert à rien : il faut la signature d'un PC déjà lié.
+- **Gérer ses PC** : `!compte` liste les PC du compte, et
+  `!compte retirer <license:…>` en retire un. 10 PC au plus par compte.
+- **PC perdu ou volé** : `!compte secours <nom> <clé de secours>` lie ce PC
+  et retire tous les autres.
+- **À la connexion**, le client demande au service un **ticket signé**
+  (valable 24 h) et le joint à sa réponse au défi. Le serveur de jeu le
+  vérifie avec la clé publique du service, sans l'appeler : un service en
+  panne n'empêche pas d'entrer avec un ticket déjà délivré. Le ticket ne
+  sert qu'avec la clé du PC pour lequel il a été délivré.
+- **En jeu**, le pseudo est le nom du compte. Le compte ne peut pas être
+  connecté deux fois (depuis deux PC) en même temps.
+- **Côté serveur de jeu** :
+  - bans, groupes et `perms` acceptent `account:…` ;
+  - `ban <id>` d'un joueur qui a un compte bannit son PC **et son compte**,
+    donc tous ses PC ;
+  - `group add <id>` donne le groupe au compte ;
+  - pour les scripts, `player.account()` donne le compte et
+    `player.identity()` donne le compte s'il y en a un, sinon `license:…`
+    (à utiliser pour sauvegarder) ;
+  - `leonx-core` rattache le personnage d'un PC au compte à la première
+    connexion avec ce compte.
+
+```toml
+# server.toml
+[accounts]
+public_key = "721c…3221"   # affichée par leonx-comptes au démarrage
+required = false            # true : refuser les joueurs sans compte
+url = "http://comptes.exemple.fr:30200"
+```
+
+Service : `leonx-comptes comptes.toml` (voir [comptes.toml](comptes.toml)).
+Il garde ses comptes dans SQLite et limite les demandes par adresse IP :
+5 créations et 5 secours par heure, 20 demandes de code par heure.
+
+Essai : un compte créé sur un PC, puis lié à un second PC par code. Les deux
+PC retrouvent le même personnage (1277 $ après un don de 777 $ sur l'un). Une
+seconde connexion simultanée est refusée. `ban account:…` refuse les deux
+PC. Après `!compte secours` depuis un troisième PC, celui-ci retrouve le
+personnage, et l'ancien PC se connecte sans compte.
+
 **Permissions** (équivalent des ACE de FiveM), dans `server.toml` :
 
 ```toml
@@ -259,8 +315,11 @@ La resource `leonx-admin` donne les mêmes outils en jeu aux joueurs autorisés 
 `/groupes`. Un joueur ayant `leonx.immune` ne peut être sanctionné que depuis la console.
 
 **Limites actuelles.**
-- L'identité est une clé par PC, sans compte central : un joueur banni peut
-  créer une nouvelle clé. Le bannissement vise donc aussi son IP (sauf 127.0.0.1).
+- Sans compte LEONX, l'identité est une clé par PC : un joueur banni peut
+  créer une nouvelle clé. Le bannissement vise donc aussi son IP (sauf
+  127.0.0.1). Avec un compte, il vise tous ses PC. Mais créer un autre compte
+  reste gratuit : le service ne limite les créations que par adresse IP.
+  Pour s'en protéger, mettez `required = true` et bannissez les comptes.
 - La première connexion à un serveur fait confiance à son empreinte (comme SSH) :
   sur un réseau piégé dès ce moment-là, le joueur peut tomber sur un faux serveur.
   Comparez l'empreinte avec celle donnée par l'administrateur (le launcher l'affiche).
@@ -1186,6 +1245,7 @@ crates/
   leonx-script-host   moteur de scripts : wasmtime, ABI, watchdog, mémoire, exports
   leonx-sdk           bibliothèque des scripts (on, emit, command, Player, server…)
   leonx-ui            interface (NUI) : panneaux, validation, focus, limites, rendu egui
+  leonx-accounts      service de comptes `leonx-comptes` : comptes sans mot de passe, tickets signés
   leonx-voice         audio du chat vocal : Opus (Rust pur), gigue, détection de voix, écho et bruit, voix 3D, murs, réverbération, radio, micro, haut-parleur
   leonx-server        serveur dédié : boucle de jeu, natives, réseau, HTTP, console
   leonx-client        client de test : scripts client, mode interactif et bots
@@ -1240,7 +1300,8 @@ Le futur client dans le jeu réutilisera le même moteur avec les natives de GTA
 - [x] Authentification des joueurs (clé Ed25519, identifiant `license:…`), mot de passe, liste blanche
 - [x] Permissions par groupes, commandes réservées, bannissements
 - [x] Chiffrement de la connexion (TLS 1.3), empreinte du serveur retenue par le client
-- [ ] Comptes LEONX centralisés (aujourd'hui : une clé par PC, voir limites)
+- [x] Comptes LEONX centralisés (service `leonx-comptes`, sans mot de passe, tickets signés, PC liés par code, clé de secours)
+- [ ] Comptes LEONX dans le launcher (aujourd'hui : commandes `!compte` du client de test)
 - [x] Entités et véhicules, propriété réseau, state bags
 - [x] Streaming d'assets (dossier `stream/`, téléchargement vérifié avec reprise, cache)
 - [x] PNJ : tâches répliquées, simulation par le joueur proche ou le serveur, santé et mort
