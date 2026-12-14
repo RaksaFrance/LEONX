@@ -127,6 +127,8 @@ pub const WELL_FLOOR_DB: f32 = 1.5;
 pub const WELL_FLOOR_CUTOFF: f32 = 0.85;
 /// Escaliers et cages : cherchés jusqu'à cette distance des joueurs.
 const STAIR_REACH: f32 = 24.0;
+/// Un escalier simple renvoie la voix de ceux qui en sont à moins de ça (m).
+pub const STAIRS_ECHO_REACH: f32 = 8.0;
 /// Part du puits que couvre un palier d'étage (avec le départ des volées),
 /// et un demi-palier entre deux étages : le reste est le jour de l'escalier.
 pub const LANDING_COVER: f32 = 0.5;
@@ -1007,6 +1009,29 @@ impl World {
 
     pub fn stairs_count(&self) -> usize {
         self.stairs.len()
+    }
+
+    /// Escaliers simples assez près de `a` et de `b` (moins de
+    /// [`STAIRS_ECHO_REACH`] de leur cage) pour leur renvoyer la voix : les
+    /// deux plus proches.
+    pub fn stairs_around(&self, a: [f32; 3], b: [f32; 3]) -> Vec<&Stairs> {
+        if self.stairs.is_empty() || !a.iter().chain(&b).all(|v| v.is_finite()) {
+            return Vec::new();
+        }
+        let r = STAIRS_ECHO_REACH;
+        let away = |s: &Stairs, p: [f32; 3]| {
+            let q = s.well.to_local(p);
+            (0..3).map(|i| (q[i].abs() - s.well.half[i]).max(0.0).powi(2)).sum::<f32>().sqrt()
+        };
+        let mut near: Vec<(f32, &Stairs)> = self
+            .near([a[0].min(b[0]) - r, a[1].min(b[1]) - r, a[0].max(b[0]) + r, a[1].max(b[1]) + r])
+            .into_iter()
+            .filter_map(|id| self.stair(id))
+            .map(|s| (away(s, a).max(away(s, b)), s))
+            .filter(|(d, _)| *d <= r)
+            .collect();
+        near.sort_by(|x, y| x.0.total_cmp(&y.0));
+        near.into_iter().take(2).map(|(_, s)| s).collect()
     }
 
     /// Ajoute une cage d'escalier (son puits est rangé dans la grille).

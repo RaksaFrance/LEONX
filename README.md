@@ -876,6 +876,25 @@ on("voiceTalking", |e: voice::VoiceTalking| { /* e.player, e.talking, e.target *
     Dans une boîte de même taille, le premier écho venait des murs, à 7 ms ;
     le sol, 5 m plus bas, vers 23 ms (le test du moteur vérifie le premier
     écho : moins de 3 ms dans le puits, plus de 6 ms dans la boîte).
+  - **Échos de l'escalier simple.** Une volée seule (`Stairs`, sans pièce
+    ni cage) renvoie la voix des joueurs qui sont à moins de 8 m de sa
+    cage, s'il n'y a rien entre eux :
+    - ses contremarches : chacune renvoie un petit écho, un peu plus tard
+      que la précédente. Les écarts se resserrent vers 2 × (longueur d'une
+      marche) / c, environ 2 ms. Cette suite d'échos sonne comme un
+      « gazouillis » qui monte, l'écho typique d'un escalier ;
+    - sa pente : au-dessus, les marches en renvoient la moitié comme un plan
+      incliné (le reste est diffusé) ; en dessous, la paillasse lisse la
+      renvoie entière ; seulement si le reflet tombe sur la volée ;
+    - les deux escaliers les plus proches comptent, et les échos s'ajoutent
+      à ceux de la pièce.
+
+    Essai (Bob au pied de l'escalier de `murs.json`, Alice à 2,5 m,
+    réverbération coupée) : 18 échos de contremarches, de 11 à 45 ms
+    (−31 à −40 dB), écarts de 1,5 à 2,2 ms. À 9 m l'un de l'autre, devant
+    l'escalier : 23 échos de 6,7 à 44 ms (−25 à −31 dB). Ils sont trop
+    faibles pour changer le volume (−23,3 dBFS avec ou sans) : c'est la
+    couleur de la voix qui change.
   - **Hors réseau.** Rien ne passe par le réseau, et la radio et le téléphone
     ne sont jamais étouffés.
 - **Réverbération des pièces** (proximité) : une voix dans un garage, une
@@ -1160,6 +1179,7 @@ Le futur client dans le jeu réutilisera le même moteur avec les natives de GTA
 - [x] Cages d'escalier sur plusieurs étages (puits qui perce toutes les dalles, perte par étage passé)
 - [x] Réverbération des cages d'escalier (acoustique tirée de la forme du puits, traîne entendue depuis les paliers)
 - [x] Échos des volées et paliers (paliers et demi-paliers partiels, son qui passe par le jour, flottement entre paliers)
+- [x] Échos de l'escalier simple (contremarches en « gazouillis », pente et paillasse)
 - [x] Réverbération des pièces (acoustiques décrites par les resources)
 - [x] Premières réflexions (sources images, échos des six faces de la pièce)
 - [x] Réflexions du second ordre (coins, arêtes, allers-retours : jusqu'à 24 échos)

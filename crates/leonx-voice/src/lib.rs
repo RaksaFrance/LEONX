@@ -369,7 +369,21 @@ impl Engine {
                         },
                         _ => Vec::new(),
                     };
-                    let damping = same_room.map_or(16_000.0, |r| r.acoustics.damping);
+                    // Un escalier simple tout près, sans rien entre nous : ses
+                    // marches et sa pente renvoient la voix.
+                    let mut taps = taps;
+                    let mut stairs_echo = false;
+                    if let (true, Some(l), Some(pos)) = (fx.reflections, &listener, self.positions.get(id)) {
+                        let near = world.stairs_around(l.pos, *pos);
+                        if !near.is_empty() && world.between(l.pos, *pos).0.is_clear() {
+                            for st in near {
+                                taps.extend(early::stairs_sources(st, l, *pos));
+                                stairs_echo = true;
+                            }
+                            taps.sort_by(|a, b| a.delay.cmp(&b.delay).then(a.order.cmp(&b.order)));
+                        }
+                    }
+                    let damping = same_room.map_or(if stairs_echo { 8_000.0 } else { 16_000.0 }, |r| r.acoustics.damping);
                     for (o, x) in self.scratch.iter_mut().zip(&self.frame) {
                         *o = x * k;
                     }
@@ -1091,6 +1105,42 @@ mod tests {
         assert!(first(&well) < 3.0, "palier du dessous : {} ms", first(&well));
         assert!(first(&boxed) > 6.0, "boîte : {} ms", first(&boxed));
         assert!(well.len() > boxed.len(), "{} contre {}", well.len(), boxed.len());
+    }
+
+    /// Au pied d'un escalier simple (sans pièce), ses marches renvoient la
+    /// voix ; un mur entre les deux joueurs, ou l'effet coupé : rien.
+    #[test]
+    fn simple_stairs_echo() {
+        let mut voice = Speech::new(11);
+        let packets: Vec<(u32, Vec<u8>)> = {
+            let mut a = Engine::new();
+            a.forced = true;
+            a.capture_clean(&voice.take(FRAME * 30))
+        };
+        let run = |wall: bool, reflections: bool| {
+            let mut b = Engine::new();
+            b.effects.reflections = reflections;
+            b.listener = Some(Listener { pos: [0.0, -2.0, 1.0], heading: 0.0 });
+            b.set_position(5, [1.5, -2.5, 1.0]);
+            b.world.add_stairs("r", occlusion::Stairs::new([0.0, 0.0, 0.0], [0.0, 5.0, 3.0], 1.5, 0.6).unwrap()).unwrap();
+            if wall {
+                b.world.add("r", Wall::segment([0.8, -5.0], [0.8, -1.0], 0.0, 3.0, 0.2, Material::Concrete).unwrap()).unwrap();
+            }
+            let mut taps = Vec::new();
+            for (i, (seq, p)) in packets.iter().enumerate() {
+                b.receive(5, *seq, VoiceTarget::Proximity, 255, p.clone());
+                b.render();
+                if i == 20 {
+                    taps = b.reflections(5);
+                }
+            }
+            taps
+        };
+        let taps = run(false, true);
+        assert!(taps.len() >= 8, "{taps:?}");
+        assert!(taps.iter().all(|t| t.order == 1));
+        assert!(run(true, true).is_empty(), "mur entre nous");
+        assert!(run(false, false).is_empty(), "effet coupé");
     }
 
     /// Premières réflexions : dans la même salle de bain, six échos à un

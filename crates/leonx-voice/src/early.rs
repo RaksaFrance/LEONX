@@ -29,11 +29,21 @@
 //! du dessus (le « flottement » des cages d'escalier), et arêtes entre un mur
 //! du puits et un palier.
 //!
+//! Un **escalier simple** (une volée) renvoie aussi la voix de ceux qui
+//! sont à côté :
+//! - sa pente : au-dessus, les marches en renvoient une partie comme un
+//!   plan incliné (le reste est diffusé) ; en dessous, le dessous de la
+//!   volée (la paillasse, lisse) la renvoie entière ;
+//! - ses marches : chaque contremarche renvoie un petit écho, un peu plus
+//!   tard que la précédente. Leur suite, de plus en plus serrée vers un
+//!   écart de 2 × (longueur d'une marche) / c, s'entend comme un
+//!   « gazouillis » qui monte : l'écho typique d'un escalier.
+//!
 //! Quand quelqu'un bouge, les échos changent de retard : on passe de
 //! l'ancien jeu d'échos au nouveau en fondu sur la trame (pas de clic).
 
 use crate::fx::{direction, Listener};
-use crate::occlusion::Wall;
+use crate::occlusion::{Stairs, Wall};
 use crate::SAMPLE_RATE;
 use std::f32::consts::{FRAC_PI_4, SQRT_2};
 
@@ -84,12 +94,19 @@ pub struct Plate {
 /// Un écho venu de l'image `img` (repère de la boîte `room`), de gain `gain`.
 fn tap(room: &Wall, listener: &Listener, l: [f32; 3], img: [f32; 3], direct: f32, gain: f32, order: u8) -> Option<Tap> {
     let d = ((l[0] - img[0]).powi(2) + (l[1] - img[1]).powi(2) + (l[2] - img[2]).powi(2)).sqrt();
+    tap_at(listener, room.from_local(img), d, direct, gain, order)
+}
+
+/// Un écho qui semble venir de `from` (monde), après un chemin de `path`
+/// mètres (contre `direct` pour la voix), de gain `gain` (avant distance).
+fn tap_at(listener: &Listener, from: [f32; 3], path: f32, direct: f32, gain: f32, order: u8) -> Option<Tap> {
+    let d = path;
     let delay = ((d - direct) / SPEED_OF_SOUND * SAMPLE_RATE as f32) as usize;
     let gain = gain * direct / d;
     if d <= direct || delay == 0 || delay >= MAX_DELAY || gain < MIN_GAIN {
         return None;
     }
-    let (pan, front) = direction(listener, room.from_local(img));
+    let (pan, front) = direction(listener, from);
     let theta = FRAC_PI_4 * (1.0 + 0.8 * pan.clamp(-1.0, 1.0));
     // Écho venu de derrière : un peu plus faible (l'oreille est tournée).
     let back = if front < 0.0 { 1.0 + 0.25 * front } else { 1.0 };
@@ -122,6 +139,77 @@ pub fn image_sources(room: &Wall, reflectivity: f32, listener: &Listener, speake
                 let img = [image_coord(nx, room.half[0], s[0]), image_coord(ny, room.half[1], s[1]), image_coord(nz, room.half[2], s[2])];
                 taps.extend(tap(room, listener, l, img, direct, r.powi(k), k as u8));
             }
+        }
+    }
+    taps.sort_by(|a, b| a.delay.cmp(&b.delay).then(a.order.cmp(&b.order)));
+    taps
+}
+
+/// Hauteur d'une marche (pour compter les marches d'une volée), en m.
+pub const STEP_HEIGHT: f32 = 0.175;
+/// Part renvoyée par une contremarche, et par la pente des marches (le
+/// reste est diffusé par les nez de marche) ; la paillasse, dessous, est
+/// lisse.
+pub const STEP_ECHO: f32 = 0.12;
+pub const TREAD_ECHO: f32 = 0.5;
+/// Épaisseur de la volée (de la pente des nez de marche au dessous).
+const FLIGHT_THICKNESS: f32 = 0.25;
+
+/// Échos d'un escalier simple `st` pour un auditeur et un orateur à côté :
+/// sa pente (dessus ou dessous) et ses contremarches. Premier ordre.
+pub fn stairs_sources(st: &Stairs, listener: &Listener, speaker: [f32; 3]) -> Vec<Tap> {
+    let (b, t) = (st.bottom, st.top);
+    let run = ((t[0] - b[0]).powi(2) + (t[1] - b[1]).powi(2)).sqrt();
+    let rise = t[2] - b[2];
+    if run < 0.01 || !listener.pos.iter().chain(&speaker).all(|v| v.is_finite()) {
+        return Vec::new();
+    }
+    // Repère de la volée : u en montant, v en travers, z depuis le bas.
+    let (ud, vd) = ([(t[0] - b[0]) / run, (t[1] - b[1]) / run], [-(t[1] - b[1]) / run, (t[0] - b[0]) / run]);
+    let local = |p: [f32; 3]| {
+        let (x, y) = (p[0] - b[0], p[1] - b[1]);
+        [x * ud[0] + y * ud[1], x * vd[0] + y * vd[1], p[2] - b[2]]
+    };
+    let world = |q: [f32; 3]| [b[0] + q[0] * ud[0] + q[1] * vd[0], b[1] + q[0] * ud[1] + q[1] * vd[1], b[2] + q[2]];
+    let dist = |a: [f32; 3], b: [f32; 3]| ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
+    let (l, s) = (local(listener.pos), local(speaker));
+    let direct = dist(l, s).max(MIN_DIRECT);
+    let r = st.reflectivity.clamp(0.0, 0.95);
+    let half = st.width / 2.0;
+    // Normale à la pente, vers le haut ; hauteur au-dessus de la pente.
+    let len = (run * run + rise * rise).sqrt();
+    let n = [-rise / len, 0.0, run / len];
+    let height = |q: [f32; 3]| q[0] * n[0] + q[2] * n[2];
+    let (hl, hs) = (height(l), height(s));
+    let mut taps = Vec::new();
+    // La pente : par-dessus (les marches), ou par-dessous (la paillasse).
+    for (plane, part) in [(0.0, TREAD_ECHO), (-FLIGHT_THICKNESS, 1.0)] {
+        let (a, c) = (hl - plane, hs - plane);
+        let same_side = if plane == 0.0 { a > 0.0 && c > 0.0 } else { a < 0.0 && c < 0.0 };
+        if !same_side {
+            continue;
+        }
+        let img = [s[0] - 2.0 * c * n[0], s[1], s[2] - 2.0 * c * n[2]];
+        // Où le reflet touche la pente : sur la volée ?
+        let k = a / (a + c);
+        let p = [l[0] + (img[0] - l[0]) * k, l[1] + (img[1] - l[1]) * k];
+        if p[0] < 0.0 || p[0] > run || p[1].abs() > half {
+            continue;
+        }
+        taps.extend(tap_at(listener, world(img), dist(l, img), direct, r * part, 1));
+    }
+    // Les contremarches, vues d'en face (en bas de chacune, au-dessus de la
+    // pente) : au plus près de la ligne des deux joueurs, en travers.
+    if hl > 0.0 && hs > 0.0 {
+        let steps = (rise / STEP_HEIGHT).round().clamp(2.0, 60.0) as usize;
+        let (tread, riser) = (run / steps as f32, rise / steps as f32);
+        let v = ((l[1] + s[1]) / 2.0).clamp(-half, half);
+        for i in 0..steps {
+            let p = [i as f32 * tread, v, (i as f32 + 0.5) * riser];
+            if l[0] >= p[0] || s[0] >= p[0] {
+                continue;
+            }
+            taps.extend(tap_at(listener, world(p), dist(s, p) + dist(p, l), direct, r * STEP_ECHO, 1));
         }
     }
     taps.sort_by(|a, b| a.delay.cmp(&b.delay).then(a.order.cmp(&b.order)));
@@ -380,6 +468,73 @@ mod tests {
         let d: Vec<usize> = two.iter().map(|t| t.delay).collect();
         let dr: Vec<usize> = shaft_sources(&shaft_r, &plates, 0.8, &lr, rot(sp), 2).iter().map(|t| t.delay).collect();
         assert_eq!(d, dr);
+    }
+
+    /// Volée de 5 m qui monte de 3 m vers le nord, 1,5 m de large.
+    fn flight(heading: f32) -> Stairs {
+        let rot = |p: [f32; 3]| {
+            let (s, c) = heading.to_radians().sin_cos();
+            [c * p[0] - s * p[1], s * p[0] + c * p[1], p[2]]
+        };
+        Stairs::new(rot([0.0, 0.0, 0.0]), rot([0.0, 5.0, 3.0]), 1.5, 0.6).unwrap()
+    }
+
+    /// Au pied de l'escalier, les contremarches renvoient une suite d'échos
+    /// de plus en plus serrés (le « gazouillis ») ; la pente, vue d'en bas
+    /// et hors de la volée, ne renvoie rien.
+    #[test]
+    fn steps_chirp() {
+        let l = Listener { pos: [0.0, -2.0, 1.0], heading: 0.0 };
+        let taps = stairs_sources(&flight(0.0), &l, [1.5, -2.5, 1.0]);
+        // 17 marches de 17,6 cm sur 29 cm ; les plus lointaines, trop faibles.
+        assert!(taps.len() >= 10 && taps.len() <= 17, "{}", taps.len());
+        let gaps: Vec<f32> = taps.windows(2).map(|w| w[1].delay_ms() - w[0].delay_ms()).collect();
+        assert!(gaps.iter().all(|g| *g > 0.3 && *g < 2.05), "{gaps:?}");
+        assert!(gaps.last().unwrap() > gaps.first().unwrap(), "de plus en plus espacés : {gaps:?}");
+        assert!(taps.windows(2).all(|w| w[1].gain() <= w[0].gain() + 1e-6), "de plus en plus faibles");
+        // Première contremarche : à 2 m et 2,6 m des deux joueurs.
+        assert!(taps[0].gain() < 0.6 * STEP_ECHO && taps[0].delay_ms() > 5.0, "{:?}", taps[0]);
+        // Escalier et joueurs tournés ensemble : mêmes retards.
+        let rot = |p: [f32; 3]| {
+            let (s, c) = 70f32.to_radians().sin_cos();
+            [c * p[0] - s * p[1], s * p[0] + c * p[1], p[2]]
+        };
+        let lr = Listener { pos: rot(l.pos), heading: 70.0 };
+        let d: Vec<usize> = taps.iter().map(|t| t.delay).collect();
+        let dr: Vec<usize> = stairs_sources(&flight(70.0), &lr, rot([1.5, -2.5, 1.0])).iter().map(|t| t.delay).collect();
+        assert_eq!(d, dr);
+    }
+
+    /// Sur la volée : la pente renvoie la voix comme un plan incliné, et les
+    /// marches au-dessus des deux joueurs. Dessous : la paillasse seule.
+    #[test]
+    fn flight_slope_echoes() {
+        let st = flight(0.0);
+        let n = [0.0, -3.0 / 34f32.sqrt(), 5.0 / 34f32.sqrt()];
+        let mirror = |p: [f32; 3], off: f32| {
+            let h = p[1] * n[1] + p[2] * n[2] - off;
+            [p[0], p[1] - 2.0 * h * n[1], p[2] - 2.0 * h * n[2]]
+        };
+        let d = |a: [f32; 3], b: [f32; 3]| ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
+        // Sur les marches, au milieu de la volée.
+        let (lp, sp) = ([0.0, 2.0, 2.2], [0.4, 3.0, 2.8]);
+        let l = Listener { pos: lp, heading: 0.0 };
+        let taps = stairs_sources(&st, &l, sp);
+        let ms = (d(lp, mirror(sp, 0.0)) - d(lp, sp)) / SPEED_OF_SOUND * 1000.0;
+        let slope = taps.iter().find(|t| (t.delay_ms() - ms).abs() < 0.05).expect("pente");
+        assert!((slope.gain() - 0.6 * TREAD_ECHO * d(lp, sp) / d(lp, mirror(sp, 0.0))).abs() < 0.02, "{slope:?}");
+        assert!(taps.len() > 3, "et les contremarches au-dessus : {}", taps.len());
+        // Sous la volée : la paillasse, lisse, et pas de marches.
+        let (lp, sp) = ([0.0, 4.0, 0.5], [0.4, 3.5, 1.0]);
+        let l = Listener { pos: lp, heading: 0.0 };
+        let taps = stairs_sources(&st, &l, sp);
+        assert_eq!(taps.len(), 1, "{taps:?}");
+        let ms = (d(lp, mirror(sp, -0.25)) - d(lp, sp)) / SPEED_OF_SOUND * 1000.0;
+        assert!((taps[0].delay_ms() - ms).abs() < 0.05, "{:?} {ms}", taps[0]);
+        assert!(taps[0].gain() > 0.6 * 0.5 * d(lp, sp) / d(lp, mirror(sp, -0.25)));
+        // Loin sur le côté : la pente n'est pas sous le reflet.
+        let l = Listener { pos: [6.0, 2.0, 2.2], heading: 0.0 };
+        assert!(stairs_sources(&st, &l, [6.4, 3.0, 2.8]).iter().all(|t| t.gain() < 0.05));
     }
 
     /// Second ordre : 18 échos de plus (24 en tout), là où la géométrie les
