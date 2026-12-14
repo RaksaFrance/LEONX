@@ -270,6 +270,12 @@ pub struct ServerInfo {
     /// qu'on parle bien au même serveur que la dernière fois.
     #[serde(default)]
     pub fingerprint: String,
+    /// Service de comptes LEONX accepté par ce serveur (vide : comptes ignorés).
+    #[serde(default)]
+    pub accounts_url: String,
+    /// Le serveur refuse les joueurs sans compte LEONX.
+    #[serde(default)]
+    pub accounts_required: bool,
 }
 
 /// Élément de `GET /players.json`.

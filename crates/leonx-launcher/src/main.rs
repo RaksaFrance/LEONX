@@ -1,7 +1,10 @@
 //! Launcher LEONX.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod account;
+
 use eframe::egui::{self, Color32, RichText};
+use leonx_profile::account as acc;
 use serde::{Deserialize, Serialize};
 use leonx_protocol::{ServerInfo, DEFAULT_PORT, PROTOCOL_VERSION};
 use std::collections::HashMap;
@@ -11,7 +14,36 @@ use std::time::{Duration, Instant};
 
 const APP_NAME: &str = "LEONX";
 
+/// Options de la ligne de commande.
+#[derive(Default)]
+struct Args {
+    /// Profil d'identité (`identity-<profil>.key`), transmis au client.
+    profile: String,
+    /// Autre fichier de réglages que `%APPDATA%\LEONX\launcher.json`.
+    settings: Option<PathBuf>,
+    /// Ouvrir la fenêtre « Compte LEONX » au démarrage.
+    account: bool,
+    /// Capture d'écran (PNG) puis fermeture : pour vérifier l'affichage.
+    capture: Option<PathBuf>,
+}
+
+fn args() -> Args {
+    let mut a = Args { profile: "default".into(), ..Default::default() };
+    let mut it = std::env::args().skip(1);
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--profile" => a.profile = it.next().unwrap_or_default(),
+            "--settings" => a.settings = it.next().map(PathBuf::from),
+            "--compte" => a.account = true,
+            "--capture" => a.capture = it.next().map(PathBuf::from),
+            _ => eprintln!("option inconnue : {arg} (--profile <nom>, --settings <fichier>, --compte, --capture <png>)"),
+        }
+    }
+    a
+}
+
 fn main() -> eframe::Result<()> {
+    let args = args();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(APP_NAME)
@@ -19,7 +51,7 @@ fn main() -> eframe::Result<()> {
             .with_min_inner_size([640.0, 400.0]),
         ..Default::default()
     };
-    eframe::run_native(APP_NAME, options, Box::new(|cc| Ok(Box::new(Launcher::new(cc)))))
+    eframe::run_native(APP_NAME, options, Box::new(|cc| Ok(Box::new(Launcher::new(cc, args)))))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -35,7 +67,7 @@ impl Default for Settings {
     }
 }
 
-fn settings_path() -> PathBuf {
+fn default_settings_path() -> PathBuf {
     let base = std::env::var_os("APPDATA")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
@@ -44,15 +76,14 @@ fn settings_path() -> PathBuf {
 }
 
 impl Settings {
-    fn load() -> Self {
-        std::fs::read_to_string(settings_path())
+    fn load(path: &std::path::Path) -> Self {
+        std::fs::read_to_string(path)
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default()
     }
 
-    fn save(&self) {
-        let path = settings_path();
+    fn save(&self, path: &std::path::Path) {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
@@ -78,14 +109,29 @@ struct Launcher {
     message: Option<(String, bool)>,
     tx: mpsc::Sender<(String, Status)>,
     rx: mpsc::Receiver<(String, Status)>,
+    settings_path: PathBuf,
+    profile: String,
+    account: account::Panel,
+    acc_tx: mpsc::Sender<account::Done>,
+    acc_rx: mpsc::Receiver<account::Done>,
+    capture: Option<(PathBuf, Instant, bool)>,
 }
 
 impl Launcher {
-    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, args: Args) -> Self {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
         let (tx, rx) = mpsc::channel();
+        let (acc_tx, acc_rx) = mpsc::channel();
+        let settings_path = args.settings.unwrap_or_else(default_settings_path);
+        let saved = acc::load(&args.profile);
         let mut app = Self {
-            settings: Settings::load(),
+            settings: Settings::load(&settings_path),
+            settings_path,
+            account: account::Panel::new(saved.as_ref().map(|s| s.url.clone()).unwrap_or_default(), saved),
+            profile: args.profile,
+            acc_tx,
+            acc_rx,
+            capture: args.capture.map(|p| (p, Instant::now(), false)),
             statuses: HashMap::new(),
             selected: None,
             new_address: String::new(),
@@ -95,6 +141,9 @@ impl Launcher {
             rx,
         };
         app.selected = app.settings.servers.first().cloned();
+        if args.account {
+            app.open_account(&cc.egui_ctx);
+        }
         for addr in app.settings.servers.clone() {
             app.refresh(&cc.egui_ctx, &addr);
         }
@@ -112,11 +161,37 @@ impl Launcher {
         });
     }
 
+    /// Exécute une demande de la fenêtre « Compte » dans un thread.
+    fn account_op(&mut self, ctx: &egui::Context, op: account::Op) {
+        let (tx, ctx, url, profile) = (self.acc_tx.clone(), ctx.clone(), self.account.url.clone(), self.profile.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(account::run(op, &url, &profile));
+            ctx.request_repaint();
+        });
+    }
+
+    fn open_account(&mut self, ctx: &egui::Context) {
+        if self.account.url.is_empty() {
+            // Le service annoncé par le serveur sélectionné.
+            if let Some(Status::Online { info, .. }) = self.selected.as_ref().and_then(|a| self.statuses.get(a)) {
+                self.account.url = info.accounts_url.clone();
+            }
+        }
+        self.account.open = true;
+        if !self.account.url.is_empty() && !self.account.busy {
+            self.account.busy = true;
+            self.account_op(ctx, account::Op::Refresh);
+        }
+    }
+
     fn connect(&mut self, addr: &str) {
         let exe = if cfg!(windows) { "leonx-client.exe" } else { "leonx-client" };
         let client = std::env::current_exe().map(|p| p.with_file_name(exe)).unwrap_or_else(|_| exe.into());
         let mut cmd = std::process::Command::new(&client);
-        cmd.args(["--server", addr, "--name", &self.settings.name]);
+        cmd.args(["--server", addr, "--name", &self.settings.name, "--profile", &self.profile]);
+        if !self.account.url.trim().is_empty() {
+            cmd.args(["--comptes", self.account.url.trim()]);
+        }
         if !self.password.is_empty() {
             cmd.args(["--password", &self.password]);
         }
@@ -130,6 +205,36 @@ impl Launcher {
             Ok(_) => (format!("Client lancé vers {addr}"), false),
             Err(e) => (format!("Impossible de lancer {} : {e}", client.display()), true),
         });
+    }
+}
+
+impl Launcher {
+    /// `--capture` : une image une fois l'affichage posé (serveurs lus,
+    /// compte lu), puis fermeture.
+    fn capture_frame(&mut self, ctx: &egui::Context) {
+        let Some((path, start, sent)) = self.capture.clone() else { return };
+        let loading = self.statuses.values().any(|s| matches!(s, Status::Loading)) || self.account.busy;
+        if !sent && start.elapsed() > Duration::from_millis(800) && (!loading || start.elapsed() > Duration::from_secs(8)) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
+            self.capture = Some((path.clone(), start, true));
+        }
+        let shot = ctx.input(|i| {
+            i.raw.events.iter().find_map(|e| match e {
+                egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                _ => None,
+            })
+        });
+        if let Some(img) = shot {
+            let [w, h] = img.size;
+            let rgba: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_array()).collect();
+            match image::RgbaImage::from_raw(w as u32, h as u32, rgba).map(|i| i.save(&path)) {
+                Some(Ok(())) => println!("capture écrite : {} ({w} × {h})", path.display()),
+                _ => eprintln!("capture impossible : {}", path.display()),
+            }
+            self.capture = None;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        ctx.request_repaint_after(Duration::from_millis(50));
     }
 }
 
@@ -154,8 +259,26 @@ fn query(addr: &str) -> Status {
 impl eframe::App for Launcher {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         while let Ok((addr, status)) = self.rx.try_recv() {
+            // Le service de comptes annoncé par le serveur sélectionné, si
+            // le joueur n'en a pas encore.
+            if let Status::Online { info, .. } = &status {
+                if self.account.url.is_empty() && !info.accounts_url.is_empty() && self.selected.as_deref() == Some(addr.as_str()) {
+                    self.account.url = info.accounts_url.clone();
+                    if self.account.open && !self.account.busy {
+                        self.account.busy = true;
+                        self.account_op(ctx, account::Op::Refresh);
+                    }
+                }
+            }
             self.statuses.insert(addr, status);
         }
+        while let Ok(done) = self.acc_rx.try_recv() {
+            self.account.apply(done);
+        }
+        if let Some(op) = self.account.show(ctx) {
+            self.account_op(ctx, op);
+        }
+        self.capture_frame(ctx);
 
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             ui.add_space(6.0);
@@ -164,13 +287,21 @@ impl eframe::App for Launcher {
                 ui.separator();
                 ui.label("Pseudo :");
                 if ui.add(egui::TextEdit::singleline(&mut self.settings.name).desired_width(160.0)).lost_focus() {
-                    self.settings.save();
+                    self.settings.save(&self.settings_path);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Tout rafraîchir").clicked() {
                         for addr in self.settings.servers.clone() {
                             self.refresh(ctx, &addr);
                         }
+                    }
+                    ui.separator();
+                    let label = match &self.account.account {
+                        Some(a) => RichText::new(format!("Compte : {}", a.name)).color(Color32::LIGHT_GREEN),
+                        None => RichText::new("Sans compte LEONX").color(Color32::GRAY),
+                    };
+                    if ui.button(label).on_hover_text("Créer un compte, lier ce PC, gérer vos PC").clicked() {
+                        self.open_account(ctx);
                     }
                 });
             });
@@ -201,7 +332,7 @@ impl eframe::App for Launcher {
                     let addr = self.new_address.trim().to_string();
                     if !self.settings.servers.contains(&addr) {
                         self.settings.servers.push(addr.clone());
-                        self.settings.save();
+                        self.settings.save(&self.settings_path);
                     }
                     self.refresh(ctx, &addr);
                     self.selected = Some(addr);
@@ -239,6 +370,7 @@ impl eframe::App for Launcher {
             ui.heading(&addr);
             ui.add_space(8.0);
             let mut can_connect = false;
+            let mut open_account = false;
             match self.statuses.get(&addr) {
                 Some(Status::Online { info, ping }) => {
                     ui.label(RichText::new(&info.name).size(20.0));
@@ -260,6 +392,16 @@ impl eframe::App for Launcher {
                     } else {
                         can_connect = true;
                     }
+                    if info.accounts_required && self.account.account.is_none() {
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            ui.colored_label(Color32::from_rgb(240, 190, 80), "Ce serveur exige un compte LEONX.");
+                            open_account = ui.button("Compte LEONX…").clicked();
+                        });
+                        can_connect = false;
+                    } else if self.account.account.is_none() && !info.accounts_url.is_empty() {
+                        ui.label(RichText::new("Comptes LEONX acceptés : votre personnage vous suit d'un PC à l'autre.").small().color(Color32::GRAY));
+                    }
                     if info.password {
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
@@ -277,6 +419,9 @@ impl eframe::App for Launcher {
                 }
                 None => {}
             }
+            if open_account {
+                self.open_account(ctx);
+            }
             ui.add_space(16.0);
             ui.horizontal(|ui| {
                 let connect = egui::Button::new(RichText::new("Se connecter").size(18.0));
@@ -288,7 +433,7 @@ impl eframe::App for Launcher {
                 }
                 if ui.button("Retirer").clicked() {
                     self.settings.servers.retain(|s| s != &addr);
-                    self.settings.save();
+                    self.settings.save(&self.settings_path);
                     self.selected = self.settings.servers.first().cloned();
                 }
             });

@@ -1,0 +1,13 @@
+[package]
+name = "leonx-profile"
+description = "Profil du joueur LEONX sur son PC : clé d'identité et compte LEONX (service leonx-comptes), partagés par le client et le launcher"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+leonx-protocol.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ureq.workspace = true

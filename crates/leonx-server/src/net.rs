@@ -510,6 +510,8 @@ async fn info(State(world): State<Arc<Mutex<World>>>) -> Json<ServerInfo> {
         version: env!("CARGO_PKG_VERSION").to_string(),
         password: !w.config.password.is_empty(),
         fingerprint: w.config.fingerprint.clone(),
+        accounts_url: if w.config.accounts.key().is_some() { w.config.accounts.url.clone() } else { String::new() },
+        accounts_required: w.config.accounts.required,
     })
 }
 

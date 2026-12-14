@@ -2568,6 +2568,7 @@ dependencies = [
  "eframe",
  "image",
  "leonx-net",
+ "leonx-profile",
  "leonx-protocol",
  "leonx-script-host",
  "leonx-ui",
@@ -2594,7 +2595,10 @@ dependencies = [
 name = "leonx-launcher"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "eframe",
+ "image",
+ "leonx-profile",
  "leonx-protocol",
  "serde",
  "serde_json",
@@ -2622,6 +2626,17 @@ name = "leonx-pnj"
 version = "0.1.0"
 dependencies = [
  "leonx-sdk",
+]
+
+[[package]]
+name = "leonx-profile"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "leonx-protocol",
+ "serde",
+ "serde_json",
+ "ureq",
 ]
 
 [[package]]

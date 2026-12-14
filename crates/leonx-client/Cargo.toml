@@ -9,6 +9,7 @@ license.workspace = true
 leonx-protocol.workspace = true
 leonx-net.workspace = true
 leonx-script-host.workspace = true
+leonx-profile.workspace = true
 leonx-ui = { workspace = true, features = ["egui"] }
 eframe.workspace = true
 image = { version = "0.25", default-features = false, features = ["png"] }

@@ -9,15 +9,15 @@
 //! Les scripts client publiés par le serveur sont téléchargés, vérifiés
 //! (SHA-256), mis en cache et exécutés dans le moteur WebAssembly isolé.
 
-mod account;
 mod assets;
 mod audio;
 mod game;
-mod identity;
 mod known;
 mod natives;
 mod resources;
 mod window;
+
+pub use leonx_profile::{account, identity};
 
 use anyhow::{bail, Context};
 use clap::Parser;

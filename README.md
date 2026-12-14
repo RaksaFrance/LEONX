@@ -20,7 +20,7 @@ serveur, launcher, client et scripts.
 - **Événements à la FiveM** : `playerJoining`, `playerDropped`, `chatMessage` (annulable),
   `onResourceStart/Stop`, événements réseau déclarés (`on_net`, équivalent de `RegisterNetEvent`),
   commandes, convars, minuteries.
-- **Launcher LEONX** (egui) : liste de serveurs, favoris, état en ligne, joueurs, ping, connexion.
+- **Launcher LEONX** (egui) : liste de serveurs, favoris, état en ligne, joueurs, ping, connexion, compte LEONX.
 - **Scripts client** téléchargés depuis le serveur, vérifiés (SHA-256), mis en cache, isolés
   et rechargés à chaud chez les joueurs connectés.
 - **Client de test** : mode interactif (chat, commandes, événements, scripts client) et bots de charge.
@@ -221,6 +221,17 @@ sur un autre PC, il repart de zéro. Un **compte LEONX** regroupe les clés de
 tous ses PC. Il est tenu par le service `leonx-comptes`, un seul pour toute une
 communauté de serveurs (l'équivalent du compte Cfx.re de FiveM).
 
+- **Dans le launcher** : le bouton « Sans compte LEONX » (en haut à droite)
+  ouvre la fenêtre **Compte LEONX**. L'adresse du service est reprise du
+  serveur sélectionné. Sans compte, on y crée un compte, on lie ce PC par
+  code ou on reprend un compte avec la clé de secours. Avec un compte, on
+  voit ses PC, on en retire un (après confirmation ; jamais le dernier) et
+  on accepte le code d'un nouveau PC. Après la création, la fenêtre montre
+  où est la clé de secours et propose de l'effacer une fois copiée. Un
+  serveur qui exige un compte grise « Se connecter » tant que ce PC n'en a
+  pas. Le launcher passe au client son profil et le service
+  (`leonx --profile bob` pour un autre profil). Les mêmes actions existent
+  en commandes dans le client de test :
 - **Pas de mot de passe.** Chaque demande au service est signée par la clé du
   PC. Rien de secret ne passe sur le réseau, et il n'y a pas de mot de passe
   à voler ni à deviner.
@@ -270,7 +281,11 @@ Essai : un compte créé sur un PC, puis lié à un second PC par code. Les deux
 PC retrouvent le même personnage (1277 $ après un don de 777 $ sur l'un). Une
 seconde connexion simultanée est refusée. `ban account:…` refuse les deux
 PC. Après `!compte secours` depuis un troisième PC, celui-ci retrouve le
-personnage, et l'ancien PC se connecte sans compte.
+personnage, et l'ancien PC se connecte sans compte. Dans le launcher, les
+mêmes étapes (création, code, retrait, secours, nom déjà pris) passent
+contre un vrai service ; les captures montrent la fenêtre sans compte, avec
+l'adresse reprise du serveur, puis avec le compte et ses PC ; le PC lié
+entre sur un serveur `required = true`, l'autre est refusé.
 
 **Permissions** (équivalent des ACE de FiveM), dans `server.toml` :
 
@@ -1249,7 +1264,8 @@ crates/
   leonx-voice         audio du chat vocal : Opus (Rust pur), gigue, détection de voix, écho et bruit, voix 3D, murs, réverbération, radio, micro, haut-parleur
   leonx-server        serveur dédié : boucle de jeu, natives, réseau, HTTP, console
   leonx-client        client de test : scripts client, mode interactif et bots
-  leonx-launcher      launcher LEONX (binaire `leonx`)
+  leonx-launcher      launcher LEONX (binaire `leonx`), fenêtre « Compte LEONX »
+  leonx-profile       identité du PC et compte LEONX, partagés par le client et le launcher
   xtask               cargo xtask build-resources
 resources/
   basic-commands      resource d'exemple
@@ -1301,7 +1317,7 @@ Le futur client dans le jeu réutilisera le même moteur avec les natives de GTA
 - [x] Permissions par groupes, commandes réservées, bannissements
 - [x] Chiffrement de la connexion (TLS 1.3), empreinte du serveur retenue par le client
 - [x] Comptes LEONX centralisés (service `leonx-comptes`, sans mot de passe, tickets signés, PC liés par code, clé de secours)
-- [ ] Comptes LEONX dans le launcher (aujourd'hui : commandes `!compte` du client de test)
+- [x] Comptes LEONX dans le launcher (créer, lier par code, gérer ses PC, secours ; serveurs à compte obligatoire)
 - [x] Entités et véhicules, propriété réseau, state bags
 - [x] Streaming d'assets (dossier `stream/`, téléchargement vérifié avec reprise, cache)
 - [x] PNJ : tâches répliquées, simulation par le joueur proche ou le serveur, santé et mort
