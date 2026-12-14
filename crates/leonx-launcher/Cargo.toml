@@ -17,4 +17,5 @@ leonx-profile.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
+ab_glyph = "0.2"
 image = { version = "0.25", default-features = false, features = ["png"] }

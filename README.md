@@ -20,7 +20,7 @@ serveur, launcher, client et scripts.
 - **Événements à la FiveM** : `playerJoining`, `playerDropped`, `chatMessage` (annulable),
   `onResourceStart/Stop`, événements réseau déclarés (`on_net`, équivalent de `RegisterNetEvent`),
   commandes, convars, minuteries.
-- **Launcher LEONX** (egui) : liste de serveurs, favoris, état en ligne (pastille verte, orange si le protocole diffère, rouge hors ligne ; détail au survol), joueurs, ping, connexion, compte LEONX. Un test vérifie que chaque caractère affiché existe dans la police (sinon egui dessine un carré).
+- **Launcher LEONX** (egui) : liste de serveurs, favoris, état en ligne (pastille verte, orange si le protocole diffère, rouge hors ligne ; détail au survol), joueurs, ping, connexion, compte LEONX. Polices de secours prises sur le PC (Segoe UI et Segoe UI Symbol sous Windows, DejaVu sous Linux) : symboles, flèches, cyrillique, grec, arabe… ; les polices chinoise/japonaise, coréenne et indienne (5 à 20 Mo) ne sont lues que si un nom de serveur ou un message en contient. Un test vérifie que les textes du launcher eux-mêmes n'en dépendent pas (police d'egui seule).
 - **Scripts client** téléchargés depuis le serveur, vérifiés (SHA-256), mis en cache, isolés
   et rechargés à chaud chez les joueurs connectés.
 - **Client de test** : mode interactif (chat, commandes, événements, scripts client) et bots de charge.
@@ -1333,6 +1333,7 @@ Le futur client dans le jeu réutilisera le même moteur avec les natives de GTA
 - [x] Comptes LEONX centralisés (service `leonx-comptes`, sans mot de passe, tickets signés, PC liés par code, clé de secours)
 - [x] Comptes LEONX dans le launcher (créer, lier par code, gérer ses PC, secours ; serveurs à compte obligatoire)
 - [x] Nom du compte comme pseudo en jeu (réservé contre l'usurpation, joueurs avec compte marqués ✓)
+- [x] Police complète du launcher (polices du système en secours, écritures d'Asie chargées à la demande)
 - [x] Entités et véhicules, propriété réseau, state bags
 - [x] Streaming d'assets (dossier `stream/`, téléchargement vérifié avec reprise, cache)
 - [x] PNJ : tâches répliquées, simulation par le joueur proche ou le serveur, santé et mort

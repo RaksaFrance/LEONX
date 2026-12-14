@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod account;
+mod fonts;
 
 use eframe::egui::{self, Color32, RichText};
 use leonx_profile::account as acc;
@@ -115,11 +116,15 @@ struct Launcher {
     acc_tx: mpsc::Sender<account::Done>,
     acc_rx: mpsc::Receiver<account::Done>,
     capture: Option<(PathBuf, Instant, bool)>,
+    /// Polices du système en secours (symboles, autres écritures).
+    fonts: fonts::Fallbacks,
 }
 
 impl Launcher {
     fn new(cc: &eframe::CreationContext<'_>, args: Args) -> Self {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        let mut fonts = fonts::Fallbacks::default();
+        fonts.install(&cc.egui_ctx);
         let (tx, rx) = mpsc::channel();
         let (acc_tx, acc_rx) = mpsc::channel();
         let settings_path = args.settings.unwrap_or_else(default_settings_path);
@@ -132,6 +137,7 @@ impl Launcher {
             acc_tx,
             acc_rx,
             capture: args.capture.map(|p| (p, Instant::now(), false)),
+            fonts,
             statuses: HashMap::new(),
             selected: None,
             new_address: String::new(),
@@ -296,9 +302,19 @@ impl eframe::App for Launcher {
                     }
                 }
             }
+            // Un nom de serveur en chinois, coréen… : la police qu'il faut.
+            let text = match &status {
+                Status::Online { info, .. } => format!("{} {}", info.name, info.resources.join(" ")),
+                Status::Offline(e) => e.clone(),
+                Status::Loading => String::new(),
+            };
+            self.fonts.ensure(ctx, &text);
             self.statuses.insert(addr, status);
         }
         while let Ok(done) = self.acc_rx.try_recv() {
+            if let account::Done::Error(e) = &done {
+                self.fonts.ensure(ctx, e);
+            }
             self.account.apply(done);
         }
         if let Some(op) = self.account.show(ctx) {
