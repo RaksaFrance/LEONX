@@ -72,9 +72,11 @@
 //! (formule de Sabine : RT60 = 0,161·V / (S·α)) ; une resource peut la
 //! remplacer. Dans le puits, c'est la plus petite pièce : elle l'emporte sur
 //! le bâtiment autour. Hors du puits, sa traîne s'entend depuis le palier de
-//! son étage, étouffée par ce qui l'en sépare.
+//! son étage, étouffée par ce qui l'en sépare. Ses premières réflexions
+//! viennent des paliers et demi-paliers tout proches (voir `early`).
 
 use crate::fx::{Biquad, OPEN};
+use crate::early::Plate;
 use crate::reverb::Acoustics;
 use std::collections::{BTreeMap, HashMap};
 
@@ -125,6 +127,13 @@ pub const WELL_FLOOR_DB: f32 = 1.5;
 pub const WELL_FLOOR_CUTOFF: f32 = 0.85;
 /// Escaliers et cages : cherchés jusqu'à cette distance des joueurs.
 const STAIR_REACH: f32 = 24.0;
+/// Part du puits que couvre un palier d'étage (avec le départ des volées),
+/// et un demi-palier entre deux étages : le reste est le jour de l'escalier.
+pub const LANDING_COVER: f32 = 0.5;
+pub const HALF_LANDING_COVER: f32 = 0.25;
+/// Épaisseur d'un palier et d'un demi-palier.
+const LANDING_THICKNESS: f32 = 0.3;
+const HALF_LANDING_THICKNESS: f32 = 0.2;
 /// Points d'un couloir au plus.
 pub const MAX_CORRIDOR_POINTS: usize = 32;
 /// Angle de couloir : perte pour un virage de 90° (dB). Moins qu'au bord
@@ -529,6 +538,9 @@ pub struct Stairwell {
     shaft: Wall,
     /// Le puits vu comme une pièce : il résonne.
     room: Room,
+    /// Sol, paliers, demi-paliers et plafond : ce qui renvoie la voix dans
+    /// le puits (premières réflexions).
+    plates: Vec<Plate>,
 }
 
 impl Stairwell {
@@ -548,7 +560,17 @@ impl Stairwell {
         let (z0, z1) = (floors[0] + 0.1, floors[floors.len() - 1] + STAIR_HEADROOM);
         let shaft = Wall::new([center[0], center[1], (z0 + z1) / 2.0], [size[0], size[1], z1 - z0], heading, Material::Glass)?;
         let room = Room { area: shaft, acoustics: shaft_acoustics(size, z1 - z0, reflectivity) };
-        Ok(Stairwell { center, size, heading, floors, reflectivity, shaft, room })
+        // Sol du bas, puis à chaque étage un palier, entre deux étages un
+        // demi-palier (escalier à deux volées, tournant à mi-hauteur), et le
+        // plafond du puits.
+        let mut plates = vec![Plate { top: floors[0], bottom: f32::NEG_INFINITY, cover: 1.0 }];
+        for f in floors.windows(2) {
+            let mid = (f[0] + f[1]) / 2.0;
+            plates.push(Plate { top: mid, bottom: mid - HALF_LANDING_THICKNESS, cover: HALF_LANDING_COVER });
+            plates.push(Plate { top: f[1], bottom: f[1] - LANDING_THICKNESS, cover: LANDING_COVER });
+        }
+        plates.push(Plate { top: f32::INFINITY, bottom: z1, cover: 1.0 });
+        Ok(Stairwell { center, size, heading, floors, reflectivity, shaft, room, plates })
     }
 
     /// Remplace l'acoustique tirée de la forme du puits.
@@ -560,6 +582,12 @@ impl Stairwell {
     /// Le puits vu comme une pièce.
     pub fn room(&self) -> &Room {
         &self.room
+    }
+
+    /// Ce qui renvoie la voix dans le puits : sol, paliers, demi-paliers,
+    /// plafond, du bas vers le haut.
+    pub fn plates(&self) -> &[Plate] {
+        &self.plates
     }
 
     /// L'étage où l'on se tient, pour une oreille à l'altitude `z` (à
@@ -2606,6 +2634,11 @@ mod tests {
         // Acoustique imposée.
         let s = Stairwell::new([0.0, 0.0], [4.0, 6.0], 0.0, vec![0.0, 4.0], 0.6).unwrap().with_acoustics(Acoustics::preset("eglise").unwrap());
         assert_eq!(s.room().acoustics.name, "eglise");
+        // Sol, trois demi-paliers, trois paliers, plafond.
+        let p = w.stairwell(id).unwrap().plates();
+        assert_eq!(p.len(), 8);
+        assert_eq!((p[0].cover, p[1].top, p[1].cover, p[2].top, p[2].bottom, p[2].cover), (1.0, 2.0, HALF_LANDING_COVER, 4.0, 3.7, LANDING_COVER));
+        assert_eq!((p[7].bottom, p[7].cover), (14.5, 1.0));
         assert!(w.remove("r", id));
         assert_eq!(w.room_at([0.0, 0.0, 6.0]), Some(building));
         assert!(w.room(id).is_none());

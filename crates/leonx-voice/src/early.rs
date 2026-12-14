@@ -19,6 +19,16 @@
 //! qui ont touché deux parois, sont plus sourds. La traîne de la
 //! réverbération prend la suite.
 //!
+//! Dans le puits d'une cage d'escalier, ce ne sont pas le sol du bas et le
+//! plafond du haut qui renvoient la voix, mais les **paliers et volées**
+//! tout proches : à chaque étage, une plaque horizontale qui couvre la moitié
+//! du puits (le reste est le jour de l'escalier), et entre deux étages un
+//! demi-palier (un quart). Chaque plaque renvoie sa part ; le son qui passe
+//! à travers (par le jour) va rebondir sur les suivantes, plus loin et plus
+//! tard. Au second ordre : aller-retour entre le palier du dessous et celui
+//! du dessus (le « flottement » des cages d'escalier), et arêtes entre un mur
+//! du puits et un palier.
+//!
 //! Quand quelqu'un bouge, les échos changent de retard : on passe de
 //! l'ancien jeu d'échos au nouveau en fondu sur la trame (pas de clic).
 
@@ -60,6 +70,32 @@ impl Tap {
     }
 }
 
+/// Une plaque horizontale dans un puits : palier, demi-palier, sol ou
+/// plafond. Elle renvoie le son par-dessus (`top`) vers ce qui est au-dessus,
+/// par-dessous (`bottom`) vers ce qui est en dessous, en proportion de ce
+/// qu'elle couvre du puits (`cover`, 0 à 1) ; le reste passe à travers.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Plate {
+    pub top: f32,
+    pub bottom: f32,
+    pub cover: f32,
+}
+
+/// Un écho venu de l'image `img` (repère de la boîte `room`), de gain `gain`.
+fn tap(room: &Wall, listener: &Listener, l: [f32; 3], img: [f32; 3], direct: f32, gain: f32, order: u8) -> Option<Tap> {
+    let d = ((l[0] - img[0]).powi(2) + (l[1] - img[1]).powi(2) + (l[2] - img[2]).powi(2)).sqrt();
+    let delay = ((d - direct) / SPEED_OF_SOUND * SAMPLE_RATE as f32) as usize;
+    let gain = gain * direct / d;
+    if d <= direct || delay == 0 || delay >= MAX_DELAY || gain < MIN_GAIN {
+        return None;
+    }
+    let (pan, front) = direction(listener, room.from_local(img));
+    let theta = FRAC_PI_4 * (1.0 + 0.8 * pan.clamp(-1.0, 1.0));
+    // Écho venu de derrière : un peu plus faible (l'oreille est tournée).
+    let back = if front < 0.0 { 1.0 + 0.25 * front } else { 1.0 };
+    Some(Tap { delay, left: theta.cos() * SQRT_2 * gain * back, right: theta.sin() * SQRT_2 * gain * back, order })
+}
+
 /// Position d'une image le long d'un axe, après `n` rebonds (n < 0 : en
 /// commençant par la face négative) dans une boîte de demi-taille `h` :
 /// x = 2·n·h + (−1)ⁿ·s.
@@ -84,22 +120,77 @@ pub fn image_sources(room: &Wall, reflectivity: f32, listener: &Listener, speake
                     continue;
                 }
                 let img = [image_coord(nx, room.half[0], s[0]), image_coord(ny, room.half[1], s[1]), image_coord(nz, room.half[2], s[2])];
-                let d = dist(l, img);
-                let delay = ((d - direct) / SPEED_OF_SOUND * SAMPLE_RATE as f32) as usize;
-                let gain = r.powi(k) * direct / d;
-                if d <= direct || delay == 0 || delay >= MAX_DELAY || gain < MIN_GAIN {
-                    continue;
-                }
-                let (pan, front) = direction(listener, room.from_local(img));
-                let theta = FRAC_PI_4 * (1.0 + 0.8 * pan.clamp(-1.0, 1.0));
-                // Écho venu de derrière : un peu plus faible (l'oreille est tournée).
-                let back = if front < 0.0 { 1.0 + 0.25 * front } else { 1.0 };
-                taps.push(Tap {
-                    delay,
-                    left: theta.cos() * SQRT_2 * gain * back,
-                    right: theta.sin() * SQRT_2 * gain * back,
-                    order: k as u8,
-                });
+                taps.extend(tap(room, listener, l, img, direct, r.powi(k), k as u8));
+            }
+        }
+    }
+    taps.sort_by(|a, b| a.delay.cmp(&b.delay).then(a.order.cmp(&b.order)));
+    taps
+}
+
+/// Échos dans le puits `shaft` d'une cage d'escalier : les quatre murs du
+/// puits (comme une pièce), et, au lieu du sol et du plafond, les plaques
+/// `plates` (altitudes du monde) au-dessous et au-dessus des deux joueurs.
+pub fn shaft_sources(shaft: &Wall, plates: &[Plate], reflectivity: f32, listener: &Listener, speaker: [f32; 3], order: u8) -> Vec<Tap> {
+    let (l, s) = (shaft.to_local(listener.pos), shaft.to_local(speaker));
+    let dist = |a: [f32; 3], b: [f32; 3]| ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
+    let direct = dist(l, s).max(MIN_DIRECT);
+    let r = reflectivity.clamp(0.0, 0.95);
+    let order = order.clamp(1, MAX_ORDER) as i32;
+    let mut taps = Vec::with_capacity(32);
+    // Les murs du puits (et leurs coins au second ordre).
+    let mut walls = Vec::with_capacity(4);
+    for nx in -order..=order {
+        for ny in -order..=order {
+            let k = nx.abs() + ny.abs();
+            if k == 0 || k > order {
+                continue;
+            }
+            let img = [image_coord(nx, shaft.half[0], s[0]), image_coord(ny, shaft.half[1], s[1]), s[2]];
+            if k == 1 {
+                walls.push(img);
+            }
+            taps.extend(tap(shaft, listener, l, img, direct, r.powi(k), k as u8));
+        }
+    }
+    // Les plaques : du plus proche au plus loin, au-dessous puis au-dessus
+    // des deux joueurs. Ce qui passe à travers une plaque (aller et retour)
+    // va jusqu'à la suivante. (altitude du reflet, part renvoyée)
+    let cz = shaft.center[2];
+    let (lo, hi) = (l[2].min(s[2]) + cz, l[2].max(s[2]) + cz);
+    let mut below: Vec<&Plate> = plates.iter().filter(|p| p.top <= lo).collect();
+    below.sort_by(|a, b| b.top.total_cmp(&a.top));
+    let mut above: Vec<&Plate> = plates.iter().filter(|p| p.bottom >= hi).collect();
+    above.sort_by(|a, b| a.bottom.total_cmp(&b.bottom));
+    let mirrors = |list: &[&Plate], face: fn(&Plate) -> f32| {
+        let mut through = 1.0f32;
+        let mut out = Vec::new();
+        for p in list {
+            let cover = p.cover.clamp(0.0, 1.0);
+            out.push((face(p) - cz, cover * through));
+            through *= (1.0 - cover) * (1.0 - cover);
+            if through * r < MIN_GAIN {
+                break;
+            }
+        }
+        out
+    };
+    let down = mirrors(&below, |p| p.top);
+    let up = mirrors(&above, |p| p.bottom);
+    for &(z, part) in down.iter().chain(&up) {
+        taps.extend(tap(shaft, listener, l, [s[0], s[1], 2.0 * z - s[2]], direct, r * part, 1));
+    }
+    if order >= 2 {
+        // Arêtes : un mur du puits et la plaque la plus proche.
+        for &(z, part) in down.first().into_iter().chain(up.first()) {
+            for w in &walls {
+                taps.extend(tap(shaft, listener, l, [w[0], w[1], 2.0 * z - s[2]], direct, r * r * part, 2));
+            }
+        }
+        // Aller-retour entre le palier du dessous et celui du dessus.
+        if let (Some(&(zb, pb)), Some(&(za, pa))) = (down.first(), up.first()) {
+            for z in [s[2] + 2.0 * (za - zb), s[2] - 2.0 * (za - zb)] {
+                taps.extend(tap(shaft, listener, l, [s[0], s[1], z], direct, r * r * pb * pa, 2));
             }
         }
     }
@@ -231,6 +322,64 @@ mod tests {
         // Pièce immense : les échos trop tardifs sont laissés à la traîne.
         let hall = Wall::new([0.0, 0.0, 1.0], [400.0, 400.0, 4.0], 0.0, Material::Glass).unwrap();
         assert_eq!(image_sources(&hall, 0.8, &l, [2.0, 0.0, 1.0], 2).len(), 4);
+    }
+
+    /// Puits de 4 × 6 m, étages tous les 4 m (sols à 0, 4, 8), palier de
+    /// 30 cm qui couvre la moitié du puits, demi-palier d'un quart.
+    fn shaft_plates() -> (Wall, Vec<Plate>) {
+        let shaft = Wall::new([0.0, 0.0, 5.3], [4.0, 6.0, 10.4], 0.0, Material::Glass).unwrap();
+        let plates = vec![
+            Plate { top: 0.0, bottom: f32::NEG_INFINITY, cover: 1.0 },
+            Plate { top: 2.0, bottom: 1.8, cover: 0.25 },
+            Plate { top: 4.0, bottom: 3.7, cover: 0.5 },
+            Plate { top: 6.0, bottom: 5.8, cover: 0.25 },
+            Plate { top: 8.0, bottom: 7.7, cover: 0.5 },
+            Plate { top: f32::INFINITY, bottom: 10.5, cover: 1.0 },
+        ];
+        (shaft, plates)
+    }
+
+    /// Les paliers renvoient la voix de tout près, pas le fond du puits :
+    /// au 1er étage (oreille à 5 m), le palier du dessous (4 m) et le
+    /// demi-palier du dessus (5,8 m) ; le sol du rez-de-chaussée, plus loin,
+    /// ne renvoie que ce qui a passé le jour.
+    #[test]
+    fn landings_echo() {
+        let (shaft, plates) = shaft_plates();
+        let l = Listener { pos: [0.0, -1.0, 5.0], heading: 0.0 };
+        let sp = [0.0, 1.0, 5.0];
+        let taps = shaft_sources(&shaft, &plates, 0.8, &l, sp, 1);
+        let ms = |z: f32| ((4.0f32 + (2.0 * (5.0 - z)).powi(2)).sqrt() - 2.0) / SPEED_OF_SOUND * 1000.0;
+        let find = |z: f32| taps.iter().find(|t| (t.delay_ms() - ms(z)).abs() < 0.05).copied();
+        let landing = find(4.0).expect("palier du dessous");
+        let half = find(5.8).expect("demi-palier du dessus");
+        // Palier : 0,8 × 0,5 × (2 m / 2,8 m) ; demi-palier : 0,8 × 0,25 × 2 / 2,6.
+        assert!((landing.gain() - 0.8 * 0.5 * 2.0 / 2.83).abs() < 0.02, "{landing:?}");
+        assert!((half.gain() - 0.8 * 0.25 * 2.0 / 2.56).abs() < 0.02, "{half:?}");
+        // Plus bas : le demi-palier (2 m), puis le sol, par le jour.
+        let floor = find(0.0).expect("sol, par le jour");
+        // Passé (aller et retour) le palier (moitié) puis le demi-palier (trois quarts).
+        let through = 0.5f32.powi(2) * 0.75f32.powi(2);
+        let d0 = (4.0f32 + 100.0).sqrt();
+        assert!((floor.gain() - 0.8 * through * 2.0 / d0).abs() < 0.01, "{floor:?}");
+        assert!(floor.gain() < landing.gain() / 5.0);
+        // Quatre murs, et les six plaques : trois en dessous, trois au-dessus.
+        assert_eq!(taps.iter().filter(|t| t.order == 1).count(), 10, "{taps:?}");
+        // Second ordre : arêtes et aller-retour entre les deux paliers.
+        let two = shaft_sources(&shaft, &plates, 0.8, &l, sp, 2);
+        let flutter = ((4.0f32 + (2.0f32 * (5.8 - 4.0)).powi(2)).sqrt() - 2.0) / SPEED_OF_SOUND * 1000.0;
+        assert!(two.iter().any(|t| t.order == 2 && (t.delay_ms() - flutter).abs() < 0.05), "aller-retour");
+        assert!(two.len() > taps.len() + 8);
+        // Puits tourné : mêmes retards.
+        let rot = |p: [f32; 3]| {
+            let (s, c) = 30f32.to_radians().sin_cos();
+            [c * p[0] - s * p[1], s * p[0] + c * p[1], p[2]]
+        };
+        let shaft_r = Wall::new([0.0, 0.0, 5.3], [4.0, 6.0, 10.4], 30.0, Material::Glass).unwrap();
+        let lr = Listener { pos: rot(l.pos), heading: 30.0 };
+        let d: Vec<usize> = two.iter().map(|t| t.delay).collect();
+        let dr: Vec<usize> = shaft_sources(&shaft_r, &plates, 0.8, &lr, rot(sp), 2).iter().map(|t| t.delay).collect();
+        assert_eq!(d, dr);
     }
 
     /// Second ordre : 18 échos de plus (24 en tout), là où la géométrie les

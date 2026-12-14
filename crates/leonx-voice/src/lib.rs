@@ -359,9 +359,14 @@ impl Engine {
                     }
                     // Premières réflexions : seulement dans la même pièce (sinon,
                     // les murs entre nous les rendent inaudibles).
-                    let same_room = sroom.filter(|r| lroom == Some(*r)).and_then(|r| world.room(r));
+                    // Dans le puits d'une cage d'escalier : paliers et demi-paliers.
+                    let same = sroom.filter(|r| lroom == Some(*r));
+                    let same_room = same.and_then(|r| world.room(r));
                     let taps = match (fx.reflections, &listener, same_room, self.positions.get(id)) {
-                        (true, Some(l), Some(room), Some(pos)) => early::image_sources(&room.area, room.acoustics.reflectivity, l, *pos, fx.reflection_order),
+                        (true, Some(l), Some(room), Some(pos)) => match same.and_then(|r| world.stairwell(r)) {
+                            Some(w) => early::shaft_sources(&room.area, w.plates(), room.acoustics.reflectivity, l, *pos, fx.reflection_order),
+                            None => early::image_sources(&room.area, room.acoustics.reflectivity, l, *pos, fx.reflection_order),
+                        },
                         _ => Vec::new(),
                     };
                     let damping = same_room.map_or(16_000.0, |r| r.acoustics.damping);
@@ -1045,6 +1050,47 @@ mod tests {
         assert!(db(floor_tail, in_tail).abs() < 3.0, "depuis l'étage, puits ouvert : {:.1} dB", db(floor_tail, in_tail));
         let (_, closed_tail, _) = tail([5.0, 0.0, 5.0], [-0.5, -1.0, 1.0], true);
         assert!(closed_tail > 1e-6 && db(closed_tail, floor_tail) < -15.0, "cage fermée : {:.1} dB", db(closed_tail, floor_tail));
+    }
+
+    /// Dans le puits d'une cage, les échos viennent des paliers : au 1er
+    /// étage, le premier écho vertical arrive bien plus tôt que celui d'une
+    /// boîte de même taille (sol à 5 m plus bas, plafond à 9 m plus haut).
+    #[test]
+    fn stairwell_echoes_off_the_landings() {
+        let mut voice = Speech::new(10);
+        let packets: Vec<(u32, Vec<u8>)> = {
+            let mut a = Engine::new();
+            a.forced = true;
+            a.capture_clean(&voice.take(FRAME * 30))
+        };
+        let run = |well: bool| {
+            let mut b = Engine::new();
+            b.effects.reverb = false;
+            b.effects.reflection_order = 1;
+            b.listener = Some(Listener { pos: [0.0, -1.0, 5.0], heading: 0.0 });
+            b.set_position(5, [0.0, 1.0, 5.0]);
+            if well {
+                b.world.add_stairwell("r", occlusion::Stairwell::new([0.0, 0.0], [4.0, 6.0], 0.0, vec![0.0, 4.0, 8.0, 12.0], 0.8).unwrap()).unwrap();
+            } else {
+                b.world.add_room("r", Room::new([0.0, 0.0, 7.3], [4.0, 6.0, 14.4], 0.0, Acoustics::preset("cage_escalier").unwrap()).unwrap()).unwrap();
+            }
+            let mut taps = Vec::new();
+            for (i, (seq, p)) in packets.iter().enumerate() {
+                b.receive(5, *seq, VoiceTarget::Proximity, 255, p.clone());
+                b.render();
+                if i == 20 {
+                    taps = b.reflections(5);
+                }
+            }
+            taps
+        };
+        let (well, boxed) = (run(true), run(false));
+        // Premier écho : le palier du dessous (2,8 m de chemin pour 2 m,
+        // 2,4 ms) ; dans la boîte, les murs latéraux (4,5 m, 7,2 ms).
+        let first = |t: &[early::Tap]| t.iter().map(|t| t.delay_ms()).fold(f32::MAX, f32::min);
+        assert!(first(&well) < 3.0, "palier du dessous : {} ms", first(&well));
+        assert!(first(&boxed) > 6.0, "boîte : {} ms", first(&boxed));
+        assert!(well.len() > boxed.len(), "{} contre {}", well.len(), boxed.len());
     }
 
     /// Premières réflexions : dans la même salle de bain, six échos à un

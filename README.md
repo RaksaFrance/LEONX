@@ -850,6 +850,32 @@ on("voiceTalking", |e: voice::VoiceTalking| { /* e.player, e.talking, e.target *
 
     Un test du moteur vérifie aussi que la traîne passe 15 dB plus bas
     derrière une paroi de béton du puits.
+  - **Échos des volées et paliers.** Dans le puits, les premières
+    réflexions ne viennent pas du sol du bas ni du plafond du haut, mais des
+    paliers tout proches :
+    - à chaque étage, un palier (avec le départ des volées) couvre la moitié
+      du puits ; entre deux étages, un demi-palier (escalier à deux volées)
+      en couvre un quart ; le reste est le jour de l'escalier ;
+    - chaque plaque renvoie sa part ; ce qui passe par le jour (aller et
+      retour) va rebondir sur les plaques suivantes, plus tard et plus
+      faiblement, jusqu'au sol et au plafond du puits ;
+    - au second ordre : l'aller-retour entre le palier du dessous et celui
+      du dessus (le « flottement » des cages d'escalier), et les arêtes
+      entre un mur du puits et le palier le plus proche ;
+    - les quatre murs du puits renvoient la voix comme dans une pièce.
+
+    Essai (Alice et Bob au 1er étage de la tour de test, dans le puits, à 4 m
+    l'un de l'autre, réverbération coupée) :
+
+    | Échos | Résultat |
+    |---|---|
+    | premier ordre | 9 échos : demi-palier du dessus à 0,9 ms (−20 dB), palier du dessous à 1,4 ms (−14 dB), murs vers 5 ms, plaques plus lointaines jusqu'à 20 ms |
+    | second ordre | 27 échos (18 de plus) |
+    | volume | −27,5 dBFS sans échos, −23,6 au premier ordre, −21,4 au second |
+
+    Dans une boîte de même taille, le premier écho venait des murs, à 7 ms ;
+    le sol, 5 m plus bas, vers 23 ms (le test du moteur vérifie le premier
+    écho : moins de 3 ms dans le puits, plus de 6 ms dans la boîte).
   - **Hors réseau.** Rien ne passe par le réseau, et la radio et le téléphone
     ne sont jamais étouffés.
 - **Réverbération des pièces** (proximité) : une voix dans un garage, une
@@ -1133,6 +1159,7 @@ Le futur client dans le jeu réutilisera le même moteur avec les natives de GTA
 - [x] Escaliers entre étages (la cage perce les dalles, la voix passe par la volée)
 - [x] Cages d'escalier sur plusieurs étages (puits qui perce toutes les dalles, perte par étage passé)
 - [x] Réverbération des cages d'escalier (acoustique tirée de la forme du puits, traîne entendue depuis les paliers)
+- [x] Échos des volées et paliers (paliers et demi-paliers partiels, son qui passe par le jour, flottement entre paliers)
 - [x] Réverbération des pièces (acoustiques décrites par les resources)
 - [x] Premières réflexions (sources images, échos des six faces de la pièce)
 - [x] Réflexions du second ordre (coins, arêtes, allers-retours : jusqu'à 24 échos)
