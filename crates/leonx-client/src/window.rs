@@ -31,6 +31,8 @@ pub struct Shared {
     pub status: String,
     /// Messages du chat (les [`crate::chat::KEPT`] derniers).
     pub chat: Vec<crate::chat::Line>,
+    /// `!chat …` : actions sur le chat, comme au clavier.
+    pub chat_commands: Vec<crate::chat::Command>,
 }
 
 impl Shared {
@@ -77,8 +79,10 @@ impl eframe::App for App {
                 self.capture = Some(path);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
             }
-            let start = s.chat.len().saturating_sub(crate::chat::OPEN_LINES);
-            (s.status.clone(), s.images.clone(), s.chat[start..].to_vec())
+            for c in s.chat_commands.drain(..) {
+                self.chat.command(c);
+            }
+            (s.status.clone(), s.images.clone(), s.chat.clone())
         };
         // La place du jeu : un fond sombre, et l'état du client.
         egui::CentralPanel::default().frame(egui::Frame::new().fill(egui::Color32::from_rgb(38, 52, 64)).inner_margin(8.0)).show(ctx, |ui| {

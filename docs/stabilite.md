@@ -48,6 +48,7 @@ de leur forum et de guides d'hébergeurs (sources en fin de page). Les protectio
 | Écoute de n'importe quel canal vocal (client Mumble modifié qui rejoint la radio de la police ou un canal à l'autre bout de la carte) | Espionnage, triche | Le serveur choisit seul les auditeurs de chaque trame : proximité calculée sur ses positions, canaux radio et appels attribués par les scripts serveur ; le client dit seulement sur quel canal il parle | fait |
 | Canal radio que le joueur s'attribue lui-même | Accès aux canaux réservés | Aucun message réseau ne permet de choisir un canal : seule une native serveur le fait, après les vérifications du script (`leonx.radio.services` dans `leonx-voix`) | fait |
 | Flood de trames vocales | Saturation du serveur et des auditeurs | Limite à part pour la voix (60 trames/s, rafale 100), trames de 512 octets au plus ; excédent jeté, puis expulsion ; file de réception bornée | fait |
+| Chat : message jeté en silence | Un joueur qui écrit vite croit avoir parlé alors que l'anti-spam a jeté son message | Le serveur prévient l'auteur (« Message non envoyé : vous écrivez trop vite », un avis par seconde au plus ; testé : rafale de 12 messages, 6 passent, un avis) | fait |
 | Serveur vocal séparé qui plante ou se désynchronise (« plus de voix jusqu'à la reconnexion ») | Voix coupée | Pas de serveur vocal à part : la voix passe par la connexion de jeu (QUIC, datagrammes), et l'état vocal est renvoyé au client à chaque changement | fait |
 
 ## Côté client

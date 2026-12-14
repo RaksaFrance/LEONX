@@ -1,7 +1,10 @@
 //! Chat de la fenêtre du client (`--fenetre`), en bas à gauche.
 //!
 //! - Les messages reçus restent [`SHOWN_FOR`] puis s'effacent ; chat ouvert,
-//!   on voit les [`OPEN_LINES`] derniers.
+//!   on voit [`OPEN_LINES`] lignes à la fois et on remonte dans les
+//!   [`KEPT`] derniers messages (molette, Page préc. / Page suiv.). La liste
+//!   reste collée en bas quand un message arrive, sauf si on relit plus
+//!   haut : « Revenir en bas » apparaît alors.
 //! - **T** ou **Entrée** ouvre la saisie (pas quand un menu a le focus),
 //!   **Entrée** envoie, **Échap** ferme sans envoyer (sans fermer le menu
 //!   derrière), **↑ / ↓** rappellent les lignes déjà envoyées.
@@ -14,9 +17,10 @@ use std::time::{Duration, Instant};
 /// Durée d'affichage d'un message, chat fermé (il s'efface pendant la
 /// dernière seconde).
 pub const SHOWN_FOR: Duration = Duration::from_secs(10);
-/// Messages visibles, chat fermé / ouvert.
+/// Messages visibles chat fermé ; hauteur du chat ouvert, en lignes.
 pub const CLOSED_LINES: usize = 6;
 pub const OPEN_LINES: usize = 14;
+const LINE_HEIGHT: f32 = 20.0;
 /// Messages gardés.
 pub const KEPT: usize = 100;
 /// Longueur d'une ligne (le serveur coupe au-delà).
@@ -40,9 +44,10 @@ pub struct Line {
     pub at: Instant,
 }
 
-/// Les messages à montrer, avec leur opacité (0 à 1).
+/// Les messages à montrer, avec leur opacité (0 à 1). Ouvert : tous (on
+/// les fait défiler).
 pub fn visible(lines: &[Line], open: bool, now: Instant) -> Vec<(&Line, f32)> {
-    let take = if open { OPEN_LINES } else { CLOSED_LINES };
+    let take = if open { KEPT } else { CLOSED_LINES };
     let start = lines.len().saturating_sub(take);
     lines[start..]
         .iter()
@@ -56,6 +61,24 @@ pub fn visible(lines: &[Line], open: bool, now: Instant) -> Vec<(&Line, f32)> {
         .collect()
 }
 
+fn lines_ui(ui: &mut egui::Ui, shown: &[(&Line, f32)]) {
+    for (l, alpha) in shown {
+        let a = |c: Color32| c.gamma_multiply(*alpha);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            match l.kind {
+                Kind::Player => {
+                    ui.label(RichText::new(format!("{} :", l.from.as_deref().unwrap_or("?"))).strong().color(a(Color32::from_rgb(255, 140, 205))));
+                    ui.label(RichText::new(&l.text).color(a(Color32::from_gray(235))));
+                }
+                Kind::System => {
+                    ui.label(RichText::new(&l.text).color(a(Color32::from_rgb(235, 205, 120))));
+                }
+            }
+        });
+    }
+}
+
 /// La boîte de chat : ce qui dure d'une image à l'autre.
 #[derive(Default)]
 pub struct ChatBox {
@@ -66,6 +89,37 @@ pub struct ChatBox {
     recall: Option<usize>,
     /// Où est le champ de saisie (pour les tests).
     pub input_rect: Option<egui::Rect>,
+    /// Défilement à l'image précédente.
+    pub scroll: Scroll,
+    /// Position demandée pour l'image suivante (Page préc./suiv.).
+    jump: Option<f32>,
+    /// Aller tout en bas (ouverture, « Revenir en bas ») : gardé jusqu'à y être.
+    to_bottom: bool,
+}
+
+/// Ce que fait le clavier, pour `!chat …` (client de test).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Command {
+    Open,
+    Close,
+    PageUp,
+    PageDown,
+}
+
+/// Où en est le défilement du chat ouvert.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct Scroll {
+    /// Décalage depuis le haut, et son maximum (tout en bas).
+    pub offset: f32,
+    pub max: f32,
+    /// Hauteur visible.
+    pub page: f32,
+}
+
+impl Scroll {
+    pub fn at_bottom(&self) -> bool {
+        self.offset >= self.max - 2.0
+    }
 }
 
 impl ChatBox {
@@ -77,11 +131,16 @@ impl ChatBox {
         if self.open {
             if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
                 self.close();
+            } else {
+                let (up, down) = ctx.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::PageUp), i.consume_key(Modifiers::NONE, Key::PageDown)));
+                if up || down {
+                    self.page(up);
+                }
             }
         } else if !menu && !ctx.wants_keyboard_input() {
             let opened = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::T) || i.consume_key(Modifiers::NONE, Key::Enter));
             if opened {
-                self.open = true;
+                self.command(Command::Open);
                 // Le « t » tapé pour ouvrir ne doit pas finir dans le champ.
                 ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Text(_))));
             }
@@ -95,20 +154,38 @@ impl ChatBox {
             let fill = if self.open { Color32::from_black_alpha(170) } else { Color32::from_black_alpha(90) };
             egui::Frame::new().fill(fill).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
                 ui.set_width(460.0);
-                for (l, alpha) in &shown {
-                    let a = |c: Color32| c.gamma_multiply(*alpha);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        match l.kind {
-                            Kind::Player => {
-                                ui.label(RichText::new(format!("{} :", l.from.as_deref().unwrap_or("?"))).strong().color(a(Color32::from_rgb(255, 140, 205))));
-                                ui.label(RichText::new(&l.text).color(a(Color32::from_gray(235))));
-                            }
-                            Kind::System => {
-                                ui.label(RichText::new(&l.text).color(a(Color32::from_rgb(235, 205, 120))));
-                            }
+                if self.open {
+                    let mut area = egui::ScrollArea::vertical()
+                        .id_salt("leonx-chat-lignes")
+                        .max_height(OPEN_LINES as f32 * LINE_HEIGHT)
+                        .auto_shrink([false, true])
+                        // Coller en bas, sauf l'image où l'on saute ailleurs.
+                        .stick_to_bottom(self.jump.is_none());
+                    if let Some(y) = self.jump.take() {
+                        area = area.vertical_scroll_offset(y);
+                    }
+                    let to_bottom = self.to_bottom;
+                    let out = area.show(ui, |ui| {
+                        lines_ui(ui, &shown);
+                        if to_bottom {
+                            ui.scroll_to_cursor_animation(Some(egui::Align::BOTTOM), egui::style::ScrollAnimation::none());
                         }
                     });
+                    let max = (out.content_size.y - out.inner_rect.height()).max(0.0);
+                    self.scroll = Scroll { offset: out.state.offset.y.min(max), max, page: out.inner_rect.height() };
+                    if self.to_bottom && self.scroll.at_bottom() {
+                        self.to_bottom = false;
+                    }
+                    if !self.scroll.at_bottom() {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Messages plus récents en bas").small().color(Color32::from_gray(160)));
+                            if ui.small_button("Revenir en bas").clicked() {
+                                self.to_bottom = true;
+                            }
+                        });
+                    }
+                } else {
+                    lines_ui(ui, &shown);
                 }
                 if self.open {
                     let r = ui.add(
@@ -134,6 +211,24 @@ impl ChatBox {
             });
         });
         sent
+    }
+
+    /// Comme les touches T, Échap, Page préc. et Page suiv.
+    pub fn command(&mut self, c: Command) {
+        match c {
+            Command::Open => {
+                self.open = true;
+                self.to_bottom = true;
+            }
+            Command::Close => self.close(),
+            Command::PageUp | Command::PageDown if self.open => self.page(c == Command::PageUp),
+            _ => {}
+        }
+    }
+
+    fn page(&mut self, up: bool) {
+        let page = (self.scroll.page * 0.8).max(LINE_HEIGHT);
+        self.jump = Some(if up { (self.scroll.offset - page).max(0.0) } else { self.scroll.offset + page });
     }
 
     /// Ce qui est en cours de saisie.
@@ -175,6 +270,8 @@ impl ChatBox {
         self.input.clear();
         self.recall = None;
         self.input_rect = None;
+        self.jump = None;
+        self.to_bottom = false;
     }
 }
 
@@ -273,6 +370,68 @@ mod tests {
         assert_eq!(visible(&lines, true, now).len(), 3, "ouvert : tout l'historique récent");
         lines.extend((0..20).map(|i| line(0, &format!("m{i}"))));
         assert_eq!(visible(&lines, false, now).len(), CLOSED_LINES);
-        assert_eq!(visible(&lines, true, now).len(), OPEN_LINES);
+        assert_eq!(visible(&lines, true, now).len(), 23, "ouvert : tout, on fait défiler");
+    }
+
+    fn many(n: usize) -> Vec<Line> {
+        let now = Instant::now();
+        (0..n).map(|i| Line { from: Some("Boris".into()), text: format!("message {i}"), kind: Kind::Player, at: now }).collect()
+    }
+
+    fn frame_with(ctx: &egui::Context, chat: &mut ChatBox, lines: &[Line], events: Vec<Event>) {
+        let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0))), events, ..Default::default() };
+        let _ = ctx.run(input, |ctx| {
+            chat.show(ctx, lines, false, Instant::now());
+        });
+    }
+
+    #[test]
+    fn scrolling() {
+        let (ctx, mut chat) = (egui::Context::default(), ChatBox::default());
+        let mut lines = many(60);
+        frame_with(&ctx, &mut chat, &lines, key(Key::Enter));
+        for _ in 0..3 {
+            frame_with(&ctx, &mut chat, &lines, vec![]);
+        }
+        let s = chat.scroll;
+        assert!(s.max > 0.0, "60 messages dépassent la hauteur : {s:?}");
+        assert!(s.at_bottom(), "on ouvre en bas : {s:?}");
+        // Page préc. : on remonte ; un message qui arrive ne fait pas redescendre.
+        frame_with(&ctx, &mut chat, &lines, key(Key::PageUp));
+        frame_with(&ctx, &mut chat, &lines, vec![]);
+        let up = chat.scroll;
+        assert!(up.offset < s.offset - 100.0, "{up:?}");
+        lines.push(many(1).remove(0));
+        frame_with(&ctx, &mut chat, &lines, vec![]);
+        frame_with(&ctx, &mut chat, &lines, vec![]);
+        assert!((chat.scroll.offset - up.offset).abs() < 1.0 && !chat.scroll.at_bottom(), "{:?}", chat.scroll);
+        // La molette remonte aussi (pointeur sur le chat).
+        let pos = chat.input_rect.unwrap().center() - Vec2::new(0.0, 60.0);
+        frame_with(&ctx, &mut chat, &lines, vec![Event::PointerMoved(pos)]);
+        let before = chat.scroll.offset;
+        let wheel = Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: Vec2::new(0.0, 120.0), modifiers: Modifiers::NONE };
+        for _ in 0..5 {
+            frame_with(&ctx, &mut chat, &lines, vec![wheel.clone()]);
+        }
+        assert!(chat.scroll.offset < before, "molette : {before} → {:?}", chat.scroll);
+        // Page suiv. jusqu'en bas, puis un message arrive : on reste en bas.
+        for _ in 0..30 {
+            frame_with(&ctx, &mut chat, &lines, key(Key::PageDown));
+        }
+        frame_with(&ctx, &mut chat, &lines, vec![]);
+        assert!(chat.scroll.at_bottom(), "{:?}", chat.scroll);
+        lines.extend(many(3));
+        for _ in 0..2 {
+            frame_with(&ctx, &mut chat, &lines, vec![]);
+        }
+        assert!(chat.scroll.at_bottom(), "collé en bas : {:?}", chat.scroll);
+        // Remonter, fermer, rouvrir : on repart du bas.
+        frame_with(&ctx, &mut chat, &lines, key(Key::PageUp));
+        frame_with(&ctx, &mut chat, &lines, key(Key::Escape));
+        frame_with(&ctx, &mut chat, &lines, key(Key::Enter));
+        for _ in 0..2 {
+            frame_with(&ctx, &mut chat, &lines, vec![]);
+        }
+        assert!(chat.scroll.at_bottom(), "{:?}", chat.scroll);
     }
 }

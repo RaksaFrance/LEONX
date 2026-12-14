@@ -40,7 +40,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot};
 
@@ -331,6 +331,8 @@ async fn handle_connection(
     };
 
     let (tx, mut out_rx) = mpsc::channel::<ServerMsg>(config.send_queue);
+    // Pour prévenir le joueur d'un message de chat jeté (anti-spam).
+    let notice_tx = tx.clone();
     let (reply_tx, reply_rx) = oneshot::channel();
     events.send(GameEvent::Join { name, license, account, addr, tx, reply: reply_tx })?;
     let id = match reply_rx.await? {
@@ -432,6 +434,7 @@ async fn handle_connection(
     });
 
     let mut limiter = Limiter::new(&config.rate_limit);
+    let mut last_notice: Option<Instant> = None;
     let reason = loop {
         let msg = match inbox.recv().await {
             Some(Input::Msg(msg)) => msg,
@@ -451,13 +454,24 @@ async fn handle_connection(
                     break "arrêt du serveur".to_string();
                 }
             }
-            Ok(false) => {}
+            Ok(false) => {
+                // Un message de chat jeté : l'auteur le sait (un avis par seconde au plus).
+                if matches!(msg, ClientMsg::Chat { .. }) && notice_due(&mut last_notice, Instant::now()) {
+                    let text = format!(
+                        "Message non envoyé : vous écrivez trop vite ({} par seconde au plus).",
+                        config.rate_limit.chat_per_sec
+                    );
+                    let _ = notice_tx.try_send(ServerMsg::Chat { from: None, text });
+                }
+            }
             Err(reason) => {
                 let _ = events.send(GameEvent::Abuse { id, reason: reason.clone() });
                 break reason;
             }
         }
     };
+    // Sans cet envoyeur, le writer s'arrête dès que le monde oublie le joueur.
+    drop(notice_tx);
     let _ = events.send(GameEvent::Left { id, reason });
     stream_reader.abort();
     dgram_reader.abort();
@@ -465,6 +479,15 @@ async fn handle_connection(
     let _ = tokio::time::timeout(Duration::from_secs(3), writer).await;
     conn.close(VarInt::from_u32(0), b"");
     Ok(())
+}
+
+/// Un avis au plus par seconde.
+fn notice_due(last: &mut Option<Instant>, now: Instant) -> bool {
+    if last.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(1)) {
+        return false;
+    }
+    *last = Some(now);
+    true
 }
 
 /// État partagé des requêtes HTTP.
@@ -820,5 +843,14 @@ mod handshake_tests {
         let id = Identity::generate();
         let got = run("", 3, signed(&id, None)).await;
         assert!(got.unwrap_err().reason.contains("version du protocole"));
+    }
+
+    #[test]
+    fn chat_drop_notices_are_throttled() {
+        let t0 = Instant::now();
+        let mut last = None;
+        assert!(notice_due(&mut last, t0));
+        assert!(!notice_due(&mut last, t0 + Duration::from_millis(500)));
+        assert!(notice_due(&mut last, t0 + Duration::from_millis(1100)));
     }
 }

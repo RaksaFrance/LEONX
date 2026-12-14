@@ -649,7 +649,13 @@ egui pour Direct3D.
 - **Chat** en bas à gauche : les messages restent 10 s puis s'effacent.
   **T** ou **Entrée** ouvre la saisie (sauf quand un menu a le focus),
   **Entrée** envoie, **Échap** ferme sans envoyer (le menu derrière reste
-  ouvert), **↑ / ↓** rappellent les lignes déjà envoyées. Une ligne tapée
+  ouvert), **↑ / ↓** rappellent les lignes déjà envoyées. Chat ouvert, on remonte
+  dans les 100 derniers messages (molette, **Page préc. / Page suiv.**) ;
+  la liste reste collée en bas quand un message arrive, sauf si on relit
+  plus haut (« Revenir en bas » apparaît). Test : `!chat
+  ouvrir|fermer|haut|bas`. Un message jeté par l'anti-spam du serveur
+  n'est plus perdu en silence : l'auteur reçoit « Message non envoyé :
+  vous écrivez trop vite » (un avis par seconde au plus). Une ligne tapée
   part comme dans le terminal : texte → chat, `/cmd` → commande. Les
   arrivées et départs sont ceux que le serveur annonce.
 
@@ -659,7 +665,9 @@ avec ses boutons. La quantité tapée s'affiche dans le champ, et Échap
 ferme la boutique en laissant le HUD. Avec un serveur nommé « ★ LEONX RP ● Москва → 中文服务器 한국어 » et le
 pseudo « Лея★ », le HUD et la ligne d'état s'affichent sans carré. Chat : un second
 joueur arrive, écrit « Привет ! 你好 ★ » puis `/me`, et s'en va ; tout
-s'affiche dans le chat de la fenêtre, qui s'efface au bout de 10 s.
+s'affiche dans le chat de la fenêtre, qui s'efface au bout de 10 s. Défilement :
+30 messages envoyés ; chat ouvert en bas, remonté au début de deux pages,
+il y reste quand un nouveau message arrive.
 
 ### Chat vocal
 
@@ -1350,6 +1358,7 @@ Le futur client dans le jeu réutilisera le même moteur avec les natives de GTA
 - [x] Police complète du launcher (polices du système en secours, écritures d'Asie chargées à la demande)
 - [x] Polices de secours dans la fenêtre du client (module partagé avec le launcher)
 - [x] Chat dans la fenêtre du client (T pour écrire, messages qui s'effacent, historique)
+- [x] Défilement du chat (100 messages, molette, Page préc. / suiv., collé en bas) et avis « vous écrivez trop vite »
 - [x] Entités et véhicules, propriété réseau, state bags
 - [x] Streaming d'assets (dossier `stream/`, téléchargement vérifié avec reprise, cache)
 - [x] PNJ : tâches répliquées, simulation par le joueur proche ou le serveur, santé et mort

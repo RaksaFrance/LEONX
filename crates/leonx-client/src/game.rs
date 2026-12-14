@@ -1163,7 +1163,7 @@ impl Game {
                 return true;
             }
             "!help" => {
-                println!("texte → chat | /cmd → commande | !event nom {{json}} → événement serveur | !scripts | !assets | !ping | !entities | !armes | !arme <nom> | !tirer … | !rafale … | !recharger | !foncer <m/s> | !stop | !cercle | !ui | !capture <f.png> | !clic <bouton> | !saisir <champ> <texte> | !echap | !parler <s> [radio|appel] [Hz|voix] | !parler-wav <f> | !micro-simule <s> [voix|rien] [bruit] [écho] | !traitement [on|off] | !echo on|off | !bruit <niveau> | !gain on|off | !enregistrer <f> <s> | !micro on|off|liste|ptt|vad | !ptt [canal] | !perte <%> | !volume <id> <%> | !placer <x> <y> [cap] [z] | !effets 3d|radio|murs|reverb|reflexions on|off | !effets ordre 1|2 | !mur <x1> <y1> <x2> <y2> [matière] | !porte <x1> <y1> <x2> <y2> [ouverture %] [matière] | !porte <id> <ouverture %> | !couloir <largeur> <x1> <y1> <x2> <y2> [<x3> <y3> …] | !escalier <x1> <y1> <z1> <x2> <y2> <z2> [largeur] | !dalle <x1> <y1> <x2> <y2> <z> | !cage <x> <y> <largeur> <longueur> <cap> <sol1> <sol2> [<sol3> …] | !piece <x1> <y1> <x2> <y2> <acoustique> | !murs [effacer] | !volradio <%> | !portee <n> | !voix | !id | !joueurs | !compte [creer <nom>|demande|accepter <code>|retirer <license>|secours <nom> <clé>] | !quit");
+                println!("texte → chat | /cmd → commande | !event nom {{json}} → événement serveur | !scripts | !assets | !ping | !entities | !armes | !arme <nom> | !tirer … | !rafale … | !recharger | !foncer <m/s> | !stop | !cercle | !ui | !capture <f.png> | !clic <bouton> | !saisir <champ> <texte> | !echap | !chat ouvrir|fermer|haut|bas | !parler <s> [radio|appel] [Hz|voix] | !parler-wav <f> | !micro-simule <s> [voix|rien] [bruit] [écho] | !traitement [on|off] | !echo on|off | !bruit <niveau> | !gain on|off | !enregistrer <f> <s> | !micro on|off|liste|ptt|vad | !ptt [canal] | !perte <%> | !volume <id> <%> | !placer <x> <y> [cap] [z] | !effets 3d|radio|murs|reverb|reflexions on|off | !effets ordre 1|2 | !mur <x1> <y1> <x2> <y2> [matière] | !porte <x1> <y1> <x2> <y2> [ouverture %] [matière] | !porte <id> <ouverture %> | !couloir <largeur> <x1> <y1> <x2> <y2> [<x3> <y3> …] | !escalier <x1> <y1> <z1> <x2> <y2> <z2> [largeur] | !dalle <x1> <y1> <x2> <y2> <z> | !cage <x> <y> <largeur> <longueur> <cap> <sol1> <sol2> [<sol3> …] | !piece <x1> <y1> <x2> <y2> <acoustique> | !murs [effacer] | !volradio <%> | !portee <n> | !voix | !id | !joueurs | !compte [creer <nom>|demande|accepter <code>|retirer <license>|secours <nom> <clé>] | !quit");
                 return true;
             }
             // Outil de test : envoie une fausse position, comme un tricheur. Le
@@ -1221,6 +1221,22 @@ impl Game {
                     (None, _) => println!("[ui] pas de fenêtre (lancez le client avec --fenetre)"),
                     (_, true) => println!("usage : !capture <fichier.png>"),
                     (Some((shared, _)), false) => shared.lock().unwrap().capture = Some(path.into()),
+                }
+                return true;
+            }
+            // Outil de test : piloter le chat de la fenêtre sans clavier.
+            _ if text == "!chat" || text.starts_with("!chat ") => {
+                let cmd = match text[5..].trim() {
+                    "ouvrir" => Some(crate::chat::Command::Open),
+                    "fermer" => Some(crate::chat::Command::Close),
+                    "haut" => Some(crate::chat::Command::PageUp),
+                    "bas" => Some(crate::chat::Command::PageDown),
+                    _ => None,
+                };
+                match (&self.window, cmd) {
+                    (None, _) => println!("[ui] pas de fenêtre (lancez le client avec --fenetre)"),
+                    (_, None) => println!("usage : !chat ouvrir|fermer|haut|bas"),
+                    (Some((shared, _)), Some(c)) => shared.lock().unwrap().chat_commands.push(c),
                 }
                 return true;
             }
