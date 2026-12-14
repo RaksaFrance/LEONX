@@ -525,6 +525,40 @@ le masquer). `leonx-shop` ouvre un menu d'achat avec `/boutique`, et le serveur
 garde les prix et valide chaque achat. Dans le client de test : `!ui` affiche
 les panneaux en texte, `!clic <bouton>`, `!saisir <champ> <texte>`, `!echap`.
 
+#### Rendu graphique
+
+Les panneaux sont dessinés avec [egui] par `leonx_ui::draw` (option `egui`
+du crate `leonx-ui`). Ce code ne dépend que d'un contexte egui : le même
+servira dans le jeu, au-dessus de l'image de GTA VI, avec un moteur de rendu
+egui pour Direct3D.
+
+- **Placement** : chaque panneau est ancré à un coin, à un bord ou au
+  centre de l'écran, à 16 points du bord, dans un cadre sombre translucide.
+  Le panneau qui a le focus a un liseré bleu et passe au premier plan.
+- **Éléments** :
+  - titre, textes colorés selon leur style ;
+  - champs de saisie, bornés à leur longueur, caractères de contrôle retirés ;
+  - barres de progression, séparateurs ;
+  - boutons pleine largeur dans un menu, côte à côte dans une rangée ;
+  - images streamées : png ou jpg, 2048 × 2048 au plus, décodées une seule
+    fois. Une image illisible est remplacée par un texte.
+- **Souris et clavier** : seul le panneau qui a le focus réagit. Le HUD et
+  les menus du dessous sont dessinés mais inertes, et un bouton désactivé
+  ne réagit pas. **Échap** ferme toujours le panneau qui a le focus.
+- **Le dessin ne décide rien** : il renvoie des actions (clic, saisie,
+  Échap). Le client les applique à son état d'interface avec les mêmes
+  règles que `!clic`, `!saisir` et `!echap`, puis prévient la resource.
+- **Client de test** : `leonx-client --fenetre` ouvre une fenêtre de
+  1280 × 720. Les panneaux y sont dessinés au-dessus d'un fond qui tient la
+  place du jeu, avec une ligne d'état en bas (serveur, position). Le
+  terminal reste actif. `!capture <fichier.png>` enregistre la fenêtre.
+  Fermer la fenêtre quitte le client.
+
+Essai : HUD de `leonx-core` en haut à droite (nom, métier, argent en vert,
+barre de poids), indicateur de voix en bas à gauche, `/boutique` au centre
+avec ses boutons. La quantité tapée s'affiche dans le champ, et Échap
+ferme la boutique en laissant le HUD.
+
 ### Chat vocal
 
 Sur FiveM, la voix passe par un serveur Mumble intégré. Les canaux y sont
@@ -1151,7 +1185,7 @@ crates/
   leonx-net           transport : QUIC sur UDP, TLS 1.3, datagrammes, empreintes
   leonx-script-host   moteur de scripts : wasmtime, ABI, watchdog, mémoire, exports
   leonx-sdk           bibliothèque des scripts (on, emit, command, Player, server…)
-  leonx-ui            interface (NUI) : panneaux, validation, focus, limites
+  leonx-ui            interface (NUI) : panneaux, validation, focus, limites, rendu egui
   leonx-voice         audio du chat vocal : Opus (Rust pur), gigue, détection de voix, écho et bruit, voix 3D, murs, réverbération, radio, micro, haut-parleur
   leonx-server        serveur dédié : boucle de jeu, natives, réseau, HTTP, console
   leonx-client        client de test : scripts client, mode interactif et bots
@@ -1233,7 +1267,8 @@ Le futur client dans le jeu réutilisera le même moteur avec les natives de GTA
 - [x] Premières réflexions (sources images, échos des six faces de la pièce)
 - [x] Réflexions du second ordre (coins, arêtes, allers-retours : jusqu'à 24 échos)
 - [ ] Occlusion et pièces tirées des collisions du jeu lui-même (demande le client GTA VI)
-- [ ] Rendu graphique de l'interface dans le jeu (aujourd'hui : rendu texte du client de test)
+- [x] Rendu graphique de l'interface (egui ; fenêtre `--fenetre` du client de test)
+- [ ] Surcouche de l'interface dans l'image du jeu (demande le client GTA VI)
 - [ ] Client dans le jeu, quand une version PC de GTA VI existera
 
 ## Licence
@@ -1242,3 +1277,4 @@ MIT
 
 [wasmtime]: https://wasmtime.dev
 [quinn]: https://github.com/quinn-rs/quinn
+[egui]: https://github.com/emilk/egui

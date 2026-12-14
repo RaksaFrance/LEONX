@@ -16,6 +16,9 @@
 //! - Une resource ne voit et ne modifie que ses propres panneaux, et reçoit
 //!   seulement leurs événements.
 
+#[cfg(feature = "egui")]
+pub mod draw;
+
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -328,6 +331,18 @@ pub struct Ui {
     /// Pile des panneaux qui ont pris le focus (le dernier l'a).
     focus: Vec<(String, String)>,
     buckets: BTreeMap<String, Bucket>,
+    /// Change à chaque modification de ce qui est affiché.
+    version: u64,
+}
+
+/// Un panneau tel qu'il faut le dessiner : ce qu'il contient, ce que le
+/// joueur y a tapé, et s'il a le focus.
+#[derive(Debug, Clone, PartialEq)]
+pub struct View {
+    pub resource: String,
+    pub panel: Panel,
+    pub values: BTreeMap<String, String>,
+    pub focused: bool,
 }
 
 impl Ui {
@@ -366,13 +381,18 @@ impl Ui {
             self.focus.retain(|k| *k != key);
             self.focus.push(key);
         }
+        if shown != Shown::Unchanged {
+            self.version += 1;
+        }
         Ok(shown)
     }
 
     pub fn hide(&mut self, resource: &str, id: &str) -> bool {
         let key = (resource.to_string(), id.to_string());
         self.focus.retain(|k| *k != key);
-        self.panels.remove(&key).is_some()
+        let removed = self.panels.remove(&key).is_some();
+        self.version += removed as u64;
+        removed
     }
 
     /// Ferme tous les panneaux d'une resource (arrêtée ou en défaut).
@@ -381,7 +401,29 @@ impl Ui {
         self.buckets.remove(resource);
         let before = self.panels.len();
         self.panels.retain(|(r, _), _| r != resource);
-        before - self.panels.len()
+        let n = before - self.panels.len();
+        self.version += (n > 0) as u64;
+        n
+    }
+
+    /// Change à chaque modification de ce qui est affiché (pour ne redessiner
+    /// que si besoin).
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    /// Les panneaux dans l'ordre où les dessiner : d'abord ceux sans focus
+    /// (HUD), puis ceux qui l'ont pris, le dernier (qui a le focus) dessus.
+    pub fn views(&self) -> Vec<View> {
+        let view = |key: &(String, String), open: &Open| View {
+            resource: key.0.clone(),
+            panel: open.panel.clone(),
+            values: open.values.clone(),
+            focused: self.focus.last() == Some(key),
+        };
+        let mut out: Vec<View> = self.panels.iter().filter(|(k, _)| !self.focus.contains(k)).map(|(k, o)| view(k, o)).collect();
+        out.extend(self.focus.iter().filter_map(|k| self.panels.get(k).map(|o| view(k, o))));
+        out
     }
 
     pub fn resources(&self) -> Vec<String> {
@@ -404,6 +446,7 @@ impl Ui {
     pub fn escape(&mut self) -> Option<(String, UiEvent)> {
         let (resource, id) = self.focus.pop()?;
         self.panels.remove(&(resource.clone(), id.clone()));
+        self.version += 1;
         let event = UiEvent { panel: id, kind: "closed".into(), id: None, values: BTreeMap::new() };
         Some((resource, event))
     }
@@ -415,7 +458,10 @@ impl Ui {
         let (_, _, max_len) =
             open.panel.inputs().into_iter().find(|(id, _, _)| id == input).ok_or(format!("champ `{input}` introuvable"))?;
         let clean: String = text.chars().filter(|c| !c.is_control()).take(max_len).collect();
-        open.values.insert(input.to_string(), clean);
+        if open.values.get(input) != Some(&clean) {
+            open.values.insert(input.to_string(), clean);
+            self.version += 1;
+        }
         Ok(())
     }
 
@@ -585,6 +631,31 @@ mod tests {
         assert_eq!(throttled, 200 - UPDATES_BURST as usize);
         let later = now + Duration::from_secs(1);
         assert_ne!(ui.show("d", Panel::new("hud").text("x"), later), Ok(Shown::Throttled));
+    }
+
+    #[test]
+    fn views_in_drawing_order() {
+        let now = Instant::now();
+        let mut ui = Ui::default();
+        let v0 = ui.version();
+        ui.show("a", Panel::new("menu").focus(true), now).unwrap();
+        ui.show("hud", Panel::new("hud").text("100 $"), now).unwrap();
+        ui.show("b", shop(), now).unwrap();
+        let order: Vec<(String, bool)> = ui.views().into_iter().map(|v| (v.resource, v.focused)).collect();
+        assert_eq!(order, [("hud".into(), false), ("a".into(), false), ("b".into(), true)]);
+        let v1 = ui.version();
+        assert!(v1 > v0);
+        ui.show("hud", Panel::new("hud").text("100 $"), now).unwrap();
+        assert_eq!(ui.version(), v1, "rien n'a changé");
+        ui.type_text("quantite", "4").unwrap();
+        assert_eq!(ui.views()[2].values["quantite"], "4");
+        let v2 = ui.version();
+        assert!(v2 > v1);
+        ui.type_text("quantite", "4").unwrap();
+        assert_eq!(ui.version(), v2);
+        ui.escape();
+        assert!(ui.version() > v2);
+        assert!(ui.views()[1].focused, "le focus revient au menu de a");
     }
 
     #[test]

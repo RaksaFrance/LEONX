@@ -5,8 +5,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Rendu graphique des panneaux avec egui (fenêtre du client de test, et
+# demain la surcouche dans le jeu).
+egui = ["dep:egui", "dep:image"]
+
 [dependencies]
 serde.workspace = true
+egui = { version = "0.31", optional = true }
+image = { version = "0.25", optional = true, default-features = false, features = ["png", "jpeg"] }
 
 [dev-dependencies]
 serde_json.workspace = true

@@ -16,6 +16,7 @@ mod identity;
 mod known;
 mod natives;
 mod resources;
+mod window;
 
 use anyhow::{bail, Context};
 use clap::Parser;
@@ -48,6 +49,10 @@ pub struct Args {
     /// Ouvre le micro et le haut-parleur (chat vocal) dès la connexion
     #[arg(long)]
     audio: bool,
+    /// Ouvre une fenêtre qui dessine les panneaux d'interface des scripts
+    /// (souris, clavier, Échap), en plus du terminal
+    #[arg(long)]
+    fenetre: bool,
 }
 
 pub struct Session {
@@ -171,22 +176,51 @@ pub async fn connect(
     Ok(Session { incoming, out, player_id, server_name, link })
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
     let args = Args::parse();
+    let rt = tokio::runtime::Runtime::new()?;
+    if args.bots > 0 || !args.fenetre {
+        return rt.block_on(async_main(args));
+    }
+    // Fenêtre : elle tient le fil principal (exigé par Windows et macOS), le
+    // client tourne à côté.
+    let shared = Arc::new(Mutex::new(window::Shared::default()));
+    let (tx, rx) = mpsc::unbounded_channel();
+    let title = format!("LEONX — {}", args.name);
+    let game_shared = shared.clone();
+    let client = std::thread::spawn(move || {
+        let r = rt.block_on(async_main_window(args, game::Window { shared: game_shared.clone(), rx }));
+        game_shared.lock().unwrap().closed = true;
+        r
+    });
+    let shown = window::run(&title, shared, tx);
+    let r = client.join().map_err(|_| anyhow::anyhow!("le client s'est arrêté brutalement"))?;
+    shown.and(r)
+}
+
+async fn async_main_window(args: Args, window: game::Window) -> anyhow::Result<()> {
+    init_logs();
+    let identity = identity::load_or_create(&args.profile)?;
+    game::run(&args.server, &args.name, &identity, args.password.as_deref(), args.audio, Some(window)).await
+}
+
+fn init_logs() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,wasmtime=warn,cranelift=warn".into()),
+        )
+        .without_time()
+        .with_target(false)
+        .init();
+}
+
+async fn async_main(args: Args) -> anyhow::Result<()> {
     if args.bots > 0 {
         run_bots(&args).await
     } else {
-        tracing_subscriber::fmt()
-            .with_env_filter(
-                tracing_subscriber::EnvFilter::try_from_default_env()
-                    .unwrap_or_else(|_| "info,wasmtime=warn,cranelift=warn".into()),
-            )
-            .without_time()
-            .with_target(false)
-            .init();
+        init_logs();
         let identity = identity::load_or_create(&args.profile)?;
-        game::run(&args.server, &args.name, &identity, args.password.as_deref(), args.audio).await
+        game::run(&args.server, &args.name, &identity, args.password.as_deref(), args.audio, None).await
     }
 }
 

@@ -55,6 +55,9 @@ struct Prepared {
 }
 
 struct Game {
+    /// La fenêtre (`--fenetre`) et la version des panneaux qu'elle a vue.
+    window: Option<(Arc<Mutex<crate::window::Shared>>, u64)>,
+    window_label: String,
     state: Arc<Mutex<ClientState>>,
     scripts: ScriptHost<ClientNatives>,
     /// Scripts chargés : nom → empreinte.
@@ -107,7 +110,16 @@ struct DownloadStats {
     last_print: Instant,
 }
 
-pub async fn run(server: &str, name: &str, identity: &Identity, password: Option<&str>, audio: bool) -> anyhow::Result<()> {
+/// La fenêtre (`--fenetre`) vue de la boucle du client.
+pub struct Window {
+    pub shared: Arc<Mutex<crate::window::Shared>>,
+    pub rx: mpsc::UnboundedReceiver<crate::window::WinMsg>,
+}
+
+/// Taille maximale d'une image streamée montrée dans la fenêtre.
+const MAX_WINDOW_IMAGE: u64 = 8 * 1024 * 1024;
+
+pub async fn run(server: &str, name: &str, identity: &Identity, password: Option<&str>, audio: bool, window: Option<Window>) -> anyhow::Result<()> {
     let Session { incoming: mut srv_rx, out, player_id, server_name, link } =
         connect(server, name, identity, password, true).await?;
     println!("Connecté à « {server_name} » ({server}) en tant que {name} (#{player_id}). Tapez !help.");
@@ -169,6 +181,15 @@ pub async fn run(server: &str, name: &str, identity: &Identity, password: Option
         ui_cleanup: Instant::now(),
         speaking: None,
         voice_stats: VoiceStats::default(),
+        window: None,
+        window_label: format!("{name} sur « {server_name} » ({server})"),
+    };
+    let mut win_rx = match window {
+        Some(Window { shared, rx }) => {
+            game.window = Some((shared, u64::MAX));
+            Some(rx)
+        }
+        None => None,
     };
 
     let mut lines = spawn_stdin();
@@ -189,6 +210,14 @@ pub async fn run(server: &str, name: &str, identity: &Identity, password: Option
                 game.on_asset(event);
                 if !game.flush_queued() { break }
             }
+            Some(msg) = async {
+                match win_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if !game.on_window(msg) { break }
+            }
             line = lines.recv() => match line {
                 // Pendant le chargement initial, la saisie attend (comme un écran de chargement).
                 Some(line) if game.loading => game.queued.push(line),
@@ -196,6 +225,9 @@ pub async fn run(server: &str, name: &str, identity: &Identity, password: Option
                 None => break,
             },
         }
+    }
+    if let Some((shared, _)) = &game.window {
+        shared.lock().unwrap().closed = true;
     }
     match Session::end_reason(&link) {
         Some(reason) if reason != "déconnexion" => println!("Déconnecté : {reason}."),
@@ -218,6 +250,7 @@ impl Game {
 
     fn on_tick(&mut self) {
         self.cleanup_ui();
+        self.publish_ui();
         self.voice_tick();
         // Déplacement simulé en cercle (remplacé par le vrai personnage dans le jeu).
         {
@@ -667,6 +700,73 @@ impl Game {
 
     /// Ferme les panneaux des resources arrêtées ou en défaut : un script
     /// planté ne laisse jamais un menu bloqué à l'écran.
+    /// Fenêtre : applique un clic, une saisie ou Échap comme `!clic`,
+    /// `!saisir` et `!echap`. Faux : la fenêtre est fermée, on quitte.
+    fn on_window(&mut self, msg: crate::window::WinMsg) -> bool {
+        use leonx_ui::draw::Action;
+        match msg {
+            crate::window::WinMsg::Closed => return false,
+            crate::window::WinMsg::Action(Action::Click(id)) => {
+                let clicked = self.state.lock().unwrap().ui.click(&id);
+                match clicked {
+                    Ok((resource, event)) => {
+                        println!("[ui] clic sur {id} ({resource}/{})", event.panel);
+                        self.ui_event(&resource, &event);
+                    }
+                    Err(e) => println!("[ui] {e}"),
+                }
+            }
+            crate::window::WinMsg::Action(Action::Type { input, text }) => {
+                if let Err(e) = self.state.lock().unwrap().ui.type_text(&input, &text) {
+                    println!("[ui] {e}");
+                }
+            }
+            crate::window::WinMsg::Action(Action::Escape) => {
+                let closed = self.state.lock().unwrap().ui.escape();
+                if let Some((resource, event)) = closed {
+                    println!("[ui] {resource}/{} fermé (Échap)", event.panel);
+                    self.ui_event(&resource, &event);
+                }
+            }
+        }
+        self.publish_ui();
+        true
+    }
+
+    /// Fenêtre : publie les panneaux s'ils ont changé, avec leurs images, et
+    /// la ligne d'état.
+    fn publish_ui(&mut self) {
+        let Some((shared, seen)) = &mut self.window else { return };
+        let s = self.state.lock().unwrap();
+        let mut w = shared.lock().unwrap();
+        w.status = format!("LEONX — {} — position ({:.1}, {:.1}, {:.1}) — Échap ferme le menu", self.window_label, s.pos.x, s.pos.y, s.pos.z);
+        if *seen == s.ui.version() {
+            return;
+        }
+        *seen = s.ui.version();
+        w.views = s.ui.views();
+        w.version += 1;
+        // Images montrées : lues (vérifiées) dans le cache une fois.
+        let mut wanted = Vec::new();
+        for v in &w.views {
+            collect_images(&v.panel.nodes, &mut wanted);
+        }
+        w.images.retain(|k, _| wanted.contains(k));
+        for (r, n) in wanted {
+            if w.images.contains_key(&(r.clone(), n.clone())) {
+                continue;
+            }
+            let bytes = s
+                .assets
+                .iter()
+                .find(|e| e.ready && e.asset.resource == r && e.asset.name == n)
+                .and_then(|e| crate::assets::read_verified(&e.asset, MAX_WINDOW_IMAGE).ok());
+            if let Some(b) = bytes {
+                w.images.insert((r, n), b);
+            }
+        }
+    }
+
     fn cleanup_ui(&mut self) {
         if self.ui_cleanup.elapsed() < leonx_ui::CLEANUP_EVERY {
             return;
@@ -954,7 +1054,7 @@ impl Game {
         let msg = match text {
             "!quit" => return false,
             "!help" => {
-                println!("texte → chat | /cmd → commande | !event nom {{json}} → événement serveur | !scripts | !assets | !ping | !entities | !armes | !arme <nom> | !tirer … | !rafale … | !recharger | !foncer <m/s> | !stop | !cercle | !ui | !clic <bouton> | !saisir <champ> <texte> | !echap | !parler <s> [radio|appel] [Hz|voix] | !parler-wav <f> | !micro-simule <s> [voix|rien] [bruit] [écho] | !traitement [on|off] | !echo on|off | !bruit <niveau> | !gain on|off | !enregistrer <f> <s> | !micro on|off|liste|ptt|vad | !ptt [canal] | !perte <%> | !volume <id> <%> | !placer <x> <y> [cap] [z] | !effets 3d|radio|murs|reverb|reflexions on|off | !effets ordre 1|2 | !mur <x1> <y1> <x2> <y2> [matière] | !porte <x1> <y1> <x2> <y2> [ouverture %] [matière] | !porte <id> <ouverture %> | !couloir <largeur> <x1> <y1> <x2> <y2> [<x3> <y3> …] | !escalier <x1> <y1> <z1> <x2> <y2> <z2> [largeur] | !dalle <x1> <y1> <x2> <y2> <z> | !cage <x> <y> <largeur> <longueur> <cap> <sol1> <sol2> [<sol3> …] | !piece <x1> <y1> <x2> <y2> <acoustique> | !murs [effacer] | !volradio <%> | !portee <n> | !voix | !id | !quit");
+                println!("texte → chat | /cmd → commande | !event nom {{json}} → événement serveur | !scripts | !assets | !ping | !entities | !armes | !arme <nom> | !tirer … | !rafale … | !recharger | !foncer <m/s> | !stop | !cercle | !ui | !capture <f.png> | !clic <bouton> | !saisir <champ> <texte> | !echap | !parler <s> [radio|appel] [Hz|voix] | !parler-wav <f> | !micro-simule <s> [voix|rien] [bruit] [écho] | !traitement [on|off] | !echo on|off | !bruit <niveau> | !gain on|off | !enregistrer <f> <s> | !micro on|off|liste|ptt|vad | !ptt [canal] | !perte <%> | !volume <id> <%> | !placer <x> <y> [cap] [z] | !effets 3d|radio|murs|reverb|reflexions on|off | !effets ordre 1|2 | !mur <x1> <y1> <x2> <y2> [matière] | !porte <x1> <y1> <x2> <y2> [ouverture %] [matière] | !porte <id> <ouverture %> | !couloir <largeur> <x1> <y1> <x2> <y2> [<x3> <y3> …] | !escalier <x1> <y1> <z1> <x2> <y2> <z2> [largeur] | !dalle <x1> <y1> <x2> <y2> <z> | !cage <x> <y> <largeur> <longueur> <cap> <sol1> <sol2> [<sol3> …] | !piece <x1> <y1> <x2> <y2> <acoustique> | !murs [effacer] | !volradio <%> | !portee <n> | !voix | !id | !quit");
                 return true;
             }
             // Outil de test : envoie une fausse position, comme un tricheur. Le
@@ -1004,6 +1104,15 @@ impl Game {
                 let s = self.state.lock().unwrap();
                 let text = s.ui.render_text();
                 print!("{}", if text.is_empty() { "Aucun panneau affiché.\n".to_string() } else { text });
+                return true;
+            }
+            _ if text.starts_with("!capture") => {
+                let path = text["!capture".len()..].trim();
+                match (&self.window, path.is_empty()) {
+                    (None, _) => println!("[ui] pas de fenêtre (lancez le client avec --fenetre)"),
+                    (_, true) => println!("usage : !capture <fichier.png>"),
+                    (Some((shared, _)), false) => shared.lock().unwrap().capture = Some(path.into()),
+                }
                 return true;
             }
             "!echap" => {
@@ -1737,6 +1846,17 @@ impl Game {
             }
         };
         out.send(msg).is_ok()
+    }
+}
+
+/// Les images (resource, nom) d'une liste d'éléments de panneau.
+fn collect_images(nodes: &[leonx_ui::Node], out: &mut Vec<(String, String)>) {
+    for n in nodes {
+        match n {
+            leonx_ui::Node::Image { resource, name } => out.push((resource.clone(), name.clone())),
+            leonx_ui::Node::Row { children } => collect_images(children, out),
+            _ => {}
+        }
     }
 }
 
