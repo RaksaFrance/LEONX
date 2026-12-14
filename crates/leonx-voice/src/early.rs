@@ -216,6 +216,43 @@ pub fn stairs_sources(st: &Stairs, listener: &Listener, speaker: [f32; 3]) -> Ve
     taps
 }
 
+/// Échos des deux parois d'un escalier `st` (sa cage), pour deux joueurs
+/// dans la volée : de chaque côté, et au second ordre de l'une à l'autre
+/// (l'écho battant d'une cage étroite). Le sol et le plafond sont les
+/// marches et la paillasse : voir [`stairs_sources`].
+pub fn stairs_walls(st: &Stairs, reflectivity: f32, listener: &Listener, speaker: [f32; 3], order: u8) -> Vec<Tap> {
+    let (b, t) = (st.bottom, st.top);
+    let run = ((t[0] - b[0]).powi(2) + (t[1] - b[1]).powi(2)).sqrt();
+    if run < 0.01 || !listener.pos.iter().chain(&speaker).all(|v| v.is_finite()) {
+        return Vec::new();
+    }
+    let (ud, vd) = ([(t[0] - b[0]) / run, (t[1] - b[1]) / run], [-(t[1] - b[1]) / run, (t[0] - b[0]) / run]);
+    let local = |p: [f32; 3]| {
+        let (x, y) = (p[0] - b[0], p[1] - b[1]);
+        [x * ud[0] + y * ud[1], x * vd[0] + y * vd[1], p[2] - b[2]]
+    };
+    let world = |q: [f32; 3]| [b[0] + q[0] * ud[0] + q[1] * vd[0], b[1] + q[0] * ud[1] + q[1] * vd[1], b[2] + q[2]];
+    let dist = |a: [f32; 3], b: [f32; 3]| ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
+    let (l, s) = (local(listener.pos), local(speaker));
+    let half = st.width / 2.0;
+    if l[1].abs() > half || s[1].abs() > half {
+        return Vec::new();
+    }
+    let direct = dist(l, s).max(MIN_DIRECT);
+    let r = reflectivity.clamp(0.0, 0.95);
+    let order = order.clamp(1, MAX_ORDER) as i32;
+    let mut taps = Vec::new();
+    for n in -order..=order {
+        if n == 0 {
+            continue;
+        }
+        let img = [s[0], image_coord(n, half, s[1]), s[2]];
+        taps.extend(tap_at(listener, world(img), dist(l, img), direct, r.powi(n.abs()), n.unsigned_abs() as u8));
+    }
+    taps.sort_by(|a, b| a.delay.cmp(&b.delay).then(a.order.cmp(&b.order)));
+    taps
+}
+
 /// Échos dans le puits `shaft` d'une cage d'escalier : les quatre murs du
 /// puits (comme une pièce), et, au lieu du sol et du plafond, les plaques
 /// `plates` (altitudes du monde) au-dessous et au-dessus des deux joueurs.
@@ -503,6 +540,34 @@ mod tests {
         let d: Vec<usize> = taps.iter().map(|t| t.delay).collect();
         let dr: Vec<usize> = stairs_sources(&flight(70.0), &lr, rot([1.5, -2.5, 1.0])).iter().map(|t| t.delay).collect();
         assert_eq!(d, dr);
+    }
+
+    /// Dans la volée : les deux parois, puis l'écho battant de l'une à
+    /// l'autre au second ordre ; rien pour un joueur hors de la volée.
+    #[test]
+    fn stairs_side_walls() {
+        for heading in [0.0f32, 37.0] {
+            let rot = |p: [f32; 3]| {
+                let (s, c) = heading.to_radians().sin_cos();
+                [c * p[0] - s * p[1], s * p[0] + c * p[1], p[2]]
+            };
+            let st = flight(heading);
+            let l = Listener { pos: rot([0.3, 1.0, 1.6]), heading: 0.0 };
+            let s = rot([-0.5, 3.0, 2.8]);
+            let one = stairs_walls(&st, 0.6, &l, s, 1);
+            assert_eq!(one.len(), 2, "{heading}");
+            // Parois en x = ±0,75 : images en x = 2,0 et x = -1,0.
+            let direct = (0.8f32 * 0.8 + 4.0 + 1.44).sqrt();
+            for (t, dx) in one.iter().zip([1.3f32, 1.7]) {
+                let want = ((dx * dx + 4.0 + 1.44).sqrt() - direct) / SPEED_OF_SOUND * 1000.0;
+                assert!((t.delay_ms() - want).abs() < 0.05, "{} contre {want}", t.delay_ms());
+                assert!(t.gain() < 0.6 && t.order == 1);
+            }
+            let two = stairs_walls(&st, 0.6, &l, s, 2);
+            assert_eq!(two.len(), 4);
+            assert!(two.iter().filter(|t| t.order == 2).all(|t| t.gain() < 0.36 && t.delay_ms() > one[1].delay_ms()));
+            assert!(stairs_walls(&st, 0.6, &Listener { pos: rot([2.0, 1.0, 1.6]), heading: 0.0 }, s, 2).is_empty());
+        }
     }
 
     /// Sur la volée : la pente renvoie la voix comme un plan incliné, et les

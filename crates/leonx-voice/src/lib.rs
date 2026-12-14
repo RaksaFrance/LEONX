@@ -363,9 +363,12 @@ impl Engine {
                     let same = sroom.filter(|r| lroom == Some(*r));
                     let same_room = same.and_then(|r| world.room(r));
                     let taps = match (fx.reflections, &listener, same_room, self.positions.get(id)) {
-                        (true, Some(l), Some(room), Some(pos)) => match same.and_then(|r| world.stairwell(r)) {
-                            Some(w) => early::shaft_sources(&room.area, w.plates(), room.acoustics.reflectivity, l, *pos, fx.reflection_order),
-                            None => early::image_sources(&room.area, room.acoustics.reflectivity, l, *pos, fx.reflection_order),
+                        (true, Some(l), Some(room), Some(pos)) => match (same.and_then(|r| world.stairwell(r)), same.and_then(|r| world.stair(r))) {
+                            (Some(w), _) => early::shaft_sources(&room.area, w.plates(), room.acoustics.reflectivity, l, *pos, fx.reflection_order),
+                            // Dans la volée : ses deux parois (les marches
+                            // viennent plus bas).
+                            (_, Some(st)) => early::stairs_walls(st, room.acoustics.reflectivity, l, *pos, fx.reflection_order),
+                            _ => early::image_sources(&room.area, room.acoustics.reflectivity, l, *pos, fx.reflection_order),
                         },
                         _ => Vec::new(),
                     };
@@ -1105,6 +1108,49 @@ mod tests {
         assert!(first(&well) < 3.0, "palier du dessous : {} ms", first(&well));
         assert!(first(&boxed) > 6.0, "boîte : {} ms", first(&boxed));
         assert!(well.len() > boxed.len(), "{} contre {}", well.len(), boxed.len());
+    }
+
+    /// Sur un escalier hors de toute pièce, la volée résonne ; dans une
+    /// salle, c'est la salle qui sonne, sauf si l'escalier a son acoustique.
+    #[test]
+    fn simple_stairs_reverb() {
+        let mut voice = Speech::new(12);
+        let mut packets: Vec<(u32, Vec<u8>)> = {
+            let mut a = Engine::new();
+            a.forced = true;
+            a.capture_clean(&voice.take(FRAME * 50))
+        };
+        packets.truncate(50);
+        let run = |hall: bool, acoustics: bool, reverb: bool| {
+            let mut b = Engine::new();
+            b.effects.reverb = reverb;
+            b.listener = Some(Listener { pos: [0.0, 1.0, 1.6], heading: 0.0 });
+            b.set_position(5, [0.0, 3.5, 3.1]);
+            let mut st = occlusion::Stairs::new([0.0, 0.0, 0.0], [0.0, 5.0, 3.0], 1.5, 0.6).unwrap();
+            if acoustics {
+                st = st.with_acoustics(Acoustics::preset("cage_escalier").unwrap());
+            }
+            let sid = b.world.add_stairs("r", st).unwrap();
+            let hid = hall.then(|| b.world.add_room("r", Room::new([0.0, 0.0, 4.0], [30.0, 30.0, 8.0], 0.0, Acoustics::preset("eglise").unwrap()).unwrap()).unwrap());
+            let mut frames = Vec::new();
+            for i in 0..110 {
+                if let Some((seq, p)) = packets.get(i) {
+                    b.receive(5, *seq, VoiceTarget::Proximity, 255, p.clone());
+                }
+                frames.push(b.render());
+            }
+            (vad::rms(&frames[10..50].concat()), vad::rms(&frames[60..90].concat()), b.listener_room(), sid, hid)
+        };
+        let db = |x: f32, r: f32| 20.0 * (x.max(1e-7) / r).log10();
+        let (v, tail, room, sid, _) = run(false, false, true);
+        assert_eq!(room, Some(sid), "la volée");
+        assert!(db(tail, v) > -45.0, "traîne à {:.1} dB", db(tail, v));
+        let (_, dry, _, _, _) = run(false, false, false);
+        assert!(db(dry, tail) < -20.0, "sans réverbération : {:.1} dB", db(dry, tail));
+        let (_, _, room, _, hid) = run(true, false, true);
+        assert_eq!(room, hid, "la salle");
+        let (_, _, room, sid, _) = run(true, true, true);
+        assert_eq!(room, Some(sid), "cage fermée");
     }
 
     /// Au pied d'un escalier simple (sans pièce), ses marches renvoient la

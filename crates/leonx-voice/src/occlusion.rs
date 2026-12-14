@@ -472,6 +472,13 @@ pub struct Stairs {
     /// La cage : du sol du bas à un peu au-dessus du sol du haut, sur toute
     /// la volée (paliers compris). Elle perce les dalles qu'elle traverse.
     well: Wall,
+    /// La volée vue comme une pièce, du sol du bas à une hauteur de plafond
+    /// au-dessus du palier du haut : elle résonne.
+    room: Room,
+    /// Acoustique donnée : l'escalier est une pièce à part entière. Sinon,
+    /// il ne résonne que hors de toute pièce (un escalier ouvert sonne dans
+    /// la salle où il est).
+    enclosed: bool,
 }
 
 impl Stairs {
@@ -488,7 +495,43 @@ impl Stairs {
         let heading = (top[1] - bottom[1]).atan2(top[0] - bottom[0]).to_degrees();
         let center = [(bottom[0] + top[0]) / 2.0, (bottom[1] + top[1]) / 2.0, (z0 + z1) / 2.0];
         let well = Wall::new(center, [run + width, width, z1 - z0], heading, Material::Glass)?;
-        Ok(Stairs { bottom, top, width, reflectivity, well })
+        let z2 = top[2] + STAIR_HEADROOM;
+        let area = Wall::new([center[0], center[1], (z0 + z2) / 2.0], [run + width, width, z2 - z0], heading, Material::Glass)?;
+        let mut acoustics = shaft_acoustics([width, run + width], z2 - z0, reflectivity);
+        acoustics.name = "escalier".into();
+        let room = Room { area, acoustics };
+        Ok(Stairs { bottom, top, width, reflectivity, well, room, enclosed: false })
+    }
+
+    /// Remplace l'acoustique tirée de la forme de la volée : l'escalier
+    /// devient une pièce à part entière (cage fermée), même dans une autre.
+    pub fn with_acoustics(mut self, acoustics: Acoustics) -> Self {
+        self.room.acoustics = acoustics;
+        self.enclosed = true;
+        self
+    }
+
+    /// La volée vue comme une pièce.
+    pub fn room(&self) -> &Room {
+        &self.room
+    }
+
+    /// Pièce à part entière (acoustique donnée) ?
+    pub fn is_enclosed(&self) -> bool {
+        self.enclosed
+    }
+
+    /// Où l'on entend la volée résonner depuis `ear` : sur la volée, au plus
+    /// près (à hauteur d'oreille au-dessus des marches).
+    pub fn flight_point(&self, ear: [f32; 3]) -> [f32; 3] {
+        let (b, t) = (self.bottom, self.top);
+        let d = [t[0] - b[0], t[1] - b[1]];
+        let k = if ear.iter().all(|v| v.is_finite()) {
+            (((ear[0] - b[0]) * d[0] + (ear[1] - b[1]) * d[1]) / (d[0] * d[0] + d[1] * d[1]).max(1e-6)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        [b[0] + k * d[0], b[1] + k * d[1], b[2] + k * (t[2] - b[2]) + STAND_HEIGHT]
     }
 
     /// Où passe la voix sur le palier du bas ou du haut.
@@ -889,32 +932,40 @@ impl World {
     }
 
     /// Pièce où se trouve un point : la plus petite qui le contient (une
-    /// salle de bain dans une maison, une maison dans un domaine).
+    /// salle de bain dans une maison, une maison dans un domaine). Les
+    /// pièces, les puits des cages et les escaliers à l'acoustique donnée
+    /// d'abord ; hors de tout cela, la volée d'un escalier ouvert.
     pub fn room_at(&self, p: [f32; 3]) -> Option<u32> {
         if !p.iter().all(|v| v.is_finite()) {
             return None;
         }
-        self.rooms
-            .iter()
-            .map(|(id, (_, r))| (id, r))
-            .chain(self.wells.iter().map(|(id, (_, w))| (id, &w.room)))
-            .filter(|(_, r)| r.area.contains(p))
-            .min_by(|a, b| a.1.volume().total_cmp(&b.1.volume()))
-            .map(|(id, _)| *id)
+        let smallest = |it: &mut dyn Iterator<Item = (&u32, &Room)>| {
+            it.filter(|(_, r)| r.area.contains(p)).min_by(|a, b| a.1.volume().total_cmp(&b.1.volume())).map(|(id, _)| *id)
+        };
+        let closed = self.stairs.iter().filter(|(_, (_, s))| s.enclosed).map(|(id, (_, s))| (id, &s.room));
+        smallest(&mut self.rooms.iter().map(|(id, (_, r))| (id, r)).chain(self.wells.iter().map(|(id, (_, w))| (id, &w.room))).chain(closed))
+            .or_else(|| smallest(&mut self.stairs.iter().filter(|(_, (_, s))| !s.enclosed).map(|(id, (_, s))| (id, &s.room))))
     }
 
-    /// Une pièce, ou le puits d'une cage d'escalier.
+    /// Une pièce, le puits d'une cage d'escalier ou la volée d'un escalier.
     pub fn room(&self, id: u32) -> Option<&Room> {
-        self.rooms.get(&id).map(|(_, r)| r).or_else(|| self.wells.get(&id).map(|(_, w)| &w.room))
+        self.rooms
+            .get(&id)
+            .map(|(_, r)| r)
+            .or_else(|| self.wells.get(&id).map(|(_, w)| &w.room))
+            .or_else(|| self.stairs.get(&id).map(|(_, s)| &s.room))
     }
 
     /// D'où une pièce se fait entendre pour une oreille en `ear` : son
     /// centre ; pour le puits d'une cage, le puits à la hauteur de l'oreille
-    /// (son palier).
+    /// (son palier) ; pour un escalier, la volée au plus près.
     pub fn room_point(&self, id: u32, ear: [f32; 3]) -> Option<[f32; 3]> {
         if let Some((_, w)) = self.wells.get(&id) {
             let (lo, hi) = (w.floors[0] + STAND_HEIGHT, w.floors[w.floors.len() - 1] + STAND_HEIGHT);
             return Some([w.center[0], w.center[1], if ear[2].is_finite() { ear[2].clamp(lo, hi) } else { lo }]);
+        }
+        if let Some((_, s)) = self.stairs.get(&id) {
+            return Some(s.flight_point(ear));
         }
         self.room(id).map(|r| r.area.center)
     }
@@ -2517,6 +2568,35 @@ mod tests {
         // commun de 6 dB) ; l'angle et la distance sont les mêmes.
         assert!(p.muffle.db >= q.muffle.db - 0.01 && p.muffle.db <= q.muffle.db + MAX_GAIN_DB, "{p:?} {q:?}");
         assert_eq!(p.muffle.cutoff, q.muffle.cutoff);
+    }
+
+    /// Un escalier ouvert ne résonne que hors de toute pièce ; avec une
+    /// acoustique donnée, c'est une pièce à part entière, même dans une salle.
+    #[test]
+    fn stairs_room() {
+        let st = || Stairs::new([0.0, 0.0, 0.0], [0.0, 5.0, 3.0], 1.5, 0.6).unwrap();
+        let mut w = World::default();
+        let id = w.add_stairs("r", st()).unwrap();
+        assert_eq!(w.room_at([0.0, 1.0, 1.6]), Some(id), "au pied");
+        assert_eq!(w.room_at([0.0, 5.0, 3.0 + STAND_HEIGHT]), Some(id), "palier du haut");
+        assert_eq!(w.room_at([2.0, 2.5, 2.0]), None, "à côté");
+        let a = &w.room(id).unwrap().acoustics;
+        assert!((0.3..1.5).contains(&a.rt60), "{}", a.rt60);
+        let mut soft = World::default();
+        let sid = soft.add_stairs("r", Stairs::new([0.0, 0.0, 0.0], [0.0, 5.0, 3.0], 1.5, 0.1).unwrap()).unwrap();
+        assert!(soft.room(sid).unwrap().acoustics.rt60 < a.rt60, "parois moins dures, traîne plus courte");
+        // D'où on l'entend : la volée au plus près, à hauteur d'oreille.
+        assert_eq!(w.room_point(id, [3.0, 2.5, 9.0]), Some([0.0, 2.5, 1.5 + STAND_HEIGHT]));
+        assert_eq!(w.room_point(id, [0.0, -4.0, 0.0]), Some([0.0, 0.0, STAND_HEIGHT]));
+        // Dans une salle : la salle.
+        let hall = w.add_room("r", Room::new([0.0, 0.0, 4.0], [30.0, 30.0, 8.0], 0.0, Acoustics::preset("eglise").unwrap()).unwrap()).unwrap();
+        assert_eq!(w.room_at([0.0, 1.0, 1.6]), Some(hall));
+        // Cage fermée : l'escalier, plus petit que la salle.
+        let closed = w.add_stairs("r", st().with_acoustics(Acoustics::preset("cage_escalier").unwrap())).unwrap();
+        assert!(w.stair(closed).unwrap().is_enclosed());
+        assert_eq!(w.room_at([0.0, 1.0, 1.6]), Some(closed));
+        w.remove("r", closed);
+        assert_eq!(w.room_at([0.0, 1.0, 1.6]), Some(hall));
     }
 
     /// Deux étages : rez-de-chaussée au sol (z = 0), dalle de béton de 30 cm

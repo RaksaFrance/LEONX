@@ -895,6 +895,29 @@ on("voiceTalking", |e: voice::VoiceTalking| { /* e.player, e.talking, e.target *
     l'escalier : 23 échos de 6,7 à 44 ms (−25 à −31 dB). Ils sont trop
     faibles pour changer le volume (−23,3 dBFS avec ou sans) : c'est la
     couleur de la voix qui change.
+  - **Réverbération de l'escalier simple.** La volée est aussi une petite
+    pièce : sa largeur, sa longueur (paliers compris), du sol du bas jusqu'à
+    2,5 m au-dessus du palier du haut. Sa traîne vient de sa forme (Sabine,
+    comme pour une cage d'escalier) : environ 0,7 à 0,8 s pour une volée de
+    1,5 m de large et 3 à 4 m de haut avec `reflect` 0,6, et 0,4 s avec
+    `reflect` 0,1. `GetVoiceRoom` la nomme `escalier`.
+    - **Escalier ouvert (par défaut).** Il ne résonne que hors de toute
+      pièce : dans une salle déclarée, c'est la salle qui sonne.
+    - **Cage fermée.** Avec `acoustics` (comme pour une pièce), l'escalier
+      devient une pièce à part entière, même dans une autre (la plus petite
+      l'emporte).
+    - **Dans la volée.** Les deux joueurs dedans entendent les deux parois
+      de la cage, puis, au second ordre, l'écho battant de l'une à l'autre.
+      Les marches et la paillasse font le sol et le plafond.
+    - **Depuis ailleurs.** On entend la traîne depuis le point de la volée
+      le plus proche, étouffée par les murs entre les deux.
+
+    Essai (Bob sur l'escalier de `murs.json`, Alice 4 m plus haut sur la
+    volée) : Alice est « dans : escalier », et une pièce sonne. Le niveau
+    est de −25,3 dBFS avec la traîne et de −24,6 dBFS sans ; avec la
+    traîne, la voix est audible tout l'enregistrement (2,00 s contre
+    1,96 s). Alice à 4 m à côté, hors de la volée : « dehors », la traîne
+    de l'escalier vient de sa gauche (−25,3 dBFS à gauche, −39,3 à droite).
   - **Hors réseau.** Rien ne passe par le réseau, et la radio et le téléphone
     ne sont jamais étouffés.
 - **Réverbération des pièces** (proximité) : une voix dans un garage, une
@@ -1180,6 +1203,7 @@ Le futur client dans le jeu réutilisera le même moteur avec les natives de GTA
 - [x] Réverbération des cages d'escalier (acoustique tirée de la forme du puits, traîne entendue depuis les paliers)
 - [x] Échos des volées et paliers (paliers et demi-paliers partiels, son qui passe par le jour, flottement entre paliers)
 - [x] Échos de l'escalier simple (contremarches en « gazouillis », pente et paillasse)
+- [x] Réverbération de l'escalier simple (volée ouverte hors des pièces, ou cage fermée, et ses deux parois)
 - [x] Réverbération des pièces (acoustiques décrites par les resources)
 - [x] Premières réflexions (sources images, échos des six faces de la pièce)
 - [x] Réflexions du second ordre (coins, arêtes, allers-retours : jusqu'à 24 échos)

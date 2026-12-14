@@ -1786,6 +1786,12 @@ pub mod voice {
         /// Part du son renvoyée par la cage (0 à 0,95, 0,6 par défaut).
         #[serde(skip_serializing_if = "Option::is_none")]
         pub reflect: Option<f32>,
+        /// Acoustique, comme pour une pièce (nom de préréglage ou réglages) :
+        /// l'escalier devient alors une pièce à part entière (cage fermée).
+        /// Par défaut, sa volée résonne d'après sa forme, mais seulement hors
+        /// de toute pièce (un escalier ouvert sonne dans la salle où il est).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub acoustics: Option<Value>,
     }
 
     /// Client : une cage d'escalier sur plusieurs étages. Le puits se donne

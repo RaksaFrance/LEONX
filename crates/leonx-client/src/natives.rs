@@ -535,14 +535,18 @@ impl Natives for ClientNatives {
                     top: Vec3,
                     width: Option<f32>,
                     reflect: Option<f32>,
+                    acoustics: Option<Value>,
                 }
-                let A { bottom, top, width, reflect } = args(a)?;
-                let st = leonx_voice::occlusion::Stairs::new(
+                let A { bottom, top, width, reflect, acoustics } = args(a)?;
+                let mut st = leonx_voice::occlusion::Stairs::new(
                     [bottom.x, bottom.y, bottom.z],
                     [top.x, top.y, top.z],
                     width.unwrap_or(1.5),
                     reflect.unwrap_or(0.6),
                 )?;
+                if let Some(v) = acoustics.filter(|v| !v.is_null()) {
+                    st = st.with_acoustics(parse_acoustics(&v)?);
+                }
                 let id = s.audio.lock().unwrap().engine.world.add_stairs(resource, st)?;
                 Ok(json!(id))
             }

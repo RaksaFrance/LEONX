@@ -18,7 +18,7 @@
   "doors": [
     { "name": "garage", "center": [11, 0, 0.1], "size": [1.2, 0.6, 2.2], "heading": 90, "material": "bois", "open": 1 }
   ],
-  "_stairs": "Escaliers : bottom et top, les paliers au sol (top de 1 à 10 m plus haut), width (1,5 par défaut), reflect (0,6). La cage perce les dalles (murs plats) au-dessus de la volée ; la voix passe d'un étage à l'autre par l'escalier.",
+  "_stairs": "Escaliers : bottom et top, les paliers au sol (top de 1 à 10 m plus haut), width (1,5 par défaut), reflect (0,6), acoustics (facultatif : l'escalier devient une pièce à part entière, cage fermée). La cage perce les dalles (murs plats) au-dessus de la volée ; la voix passe d'un étage à l'autre par l'escalier. Hors de toute pièce, la volée résonne (escalier, tirée de sa forme).",
   "stairs": [
     { "name": "immeuble de test", "bottom": [62, -5, -1], "top": [62, 3, 3], "width": 1.5 }
   ],
