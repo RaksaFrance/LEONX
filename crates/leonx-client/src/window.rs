@@ -71,6 +71,7 @@ impl eframe::App for App {
                 ui.label(egui::RichText::new(&status).color(egui::Color32::from_gray(170)).small());
             });
         });
+        self.painter.ensure_text(ctx, &status);
         let load = |r: &str, n: &str| images.get(&(r.to_string(), n.to_string())).cloned();
         for a in self.painter.draw(ctx, &self.views, &load) {
             let _ = self.tx.send(WinMsg::Action(a));
@@ -105,6 +106,6 @@ pub fn run(title: &str, shared: Arc<Mutex<Shared>>, tx: UnboundedSender<WinMsg>)
         viewport: egui::ViewportBuilder::default().with_title(title).with_inner_size([1280.0, 720.0]),
         ..Default::default()
     };
-    let app = App { shared, tx, painter: Painter::new(), version: u64::MAX, views: Vec::new(), capture: None };
+    let app = App { shared, tx, painter: Painter::with_system_fonts(), version: u64::MAX, views: Vec::new(), capture: None };
     eframe::run_native(title, options, Box::new(|_cc| Ok(Box::new(app)))).map_err(|e| anyhow::anyhow!("fenêtre : {e}"))
 }

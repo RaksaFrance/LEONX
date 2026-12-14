@@ -61,6 +61,15 @@ pub struct Painter {
     textures: HashMap<(String, String), Option<TextureHandle>>,
     edits: HashMap<(String, String, String), String>,
     hits: Vec<Hit>,
+    /// Polices du système en secours ([`Painter::with_system_fonts`]).
+    fonts: Option<Fonts>,
+}
+
+struct Fonts {
+    fallbacks: crate::fonts::Fallbacks,
+    installed: bool,
+    /// Le dernier texte vérifié : on ne revérifie que s'il change.
+    scanned: String,
 }
 
 fn anchor(a: Anchor) -> (Align2, Vec2) {
@@ -104,6 +113,41 @@ impl Painter {
         Self::default()
     }
 
+    /// Avec les polices du système en secours (symboles, autres écritures),
+    /// chargées au premier dessin ; les écritures lourdes (chinois…)
+    /// seulement quand un panneau en montre.
+    pub fn with_system_fonts() -> Self {
+        Self { fonts: Some(Fonts { fallbacks: Default::default(), installed: false, scanned: String::new() }), ..Default::default() }
+    }
+
+    /// Vérifie qu'un texte montré hors des panneaux (barre d'état…) a ses
+    /// polices. Sans effet sans [`Painter::with_system_fonts`].
+    pub fn ensure_text(&mut self, ctx: &Context, text: &str) {
+        if let Some(f) = &mut self.fonts {
+            if !f.installed {
+                f.fallbacks.install(ctx);
+                f.installed = true;
+            }
+            f.fallbacks.ensure(ctx, text);
+        }
+    }
+
+    fn ensure_fonts(&mut self, ctx: &Context, views: &[View]) {
+        let Some(f) = &self.fonts else { return };
+        let mut text: String = views.iter().map(View::texts).collect();
+        for t in self.edits.values() {
+            text.push_str(t);
+            text.push('\n');
+        }
+        if f.installed && text == f.scanned {
+            return;
+        }
+        self.ensure_text(ctx, &text);
+        if let Some(f) = &mut self.fonts {
+            f.scanned = text;
+        }
+    }
+
     /// Éléments interactifs dessinés à la dernière image (boutons et champs
     /// du panneau qui a le focus).
     pub fn hits(&self) -> &[Hit] {
@@ -116,6 +160,7 @@ impl Painter {
     pub fn draw(&mut self, ctx: &Context, views: &[View], image: &dyn Fn(&str, &str) -> Option<Vec<u8>>) -> Vec<Action> {
         let mut actions = Vec::new();
         self.hits.clear();
+        self.ensure_fonts(ctx, views);
         if has_focus(views) && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             actions.push(Action::Escape);
         }
@@ -381,5 +426,40 @@ mod tests {
         let mut buf = Vec::new();
         big.write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png).unwrap();
         assert!(decode(&buf).is_none());
+    }
+
+    fn has(ctx: &Context, c: char) -> bool {
+        ctx.fonts(|f| f.has_glyph(&egui::FontId::proportional(14.0), c))
+    }
+
+    /// Polices du système : le chinois n'est lu que quand un panneau en
+    /// montre (test passé si le PC n'a pas de police chinoise connue).
+    #[test]
+    fn system_fonts_follow_the_panels() {
+        use crate::fonts::Group;
+        let now = Instant::now();
+        let mut ui = Ui::default();
+        ui.show("hud", Panel::new("hud").text("● Москва → 100 $"), now).unwrap();
+        let (ctx, mut p) = (Context::default(), Painter::with_system_fonts());
+        frame(&ctx, &mut p, &ui.views(), vec![]);
+        frame(&ctx, &mut p, &ui.views(), vec![]);
+        if !has(&ctx, '●') {
+            eprintln!("aucune police système connue : test passé");
+            return;
+        }
+        assert!(has(&ctx, 'Д'));
+        assert!(!has(&ctx, '中'), "pas de chinois à l'écran : police non lue");
+        ui.show("hud", Panel::new("hud").text("商店 ★"), now + std::time::Duration::from_secs(1)).unwrap();
+        frame(&ctx, &mut p, &ui.views(), vec![]);
+        frame(&ctx, &mut p, &ui.views(), vec![]);
+        assert_eq!(Group::of('商'), Some(Group::Cjk));
+        if cfg!(windows) {
+            assert!(has(&ctx, '商'), "chinois chargé dès qu'un panneau en montre");
+        }
+        // Sans polices système (tests, surcouche) : rien n'est chargé.
+        let (ctx2, mut plain) = (Context::default(), Painter::new());
+        frame(&ctx2, &mut plain, &ui.views(), vec![]);
+        frame(&ctx2, &mut plain, &ui.views(), vec![]);
+        assert!(!has(&ctx2, '●'));
     }
 }

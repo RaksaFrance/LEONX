@@ -2,7 +2,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod account;
-mod fonts;
+
+use leonx_ui::fonts;
 
 use eframe::egui::{self, Color32, RichText};
 use leonx_profile::account as acc;

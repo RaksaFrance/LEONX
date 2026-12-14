@@ -2595,12 +2595,12 @@ dependencies = [
 name = "leonx-launcher"
 version = "0.1.0"
 dependencies = [
- "ab_glyph",
  "anyhow",
  "eframe",
  "image",
  "leonx-profile",
  "leonx-protocol",
+ "leonx-ui",
  "serde",
  "serde_json",
  "ureq",
@@ -2708,6 +2708,7 @@ dependencies = [
 name = "leonx-ui"
 version = "0.1.0"
 dependencies = [
+ "ab_glyph",
  "egui",
  "image",
  "serde",

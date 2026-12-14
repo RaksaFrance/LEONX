@@ -2,14 +2,14 @@
 //!
 //! La police d'egui ne couvre que le latin et quelques symboles : le reste
 //! (« ● », « → », cyrillique, chinois, coréen…) s'afficherait en carrés.
-//! Plutôt que d'embarquer des Mo de polices, le launcher ajoute en secours
+//! Plutôt que d'embarquer des Mo de polices, on ajoute en secours
 //! celles du système, après celles d'egui (l'apparence ne change pas) :
 //!
 //! - au démarrage, le groupe « base » (symboles, alphabets courants, ~3 Mo) ;
 //! - les groupes lourds (chinois/japonais, coréen, indien : 5 à 20 Mo) ne
 //!   sont lus que lorsqu'un texte reçu en a besoin ([`Fallbacks::ensure`]).
 
-use eframe::egui::{self, FontData, FontDefinitions, FontFamily, FontId};
+use egui::{FontData, FontDefinitions, FontFamily, FontId};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 

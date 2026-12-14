@@ -18,6 +18,8 @@
 
 #[cfg(feature = "egui")]
 pub mod draw;
+#[cfg(feature = "egui")]
+pub mod fonts;
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -345,6 +347,39 @@ pub struct View {
     pub focused: bool,
 }
 
+impl View {
+    /// Tout le texte que le panneau affiche (titre, textes, boutons, champs
+    /// et leurs valeurs), séparé par des sauts de ligne : pour choisir les
+    /// polices qu'il faut.
+    pub fn texts(&self) -> String {
+        fn walk(nodes: &[Node], out: &mut String) {
+            for n in nodes {
+                let parts: Vec<&str> = match n {
+                    Node::Text { text, .. } => vec![text],
+                    Node::Button { label, .. } | Node::Progress { label, .. } => vec![label],
+                    Node::Input { label, value, .. } => vec![label, value],
+                    Node::Row { children } => {
+                        walk(children, out);
+                        vec![]
+                    }
+                    Node::Image { .. } | Node::Separator => vec![],
+                };
+                for p in parts.into_iter().filter(|p| !p.is_empty()) {
+                    out.push_str(p);
+                    out.push('\n');
+                }
+            }
+        }
+        let mut out = self.panel.title.clone().map(|t| t + "\n").unwrap_or_default();
+        walk(&self.panel.nodes, &mut out);
+        for v in self.values.values() {
+            out.push_str(v);
+            out.push('\n');
+        }
+        out
+    }
+}
+
 impl Ui {
     /// Affiche ou met à jour un panneau de `resource` (déjà validé).
     pub fn show(&mut self, resource: &str, panel: Panel, now: Instant) -> Result<Shown, String> {
@@ -665,5 +700,22 @@ mod tests {
         assert_eq!(back, shop());
         let minimal: Panel = serde_json::from_str(r#"{"id":"x","nodes":[{"type":"text","text":"a"}]}"#).unwrap();
         assert_eq!(minimal.anchor, Anchor::Center);
+    }
+
+    #[test]
+    fn texts_of_a_view() {
+        let mut ui = Ui::default();
+        let p = Panel::new("p")
+            .title("Магазин")
+            .text("★ 100 $")
+            .node(Node::Row { children: vec![Node::button("b", "购买")] })
+            .node(Node::input("q", "수량", "1"))
+            .node(Node::Image { resource: "r".into(), name: "图.png".into() });
+        ui.show("r", p, Instant::now()).unwrap();
+        let t = ui.views()[0].texts();
+        for part in ["Магазин", "★ 100 $", "购买", "수량"] {
+            assert!(t.contains(part), "{part} absent de {t:?}");
+        }
+        assert!(!t.contains("图.png"), "le nom d'un fichier ne s'affiche pas");
     }
 }

@@ -641,11 +641,17 @@ egui pour Direct3D.
   place du jeu, avec une ligne d'état en bas (serveur, position). Le
   terminal reste actif. `!capture <fichier.png>` enregistre la fenêtre.
   Fermer la fenêtre quitte le client.
+- **Polices** : comme le launcher, la fenêtre prend en secours les polices
+  du PC (symboles, cyrillique, grec, arabe…). Les polices chinoise/japonaise,
+  coréenne et indienne ne sont lues que lorsqu'un panneau, un champ en
+  cours de saisie ou la ligne d'état en montre. Module partagé :
+  `leonx_ui::fonts`, et `Painter::with_system_fonts()`.
 
 Essai : HUD de `leonx-core` en haut à droite (nom, métier, argent en vert,
 barre de poids), indicateur de voix en bas à gauche, `/boutique` au centre
 avec ses boutons. La quantité tapée s'affiche dans le champ, et Échap
-ferme la boutique en laissant le HUD.
+ferme la boutique en laissant le HUD. Avec un serveur nommé « ★ LEONX RP ● Москва → 中文服务器 한국어 » et le
+pseudo « Лея★ », le HUD et la ligne d'état s'affichent sans carré.
 
 ### Chat vocal
 
@@ -1273,7 +1279,7 @@ crates/
   leonx-net           transport : QUIC sur UDP, TLS 1.3, datagrammes, empreintes
   leonx-script-host   moteur de scripts : wasmtime, ABI, watchdog, mémoire, exports
   leonx-sdk           bibliothèque des scripts (on, emit, command, Player, server…)
-  leonx-ui            interface (NUI) : panneaux, validation, focus, limites, rendu egui
+  leonx-ui            interface (NUI) : panneaux, validation, focus, limites, rendu egui, polices de secours
   leonx-accounts      service de comptes `leonx-comptes` : comptes sans mot de passe, tickets signés
   leonx-voice         audio du chat vocal : Opus (Rust pur), gigue, détection de voix, écho et bruit, voix 3D, murs, réverbération, radio, micro, haut-parleur
   leonx-server        serveur dédié : boucle de jeu, natives, réseau, HTTP, console
@@ -1334,6 +1340,7 @@ Le futur client dans le jeu réutilisera le même moteur avec les natives de GTA
 - [x] Comptes LEONX dans le launcher (créer, lier par code, gérer ses PC, secours ; serveurs à compte obligatoire)
 - [x] Nom du compte comme pseudo en jeu (réservé contre l'usurpation, joueurs avec compte marqués ✓)
 - [x] Police complète du launcher (polices du système en secours, écritures d'Asie chargées à la demande)
+- [x] Polices de secours dans la fenêtre du client (module partagé avec le launcher)
 - [x] Entités et véhicules, propriété réseau, state bags
 - [x] Streaming d'assets (dossier `stream/`, téléchargement vérifié avec reprise, cache)
 - [x] PNJ : tâches répliquées, simulation par le joueur proche ou le serveur, santé et mort

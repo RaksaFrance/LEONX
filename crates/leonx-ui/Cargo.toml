@@ -8,11 +8,12 @@ license.workspace = true
 [features]
 # Rendu graphique des panneaux avec egui (fenêtre du client de test, et
 # demain la surcouche dans le jeu).
-egui = ["dep:egui", "dep:image"]
+egui = ["dep:egui", "dep:image", "dep:ab_glyph"]
 
 [dependencies]
 serde.workspace = true
 egui = { version = "0.31", optional = true }
+ab_glyph = { version = "0.2", optional = true }
 image = { version = "0.25", optional = true, default-features = false, features = ["png", "jpeg"] }
 
 [dev-dependencies]
