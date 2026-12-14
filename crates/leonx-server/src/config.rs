@@ -95,8 +95,13 @@ pub struct RateLimit {
     pub voice_burst: f64,
     /// Taille maximale des données d'un événement réseau, en octets.
     pub max_event_payload: usize,
-    /// Messages refusés avant expulsion.
+    /// Messages refusés avant expulsion…
     pub violations_before_kick: u32,
+    /// …chacun oublié au bout d'un moment : tant de refus pardonnés par
+    /// seconde (0 : jamais). Un joueur qui colle quelques lignes de temps en
+    /// temps n'est pas expulsé au bout de la soirée ; un robot qui inonde
+    /// l'est aussitôt.
+    pub violations_forgiven_per_sec: f64,
 }
 
 impl Default for RateLimit {
@@ -112,6 +117,7 @@ impl Default for RateLimit {
             voice_burst: 100.0,
             max_event_payload: 16 * 1024,
             violations_before_kick: 100,
+            violations_forgiven_per_sec: 1.0,
         }
     }
 }

@@ -142,7 +142,10 @@ struct Limiter {
     events: TokenBucket,
     chat: TokenBucket,
     voice: TokenBucket,
-    violations: u32,
+    /// Refus récents : +1 par refus, moins `violations_forgiven_per_sec`
+    /// par seconde écoulée.
+    violations: f64,
+    last_violation: Instant,
     cfg: RateLimit,
 }
 
@@ -153,7 +156,8 @@ impl Limiter {
             events: TokenBucket::new(cfg.events_per_sec, cfg.events_burst),
             chat: TokenBucket::new(cfg.chat_per_sec, cfg.chat_burst),
             voice: TokenBucket::new(cfg.voice_per_sec, cfg.voice_burst),
-            violations: 0,
+            violations: 0.0,
+            last_violation: Instant::now(),
             cfg: cfg.clone(),
         }
     }
@@ -161,36 +165,51 @@ impl Limiter {
     /// `Ok(true)` : message accepté ; `Ok(false)` : ignoré ;
     /// `Err` : trop d'abus, le joueur doit être expulsé.
     fn check(&mut self, msg: &ClientMsg) -> Result<bool, String> {
+        self.check_at(msg, Instant::now())
+    }
+
+    fn check_at(&mut self, msg: &ClientMsg, now: Instant) -> Result<bool, String> {
         // Voix : budget à part (50 trames/s en parlant, plus que tout le
         // reste réuni) ; une trame vide ou trop grosse est un abus.
         if let ClientMsg::Voice { data, .. } = msg {
-            if !data.is_empty() && data.len() <= MAX_VOICE_FRAME && self.voice.take() {
+            if !data.is_empty() && data.len() <= MAX_VOICE_FRAME && self.voice.take_at(now) {
                 return Ok(true);
             }
-            return self.violation().map(|_| false);
+            return self.violation_at(now).map(|_| false);
         }
-        let ok = self.all.take()
+        let ok = self.all.take_at(now)
             && match msg {
                 ClientMsg::ServerEvent { payload, .. } => {
-                    payload.len() <= self.cfg.max_event_payload && self.events.take()
+                    payload.len() <= self.cfg.max_event_payload && self.events.take_at(now)
                 }
-                ClientMsg::Chat { .. } => self.chat.take(),
+                ClientMsg::Chat { .. } => self.chat.take_at(now),
                 _ => true,
             };
         if ok {
             return Ok(true);
         }
-        self.violation().map(|_| false)
+        self.violation_at(now).map(|_| false)
     }
 
     /// Compte un abus (message refusé, datagramme invalide…).
     fn violation(&mut self) -> Result<(), String> {
-        self.violations += 1;
-        if self.violations >= self.cfg.violations_before_kick {
+        self.violation_at(Instant::now())
+    }
+
+    fn violation_at(&mut self, now: Instant) -> Result<(), String> {
+        let elapsed = now.saturating_duration_since(self.last_violation).as_secs_f64();
+        self.last_violation = now;
+        self.violations = (self.violations - elapsed * self.cfg.violations_forgiven_per_sec.max(0.0)).max(0.0) + 1.0;
+        if self.violations >= self.cfg.violations_before_kick as f64 {
             Err("flood : trop de messages".into())
         } else {
             Ok(())
         }
+    }
+
+    /// Plus de la moitié du chemin vers l'expulsion.
+    fn near_kick(&self) -> bool {
+        self.violations * 2.0 >= self.cfg.violations_before_kick as f64
     }
 }
 
@@ -457,10 +476,13 @@ async fn handle_connection(
             Ok(false) => {
                 // Un message de chat jeté : l'auteur le sait (un avis par seconde au plus).
                 if matches!(msg, ClientMsg::Chat { .. }) && notice_due(&mut last_notice, Instant::now()) {
-                    let text = format!(
+                    let mut text = format!(
                         "Message non envoyé : vous écrivez trop vite ({} par seconde au plus).",
                         config.rate_limit.chat_per_sec
                     );
+                    if limiter.near_kick() {
+                        text.push_str(" Ralentissez, sinon vous serez expulsé pour flood.");
+                    }
                     let _ = notice_tx.try_send(ServerMsg::Chat { from: None, text });
                 }
             }
@@ -650,12 +672,69 @@ mod tests {
     fn flood_leads_to_kick() {
         let cfg = RateLimit { chat_per_sec: 0.0, chat_burst: 2.0, violations_before_kick: 3, ..Default::default() };
         let mut l = Limiter::new(&cfg);
-        let chat = ClientMsg::Chat { text: "x".into() };
-        assert_eq!(l.check(&chat), Ok(true));
-        assert_eq!(l.check(&chat), Ok(true));
-        assert_eq!(l.check(&chat), Ok(false));
-        assert_eq!(l.check(&chat), Ok(false));
-        assert!(l.check(&chat).is_err());
+        let t = Instant::now();
+        assert_eq!(l.check_at(&chat(), t), Ok(true));
+        assert_eq!(l.check_at(&chat(), t), Ok(true));
+        assert_eq!(l.check_at(&chat(), t), Ok(false));
+        assert_eq!(l.check_at(&chat(), t), Ok(false));
+        assert!(l.check_at(&chat(), t).is_err());
+    }
+
+    fn chat() -> ClientMsg {
+        ClientMsg::Chat { text: "x".into() }
+    }
+
+    /// Un joueur qui colle 10 lignes d'un coup chaque minute (4 refusées à
+    /// chaque fois) pendant 3 heures : jamais expulsé. Avant, il l'était au
+    /// bout de 25 minutes (100 refus cumulés).
+    #[test]
+    fn occasional_bursts_are_forgiven() {
+        let mut l = Limiter::new(&RateLimit::default());
+        let t0 = Instant::now();
+        let mut refused = 0;
+        for minute in 0..180u64 {
+            let t = t0 + Duration::from_secs(60 * (minute + 1));
+            for _ in 0..10 {
+                match l.check_at(&chat(), t) {
+                    Ok(true) => {}
+                    Ok(false) => refused += 1,
+                    Err(e) => panic!("expulsé à la minute {minute} : {e}"),
+                }
+            }
+        }
+        assert_eq!(refused, 180 * 4);
+        assert!(!l.near_kick());
+        // Sans pardon (ancien comportement) : expulsé.
+        let mut old = Limiter::new(&RateLimit { violations_forgiven_per_sec: 0.0, ..Default::default() });
+        let kicked = (0..180u64).find(|m| (0..10).any(|_| old.check_at(&chat(), t0 + Duration::from_secs(60 * (m + 1))).is_err()));
+        assert_eq!(kicked, Some(24));
+    }
+
+    /// Un robot (1000 messages/s) est expulsé en une fraction de seconde ;
+    /// 5 messages/s sans arrêt (aucun humain ne tape ça) en moins d'une minute,
+    /// après avoir été prévenu.
+    #[test]
+    fn real_floods_are_still_kicked() {
+        let t0 = Instant::now();
+        let mut bot = Limiter::new(&RateLimit::default());
+        let n = (0..1000u64).position(|i| bot.check_at(&chat(), t0 + Duration::from_millis(i)).is_err());
+        assert!(n.is_some_and(|n| n < 200), "{n:?}");
+
+        let mut fast = Limiter::new(&RateLimit::default());
+        let mut warned_at = None;
+        let mut kicked_at = None;
+        for i in 0..600u64 {
+            let t = t0 + Duration::from_millis(200 * i);
+            if fast.check_at(&chat(), t).is_err() {
+                kicked_at = Some(i / 5);
+                break;
+            }
+            if warned_at.is_none() && fast.near_kick() {
+                warned_at = Some(i / 5);
+            }
+        }
+        let (w, k) = (warned_at.expect("prévenu"), kicked_at.expect("expulsé"));
+        assert!(w < k && (30..=60).contains(&k), "prévenu à {w} s, expulsé à {k} s");
     }
 
     #[test]

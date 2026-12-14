@@ -655,7 +655,13 @@ egui pour Direct3D.
   plus haut (« Revenir en bas » apparaît). Test : `!chat
   ouvrir|fermer|haut|bas`. Un message jeté par l'anti-spam du serveur
   n'est plus perdu en silence : l'auteur reçoit « Message non envoyé :
-  vous écrivez trop vite » (un avis par seconde au plus). Une ligne tapée
+  vous écrivez trop vite » (un avis par seconde au plus). Les refus
+  s'oublient avec le temps (`violations_forgiven_per_sec`, 1 par seconde) :
+  coller 10 lignes toutes les 10 s n'expulse jamais, alors qu'avant, 100
+  refus cumulés sur la soirée suffisaient. À mi-chemin de l'expulsion,
+  l'avis ajoute « Ralentissez, sinon vous serez expulsé pour flood ». Essai :
+  5 messages/s sans arrêt, prévenu puis expulsé au bout d'une minute ; un
+  robot à 1000/s l'est en moins de 0,2 s. Une ligne tapée
   part comme dans le terminal : texte → chat, `/cmd` → commande. Les
   arrivées et départs sont ceux que le serveur annonce.
 
@@ -1330,7 +1336,7 @@ docs/
 | `password` | vide | mot de passe du serveur |
 | `whitelist` | false | seuls les joueurs ayant `leonx.join` entrent |
 | `server_key` | `leonx-server.key` | certificat et clé du serveur (créés au premier lancement, à garder) |
-| `[rate_limit]` | voir fichier | débit des messages, événements, chat et voix ; taille max d'un événement |
+| `[rate_limit]` | voir fichier | débit des messages, événements, chat et voix ; taille max d'un événement ; refus avant expulsion, oubliés peu à peu |
 | `[permissions]` | voir fichier | groupes, héritage, membres (voir plus haut) |
 | `[entities]` | voir fichier | quotas, modèles autorisés, vitesse max des véhicules et des PNJ, nombre de PNJ, distance pour monter ; `[entities.vehicles]` : santé, chocs, explosions |
 | `[streaming]` | voir fichier | tailles max des fichiers streamés, extensions, téléchargements simultanés |
@@ -1359,6 +1365,7 @@ Le futur client dans le jeu réutilisera le même moteur avec les natives de GTA
 - [x] Polices de secours dans la fenêtre du client (module partagé avec le launcher)
 - [x] Chat dans la fenêtre du client (T pour écrire, messages qui s'effacent, historique)
 - [x] Défilement du chat (100 messages, molette, Page préc. / suiv., collé en bas) et avis « vous écrivez trop vite »
+- [x] Expulsion pour flood : refus oubliés avec le temps, avertissement avant expulsion
 - [x] Entités et véhicules, propriété réseau, state bags
 - [x] Streaming d'assets (dossier `stream/`, téléchargement vérifié avec reprise, cache)
 - [x] PNJ : tâches répliquées, simulation par le joueur proche ou le serveur, santé et mort

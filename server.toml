@@ -53,6 +53,7 @@ voice_per_sec = 60.0      # trames de voix (50/s en parlant), comptées à part
 voice_burst = 100.0
 max_event_payload = 16384 # octets
 violations_before_kick = 100
+violations_forgiven_per_sec = 1.0  # refus oubliés par seconde : coller quelques lignes de temps en temps n'expulse pas (0 : jamais oubliés)
 
 # --- Entités (véhicules, objets, PNJ) ---
 # Seul le serveur crée des entités : un client ne peut rien faire apparaître.
