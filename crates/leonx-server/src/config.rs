@@ -102,6 +102,10 @@ pub struct RateLimit {
     /// temps n'est pas expulsé au bout de la soirée ; un robot qui inonde
     /// l'est aussitôt.
     pub violations_forgiven_per_sec: f64,
+    /// Un même message de chat (casse, espaces et ponctuation ignorés)
+    /// accepté au plus tant de fois par fenêtre (0 : pas de filtre).
+    pub chat_repeat_max: u32,
+    pub chat_repeat_window_secs: u64,
 }
 
 impl Default for RateLimit {
@@ -118,6 +122,8 @@ impl Default for RateLimit {
             max_event_payload: 16 * 1024,
             violations_before_kick: 100,
             violations_forgiven_per_sec: 1.0,
+            chat_repeat_max: 2,
+            chat_repeat_window_secs: 60,
         }
     }
 }

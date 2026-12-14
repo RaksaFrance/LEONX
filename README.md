@@ -661,7 +661,14 @@ egui pour Direct3D.
   refus cumulés sur la soirée suffisaient. À mi-chemin de l'expulsion,
   l'avis ajoute « Ralentissez, sinon vous serez expulsé pour flood ». Essai :
   5 messages/s sans arrêt, prévenu puis expulsé au bout d'une minute ; un
-  robot à 1000/s l'est en moins de 0,2 s. Une ligne tapée
+  robot à 1000/s l'est en moins de 0,2 s. **Messages répétés** : un même
+  message (casse, espaces et ponctuation ignorés : « ACHETEZ !!! » =
+  « achetez ») passe au plus 2 fois par minute (`chat_repeat_max`,
+  `chat_repeat_window_secs`). Les suivants sont refusés avec un avis, sans
+  compter comme flood ; les `/commandes` ne sont pas filtrées. Essai : 6 fois
+  « Venez sur MON serveur RP !!! » toutes les 3 s, plus une variante en
+  minuscules : 2 acceptés, 5 refusés ; la suite de la conversation et 3
+  `/me` d'affilée passent. Une ligne tapée
   part comme dans le terminal : texte → chat, `/cmd` → commande. Les
   arrivées et départs sont ceux que le serveur annonce.
 
@@ -1336,7 +1343,7 @@ docs/
 | `password` | vide | mot de passe du serveur |
 | `whitelist` | false | seuls les joueurs ayant `leonx.join` entrent |
 | `server_key` | `leonx-server.key` | certificat et clé du serveur (créés au premier lancement, à garder) |
-| `[rate_limit]` | voir fichier | débit des messages, événements, chat et voix ; taille max d'un événement ; refus avant expulsion, oubliés peu à peu |
+| `[rate_limit]` | voir fichier | débit des messages, événements, chat et voix ; taille max d'un événement ; refus avant expulsion, oubliés peu à peu ; messages répétés |
 | `[permissions]` | voir fichier | groupes, héritage, membres (voir plus haut) |
 | `[entities]` | voir fichier | quotas, modèles autorisés, vitesse max des véhicules et des PNJ, nombre de PNJ, distance pour monter ; `[entities.vehicles]` : santé, chocs, explosions |
 | `[streaming]` | voir fichier | tailles max des fichiers streamés, extensions, téléchargements simultanés |
@@ -1366,6 +1373,7 @@ Le futur client dans le jeu réutilisera le même moteur avec les natives de GTA
 - [x] Chat dans la fenêtre du client (T pour écrire, messages qui s'effacent, historique)
 - [x] Défilement du chat (100 messages, molette, Page préc. / suiv., collé en bas) et avis « vous écrivez trop vite »
 - [x] Expulsion pour flood : refus oubliés avec le temps, avertissement avant expulsion
+- [x] Filtre des messages répétés (spam lent : même message au plus 2 fois par minute)
 - [x] Entités et véhicules, propriété réseau, state bags
 - [x] Streaming d'assets (dossier `stream/`, téléchargement vérifié avec reprise, cache)
 - [x] PNJ : tâches répliquées, simulation par le joueur proche ou le serveur, santé et mort

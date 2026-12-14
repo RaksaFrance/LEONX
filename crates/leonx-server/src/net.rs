@@ -454,6 +454,10 @@ async fn handle_connection(
 
     let mut limiter = Limiter::new(&config.rate_limit);
     let mut last_notice: Option<Instant> = None;
+    let mut repeats = crate::ratelimit::RepeatFilter::new(
+        config.rate_limit.chat_repeat_max,
+        Duration::from_secs(config.rate_limit.chat_repeat_window_secs.max(1)),
+    );
     let reason = loop {
         let msg = match inbox.recv().await {
             Some(Input::Msg(msg)) => msg,
@@ -468,6 +472,15 @@ async fn handle_connection(
             None => break "déconnexion".to_string(),
         };
         match limiter.check(&msg) {
+            Ok(true) if matches!(&msg, ClientMsg::Chat { text } if !repeats.allow(text, Instant::now())) => {
+                // Spam lent : refusé sans compter comme flood.
+                if notice_due(&mut last_notice, Instant::now()) {
+                    let secs = config.rate_limit.chat_repeat_window_secs.max(1);
+                    let when = if secs == 60 { "cette dernière minute".to_string() } else { format!("ces {secs} dernières secondes") };
+                    let text = format!("Message non envoyé : vous l'avez déjà envoyé {} fois {when}.", config.rate_limit.chat_repeat_max);
+                    let _ = notice_tx.try_send(ServerMsg::Chat { from: None, text });
+                }
+            }
             Ok(true) => {
                 if events.send(GameEvent::Message { id, msg }).is_err() {
                     break "arrêt du serveur".to_string();
