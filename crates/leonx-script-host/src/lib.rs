@@ -156,12 +156,12 @@ pub enum NativeResult {
 
 type Registry<N> = RwLock<Vec<Slot<N>>>;
 
-struct Slot<N> {
+struct Slot<N: Natives> {
     name: String,
     res: Arc<Mutex<Resource<N>>>,
 }
 
-pub struct HostCtx<N> {
+pub struct HostCtx<N: Natives> {
     resource: String,
     natives: N,
     subscriptions: HashSet<String>,
@@ -204,7 +204,7 @@ struct Stats {
     max_event: String,
 }
 
-struct Resource<N> {
+struct Resource<N: Natives> {
     manifest: Manifest,
     dir: PathBuf,
     store: Store<HostCtx<N>>,

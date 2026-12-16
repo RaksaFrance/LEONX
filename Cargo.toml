@@ -39,7 +39,10 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 clap = { version = "4", features = ["derive"] }
 axum = "0.8"
-wasmtime = "30"
+# Seulement ce dont l'hôte de scripts a besoin : modules WebAssembly classiques
+# compilés par Cranelift. Ni modèle de composants, ni WASI, ni GC, ni threads :
+# moins de code, donc moins de failles possibles (cf. `deny.toml`).
+wasmtime = { version = "51", default-features = false, features = ["runtime", "cranelift", "std", "parallel-compilation", "anyhow"] }
 eframe = "0.31"
 ureq = { version = "2", default-features = false, features = ["json"] }
 ed25519-dalek = "2"

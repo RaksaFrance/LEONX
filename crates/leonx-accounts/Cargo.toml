@@ -4,6 +4,7 @@ description = "Service de comptes LEONX : comptes sans mot de passe (clés des a
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 
 [[bin]]
 name = "leonx-comptes"
@@ -19,4 +20,4 @@ tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 axum.workspace = true
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }

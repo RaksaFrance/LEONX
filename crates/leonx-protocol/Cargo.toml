@@ -4,6 +4,7 @@ description = "Messages réseau partagés entre le serveur, le client et le laun
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 
 [dependencies]
 serde.workspace = true

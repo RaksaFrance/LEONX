@@ -4,6 +4,7 @@ description = "Launcher LEONX : liste de serveurs, favoris, connexion"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 
 [[bin]]
 name = "leonx"

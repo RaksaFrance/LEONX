@@ -2108,6 +2108,15 @@ mod tests {
     use crate::vad::rms;
     use crate::{FRAME, Speech};
 
+    /// Vérifie qu'un calcul reste dans son budget de temps. Sur les machines
+    /// partagées de l'intégration continue (variable `CI`), le budget est
+    /// multiplié par 10 : on ne rattrape plus les petites lenteurs, mais
+    /// toujours un algorithme devenu quadratique.
+    fn within(elapsed: std::time::Duration, budget_ms: u128) {
+        let budget = if std::env::var_os("CI").is_some() { budget_ms * 10 } else { budget_ms };
+        assert!(elapsed.as_millis() < budget, "{elapsed:?} pour un budget de {budget} ms");
+    }
+
     fn concrete_wall_at_x(x: f32) -> Wall {
         Wall::segment([x, -5.0], [x, 5.0], -1.0, 4.0, 0.3, Material::Concrete).unwrap()
     }
@@ -2189,7 +2198,7 @@ mod tests {
         for _ in 0..10_000 {
             w.between([2.0, -1.0, 1.0], [2.0, 1.0, 1.0]);
         }
-        assert!(t.elapsed().as_millis() < 500, "{:?}", t.elapsed());
+        within(t.elapsed(), 500);
         assert_eq!(w.between([2.0, -1.0, 1.0], [2.0, 1.0, 1.0]).1, 1);
         // Une porte dans chacun : le détour aussi ne regarde que les proches.
         for i in 0..4000 {
@@ -2203,7 +2212,7 @@ mod tests {
         for _ in 0..10_000 {
             w.hear([3.6, -1.0, 1.0], [3.6, 1.0, 1.0]);
         }
-        assert!(t.elapsed().as_millis() < 1500, "{:?}", t.elapsed());
+        within(t.elapsed(), 1500);
         assert!(w.hear([3.6, -1.0, 1.0], [3.6, 1.0, 1.0]).via.is_some());
     }
 
@@ -2415,7 +2424,7 @@ mod tests {
         }
         println!("1000 recherches : {:?}", t.elapsed());
         // ~1,4 s ici en debug, ~0,15 s en release.
-        assert!(t.elapsed().as_millis() < 4000, "{:?}", t.elapsed());
+        within(t.elapsed(), 4000);
     }
 
     /// Couloir en L : de (0, 0) à (15, 0) puis à (15, 15), 2 m de large,
@@ -2631,7 +2640,8 @@ mod tests {
             w.hear([x, 50.0, EAR], [x + 7.0, 52.0, EAR]);
         }
         println!("quadrillage : construit en {built:?}, 1000 recherches en {:?}", t.elapsed());
-        assert!(built.as_millis() < 2000 && t.elapsed().as_millis() < 4000);
+        within(built, 2000);
+        within(t.elapsed(), 4000);
         // Tout droit le long d'un couloir : un croisement passé, -6 dB.
         let p = w.hear([1.0, 50.0, EAR], [19.0, 50.0, EAR]);
         let c = w.corridor_with([1.0, 50.0, EAR], [19.0, 50.0, EAR]).unwrap().1.guide_db(18.0);

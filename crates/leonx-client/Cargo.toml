@@ -4,6 +4,7 @@ description = "Client LEONX sans le jeu : tests, scripts client, bots de charge,
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 
 [dependencies]
 leonx-protocol.workspace = true

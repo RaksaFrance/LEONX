@@ -4,6 +4,7 @@ description = "Interface LEONX (NUI sans navigateur) : panneaux décrits en Rust
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 
 [features]
 # Rendu graphique des panneaux avec egui (fenêtre du client de test, et

@@ -4,6 +4,7 @@ description = "SDK pour écrire des resources LEONX en Rust (compilées en WebAs
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 
 [dependencies]
 serde.workspace = true

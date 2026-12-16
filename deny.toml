@@ -1,0 +1,68 @@
+# Vérification des dépendances : `cargo deny check`
+# (installer l'outil : `cargo install cargo-deny --locked`).
+#
+# - advisories : failles connues (base RustSec), crates abandonnés ou retirés ;
+# - licenses   : seulement des licences compatibles avec la licence MIT de LEONX ;
+# - bans       : pas de dépendance « * » ;
+# - sources    : seulement crates.io, pas de dépôt git inconnu.
+#
+# L'intégration continue (.github/workflows/ci.yml) le lance à chaque push et
+# chaque jour : une faille publiée après coup est donc signalée sans attendre.
+
+[graph]
+# Windows d'abord (le jeu), mais le serveur doit aussi pouvoir tourner sous Linux.
+targets = [
+    "x86_64-pc-windows-msvc",
+    "x86_64-pc-windows-gnu",
+    "x86_64-unknown-linux-gnu",
+    "wasm32-unknown-unknown",
+]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+# Chaque exception dit pourquoi LEONX n'est pas touché. À revoir à chaque mise
+# à jour : si la dépendance concernée est mise à jour, retirer la ligne.
+ignore = [
+    # curve25519-dalek 4.1.3 (via ed25519-dalek) : erreur de calcul avec le
+    # moteur AVX-512, qui n'existe dans cette version qu'en compilant avec
+    # Rust « nightly ». LEONX se compile avec Rust stable (moteur serial/AVX2).
+    { id = "RUSTSEC-2026-0620", reason = "AVX-512 seulement en nightly ; LEONX utilise Rust stable" },
+    # quick-xml 0.30 : vient de l'accessibilité de egui sous Linux seulement
+    # (accesskit_unix -> zbus). Lit le XML du bus D-Bus de la machine, pas des
+    # données venues du réseau. Partira avec la mise à jour d'eframe.
+    { id = "RUSTSEC-2026-0194", reason = "Linux seulement, XML du bus système local, pas du réseau" },
+    { id = "RUSTSEC-2026-0195", reason = "Linux seulement, XML du bus système local, pas du réseau" },
+]
+
+[licenses]
+version = 2
+confidence-threshold = 0.9
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "BSL-1.0",
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
+]
+
+[licenses.private]
+# Les crates du projet (publish = false) ne sont pas vérifiés.
+ignore = true
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

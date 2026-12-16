@@ -4,6 +4,7 @@ description = "Profil du joueur LEONX sur son PC : clé d'identité et compte LE
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 
 [dependencies]
 leonx-protocol.workspace = true

@@ -4,6 +4,7 @@ description = "Audio du chat vocal LEONX : Opus (pur Rust), tampon de gigue, dé
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 
 [features]
 # Micro et haut-parleurs (cpal). Sans elle : codec, tampon, mixage seulement.

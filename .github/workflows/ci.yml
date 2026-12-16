@@ -1,0 +1,55 @@
+# Intégration continue : à chaque push et chaque pull request, GitHub compile
+# LEONX, lance les tests et vérifie les dépendances. La vérification des
+# dépendances tourne aussi chaque nuit : une faille publiée après coup dans une
+# bibliothèque utilisée par LEONX est signalée même si personne ne pousse rien.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+
+# Lecture seule : le workflow n'a besoin d'écrire nulle part.
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Les tests de vitesse sont plus tolérants sur les machines partagées.
+  CI: "true"
+
+jobs:
+  dependances:
+    name: Dépendances (cargo deny)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories licenses bans sources
+
+  tests:
+    name: Compilation et tests (Windows)
+    # Le jour, pas la nuit : la vérification nocturne ne concerne que les failles.
+    if: github.event_name != 'schedule'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - name: Compilation
+        run: cargo build --workspace --locked
+      - name: Scripts en WebAssembly
+        run: cargo xtask build-resources
+      - name: Tests
+        run: cargo test --workspace --locked

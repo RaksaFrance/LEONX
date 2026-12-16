@@ -13,6 +13,7 @@ use rusqlite::types::{Value as SqlValue, ValueRef};
 use rusqlite::{params_from_iter, Connection, ErrorCode};
 use serde_json::{json, Map, Value};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const MAX_ROWS: usize = 10_000;
@@ -22,6 +23,9 @@ const FORBIDDEN: [&str; 5] = ["ATTACH", "DETACH", "VACUUM", "PRAGMA", "LOAD_EXTE
 pub struct Database {
     conn: Connection,
     timeout: Duration,
+    /// Échéance de la requête en cours, lue par le gestionnaire de progression
+    /// de SQLite (installé une fois pour toutes à l'ouverture).
+    deadline: Arc<Mutex<Option<Instant>>>,
 }
 
 impl Database {
@@ -29,12 +33,26 @@ impl Database {
         let conn = Connection::open(path)?;
         conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")?;
         conn.busy_timeout(Duration::from_millis(500))?;
-        Ok(Self { conn, timeout })
+        Ok(Self::with(conn, timeout)?)
     }
 
     #[cfg(test)]
     pub fn open_in_memory(timeout: Duration) -> anyhow::Result<Self> {
-        Ok(Self { conn: Connection::open_in_memory()?, timeout })
+        Ok(Self::with(Connection::open_in_memory()?, timeout)?)
+    }
+
+    fn with(mut conn: Connection, timeout: Duration) -> rusqlite::Result<Self> {
+        let deadline: Arc<Mutex<Option<Instant>>> = Arc::default();
+        let due = deadline.clone();
+        // Toutes les 1000 instructions de SQLite : l'échéance est-elle passée ?
+        conn.progress_handler(1000, Some(move || due.lock().is_ok_and(|d| d.is_some_and(|d| Instant::now() > d))))?;
+        Ok(Self { conn, timeout, deadline })
+    }
+
+    fn set_deadline(&self, deadline: Option<Instant>) {
+        if let Ok(mut d) = self.deadline.lock() {
+            *d = deadline;
+        }
     }
 
     /// `INSERT`, `UPDATE`, `CREATE`… Renvoie `{changes, last_insert_id}`.
@@ -73,9 +91,9 @@ impl Database {
     fn guarded<T>(&self, sql: &str, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Result<T, String> {
         let start = Instant::now();
         let deadline = start + self.timeout;
-        self.conn.progress_handler(1000, Some(move || Instant::now() > deadline));
+        self.set_deadline(Some(deadline));
         let result = f(&self.conn);
-        self.conn.progress_handler(0, None::<fn() -> bool>);
+        self.set_deadline(None);
         let elapsed = start.elapsed();
         if elapsed > SLOW_QUERY {
             tracing::warn!("requête SQL lente ({:.1} ms) : {}", elapsed.as_secs_f64() * 1000.0, truncate(sql));

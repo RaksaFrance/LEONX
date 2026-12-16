@@ -70,7 +70,16 @@ cargo run -p leonx-client -- --name Alice   # client de test, dans un autre term
 cargo run -p leonx-launcher                 # launcher graphique
 cargo run -p leonx-client -- --bots 50      # test de charge
 cargo test --workspace
+cargo deny check                            # failles connues et licences des dépendances
 ```
+
+`cargo deny` s'installe avec `cargo install cargo-deny --locked`. Il compare
+chaque bibliothèque utilisée par LEONX à la base de failles RustSec, vérifie les
+licences (compatibles MIT) et refuse les sources inconnues ; les exceptions sont
+dans `deny.toml`, chacune avec sa raison. GitHub fait la même chose à chaque push
+(`.github/workflows/ci.yml` : compilation, scripts WebAssembly, tests sous
+Windows) et chaque nuit pour les dépendances : une faille publiée après coup est
+signalée sans attendre le prochain push.
 
 Dans le client de test : un texte part dans le chat, `/pos` lance une commande (`/tp` demande la permission `command.tp`),
 `!event hello {"msg":"salut"}` envoie un événement au serveur, `!scripts` liste les
@@ -1374,6 +1383,7 @@ Le futur client dans le jeu réutilisera le même moteur avec les natives de GTA
 - [x] Défilement du chat (100 messages, molette, Page préc. / suiv., collé en bas) et avis « vous écrivez trop vite »
 - [x] Expulsion pour flood : refus oubliés avec le temps, avertissement avant expulsion
 - [x] Filtre des messages répétés (spam lent : même message au plus 2 fois par minute)
+- [x] Audit des dépendances (`cargo deny`) et intégration continue GitHub (tests à chaque push, failles chaque nuit)
 - [x] Entités et véhicules, propriété réseau, state bags
 - [x] Streaming d'assets (dossier `stream/`, téléchargement vérifié avec reprise, cache)
 - [x] PNJ : tâches répliquées, simulation par le joueur proche ou le serveur, santé et mort
